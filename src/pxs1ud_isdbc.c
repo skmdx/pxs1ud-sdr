@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
-/* Standalone real-time ISDB-C (J.83 Annex C 64-QAM + TSMF) receiver for pxs1ud-server.
- * Connects to native wire-I/Q port (:1235), demodulates 12 Msps raw12 (or full12),
- * separates the requested TSMF TSID (JCTEA STD-007, PID 0x002F), and writes 188B TS to stdout.
+/* Standalone real-time ISDB-C (J.83 Annex C 64-QAM + TSMF) receiver for pxs1ud-rtl-tcp.
+ * Connects to the native wire-I/Q endpoint, demodulates raw12 (12 Msps), raw14 (14.8 Msps),
+ * or full12 (12 Msps, 12-bit), separates the requested TSMF TSID (JCTEA STD-007, PID 0x002F),
+ * and writes 188B TS packets to stdout.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <arpa/inet.h>

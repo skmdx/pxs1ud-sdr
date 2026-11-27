@@ -2,7 +2,7 @@
 project(
   'pxs1ud-sdr',
   'c',
-  version: '0.6.0',
+  version: '0.7.0',
   license: 'Apache-2.0 OR MIT',
   license_files: ['LICENSE-APACHE', 'LICENSE-MIT'],
   meson_version: '>=1.3.0',
