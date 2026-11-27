@@ -6,13 +6,11 @@ from collections import deque
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-from pathlib import Path
 import threading
 import time
 
 import numpy as np
-import isdbt_iq as iq
-import pxs1ud_wire as wire
+from . import data_path, iq, wire
 
 
 # Measured input-tap gain relative to the central passband, interpolated in dB.
@@ -206,7 +204,7 @@ def measure(endpoint, options):
 
 
 def handler(endpoint):
-    root = Path(__file__).with_name("specan")
+    root = data_path("web")
 
     class Analyzer(BaseHTTPRequestHandler):
         def do_GET(self):

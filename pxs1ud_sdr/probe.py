@@ -17,7 +17,22 @@ import struct
 import time
 import sys
 
-from isdbt_iq import DEFAULT_STOCK, FREQ_MIN, FREQ_MAX, PROFILES, OLD_STREAMS, STOCK, VERSION, build, unpack_iq, native, wire_format
+from .iq import (
+    DEFAULT_STOCK,
+    FREQ_MIN,
+    FREQ_MAX,
+    OLD_STREAMS,
+    PROFILES,
+    STOCK,
+    VERSION,
+    build,
+    decode,
+    native,
+    qam_offset,
+    qualification_length,
+    unpack_iq,
+    wire_format,
+)
 
 HEADER = struct.Struct("<HBBHH")
 STREAM, CLOCK, BLOCK = (int.from_bytes(t, "little") for t in (b"BQS3", b"BQT1", b"IQB3"))
@@ -382,7 +397,6 @@ def acquire(connection, hz, banks, filtering, ratio, shift, settle_ms, output, *
         tune(request, hz, settle_ms)
         meta["timer_hz_bounds"] = timer(request)
         if streaming:
-            from isdbt_iq import qualification_length, qam_offset
             trial_banks = math.ceil(qualification_length(rate) * ratio / profile.words)
             offsets = []
             for attempt in range(12):
@@ -445,7 +459,13 @@ def main():
         length.add_argument("--seconds", type=Fraction)
     cap.add_argument("--decim", type=int, choices=(1, 2, 3, 4))
     cap.add_argument("--shift", type=int, choices=range(5))
+    decoder = commands.add_parser("decode", help="decode a verified capture directory to complex64 NPZ")
+    decoder.add_argument("directory", type=Path)
+    decoder.add_argument("output", type=Path)
     args = parser.parse_args()
+    if args.command == "decode":
+        decode(args.directory, args.output)
+        return
     if args.command == "load":
         image = build((args.stock or args.path or DEFAULT_STOCK).read_bytes())
         with receiver() as (request, send, _):

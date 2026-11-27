@@ -1,8 +1,8 @@
 # PX-S1UD の広帯域 I/Q 取得と ISDB-C 復調
 
 `ISDB-IQ6` は Siano RIO の純正 ISDB-T 07.03.09 に適用する RAM オーバーレイです。
-`capture` は検証済みの物理面を録画し、`stream` は符号付きの I, Q を交互に標準出力へ送ります。
-単体 C 復調器は J.83 Annex C の 5.274 MBd・64-QAM を MPEG-2 TS に復調します。
+`pxs1ud-iq capture` は検証済みの物理面を録画し、`pxs1ud-iq stream` は符号付きの I, Q を交互に標準出力へ送ります。
+単体 C 復調器 `pxs1ud-isdbc` は J.83 Annex C の 5.274 MBd・64-QAM を MPEG-2 TS に復調します。
 
 | プロファイル | 出力標本レート | 入力語／面 | 用途 |
 |---|---:|---:|---|
@@ -16,26 +16,39 @@
 `--seconds` を使います。端数は 1 面単位で切り上げます。
 有限取得は最長 340 秒です。ライブで長さを省略すると Ctrl-C まで継続します。
 
-## 導入と受信
+## ビルドと導入
 
-受信には Linux、Python 3.10 以降、C コンパイラ、pkg-config、libusb-1.0 開発ファイルと USB インターフェースへのアクセス権が必要です。受信用共有ライブラリは初回に XDG キャッシュの `pxs1ud-sdr` 以下へビルドします。スペクトラム表示と録画デコードには NumPy、ホスト試験にはさらに SciPy が必要です。
-
-Siano 純正ファームウェア・生成済みオーバーレイ・実行バイナリは同梱・再配布しません。利用者がディストリビューションのファームウェアパッケージ等から対応する `/lib/firmware/isdbt_rio.inp` を用意してください。起動時に Python が同梱の ARC アセンブリとリンカスクリプトを読み、ホストの RAM 上でのみ純正イメージと合成し、受信機の揮発 SRAM に転送します。受信機側のホストに ARC クロスツールは不要です。
-
-純正の版名または既存の IQ オーバーレイの版名を確認してウォームロードします。
-原本ハッシュ、転送チェックサム、起動後の版名を照合します。
+ビルドには Meson 1.3 以降、Ninja、C11 コンパイラ、Python 3.10 以降が必要です。USB 受信機能（`-Dusb=auto`、既定）を有効にする場合は `pkg-config` と `libusb-1.0` 開発ファイルも使います。実行時に C コンパイラや ARC クロスツールは不要です。スペクトラム表示と録画デコードには NumPy、ホスト試験にはさらに SciPy が必要です。
 
 ```sh
-python3 isdbt_iq_probe.py load
-python3 isdbt_iq_probe.py capture "$frequency_hz" recording --banks 120 --decim 2 --shift 2
-python3 isdbt_iq.py decode recording recording.npz
+meson setup build --prefix /usr/local
+meson compile -C build
+meson test -C build
+meson install -C build
 ```
 
-別の場所に純正ファームウェアを配置した場合は、`load --stock FILE` またはサーバの `--stock FILE` に渡します。
+主なビルドオプション（`meson.options`）:
+
+- `-Dusb=auto|enabled|disabled`: `libusb-1.0` を使う USB 受信ライブラリと `pxs1ud-rtl-tcp` のビルドを制御します。復調・スペクトラム表示専用ホストでは `disabled` にできます。
+- `-Disdbc=true|false`: 単体 C 復調器 `pxs1ud-isdbc` と `mirakc` ラッパー `pxs1ud-isdbc-bs` をビルドします。
+- `-Dspecan=auto|enabled|disabled`: NumPy を使う Web スペクトラムアナライザ `pxs1ud-specan` と静的アセットの導入を制御します（`auto` は `numpy` 検出時に有効化）。
+- `-Dnative_cpu=auto|enabled|disabled`: ネイティブビルドかつ `c_args` に `-march=` / `-mcpu=` がない場合に `-march=native`（AVX2 / FMA 等）を有効化します。配布パッケージ向けには `disabled` を指定します。
+
+インストールせずにビルドディレクトリから直接実行する場合は `meson devenv -C build` を使います。
+
+Siano 純正ファームウェアおよび生成済みバイナリブロブはリポジトリに同梱・再配布しません。ビルド時に純 Python アセンブラ `overlay/arc_overlay.py` が `overlay/isdbt_iq.S` と `overlay/isdbt_iq.ld` から `ISDB-IQ6` オーバーレイを生成し、実行時に利用者が用意した `/lib/firmware/isdbt_rio.inp` と **ホストの RAM 上でのみ** 合成して受信機の揮発 SRAM にウォームロードします。原本ハッシュ、転送チェックサム、起動後の版名を照合します。
+
+```sh
+pxs1ud-iq load
+pxs1ud-iq capture "$frequency_hz" recording --banks 120 --decim 2 --shift 2
+pxs1ud-iq decode recording recording.npz
+```
+
+別の場所に純正ファームウェアを配置した場合は、`pxs1ud-iq load --stock FILE` または `pxs1ud-rtl-tcp --stock FILE` に渡します。
 
 ## 汎用 SDR とスペクトラムアナライザ
 
-受信ホストで `python3 pxs1ud_rtl_tcp.py` を起動します。
+受信ホストで `pxs1ud-rtl-tcp` を起動します。
 標準の `rtl_tcp`（1234 番、SDR++ / GQRX 用）とネイティブ I/Q（1235 番）は同じ受信機を排他使用します。
 同じホストでは `--iq-unix "$XDG_RUNTIME_DIR/pxs1ud-iq.sock"` で Unix ソケットを追加し、クライアントの `--endpoint` に同じパスを渡せます。
 選局範囲は 32.05～1,255.5 MHz。Band 3 は 356 MHz から始まり、掃引は既知の VCO ギャップ（314 MHz 以上 356 MHz 未満）をスキップします。
@@ -47,11 +60,11 @@ python3 isdbt_iq.py decode recording recording.npz
 
 ```sh
 ssh -NT -o ExitOnForwardFailure=yes -L 1234:127.0.0.1:1234 -L 1235:127.0.0.1:1235 "$receiver"
-python3 pxs1ud_specan.py --receiver 127.0.0.1:1235
+pxs1ud-specan --receiver 127.0.0.1:1235
 ```
 
 ブラウザで `http://127.0.0.1:8074/` を開きます。LAN で使う場合は公開するプロセスの
-`--host` に LAN アドレスを指定します（`--host` は複数指定可）。測定ホストには NumPy と C コンパイラが必要です。
+`--host` に LAN アドレスを指定します（`--host` は複数指定可）。測定ホストには NumPy が必要です。
 ライブスパンでは 5 プロファイルと `stride` の間引き・シフトを選べます。サブスパンは
 2.4 Msps に `raw12`、1 / 1.2 / 1.5 / 2 / 3 Msps に `fir4` を使い、測定ホストの FIR で間引きます。
 表示単位は正規化した複素標本の dBFS/Hz です。IF 逆補償は測定済みの相対利得を補正します。
@@ -89,35 +102,30 @@ python3 pxs1ud_specan.py --receiver 127.0.0.1:1235
 全スロットの USB 完了を次回取得の開始条件とします。自発的なキュー満杯、上書き、
 タイムアウトでは部分録画を残します。クロック復元失敗時には再取得をロックアウトします。
 
-## オフラインビルドと試験
+## オフライン検証
+
+通常の `meson test -C build` はビルド済み共有ライブラリ・オーバーレイ・単体 C 復調器に対する `host` スイートを実行します。
+ARC binutils、`unidasm`、PyGhidra と ARCompact 言語モジュールを用いたファームウェア逆アセンブル・12 経路ウォームロード検証も実行する場合は、設定時にパスを渡します。
 
 ```sh
-python3 verify_isdbt_iq.py --suite host --work "$work"
-python3 verify_isdbt_iq.py --suite all --stock "$stock_firmware" --processor "$arc_module" \
-  --tool-prefix "$prefix" --work "$work"
+meson setup build-fw -Dfirmware_stock="$stock_firmware" \
+  -Dghidra_processor="$arc_module" -Darc_tool_prefix="$prefix"
+meson test -C build-fw
 ```
 
-全試験には ARC binutils、unidasm、PyGhidra と ARCompact 言語モジュールを使います。
-プロファイル表からアセンブラ定数を生成し、Python と GNU ARC binutils が生成した機械語とシンボル番地を照合します。
-旧版の生成イメージがあれば `--reload-source` を版ごとに追加し、その版の HIF 処理からの再ロードも検証できます。
-実機受入では各クロックの標本レート、連続取得中の欠落、終了後の選局と再ロードを確認します。
+旧版の生成イメージからの再ロードも併せて検証する場合は、`meson devenv -C build-fw` 内で `python3 tests/verify_isdbt_iq.py --suite firmware --stock "$stock_firmware" --reload-source "$old_image"` を実行できます。
 
 ## 単体 C 復調器と mirakc 連携（ISDB-C BS）
 
 `pxs1ud-isdbc` はネイティブ IQ サーバから 12 Msps の `raw12`（既定）または `full12` を受信し、J.83 Annex C の 64-QAM を復調します。`--channel MHz:TSID` で TSMF 多重から選んだ 188 バイト TS を標準出力に、`--stats` で MER・RS・出力統計を終了時に標準エラーへ出します。`--seconds` の省略または `0` は連続受信、正値は指定秒数の有限取得です。有限取得で入力が欠けた場合や指定 TS のパケットを出力できなかった場合は異常終了します。
 
 ```sh
-gcc -O3 -march=native -fno-math-errno -fno-trapping-math -fno-signed-zeros -fassociative-math \
-  -Wall -Wextra -Werror -c pxs1ud_isdbc.c -o pxs1ud_isdbc.o
-gcc -O3 -march=native -Wall -Wextra -Werror -c isdbc_native.c -o isdbc_native.o
-gcc -o pxs1ud-isdbc pxs1ud_isdbc.o isdbc_native.o -lm -lpthread -ldl
-rm -f pxs1ud_isdbc.o isdbc_native.o
-./pxs1ud-isdbc --channel "$channel" --b25 --seconds 5 --stats > decoded.ts
+pxs1ud-isdbc --channel "$channel" --b25 --seconds 5 --stats > decoded.ts
 ```
 
-`--b25` は選局・復調と並行してカードを初期化し、抽出した TS を同じプロセスで復号します。省略時は抽出した TS をそのまま出力します。ラッパーは `--endpoint` の指定を優先し、省略時はローカルの Unix ソケットに接続します。ソケットを利用できない環境ではループバック TCP を使います。
+`--b25` は選局・復調と並行してカードを初期化し、抽出した TS を同じプロセスで復号します。省略時は抽出した TS をそのまま出力します。ラッパー `pxs1ud-isdbc-bs` は `--endpoint` の指定を優先し、省略時はローカルの Unix ソケットに接続します。ソケットを利用できない環境ではループバック TCP を使います。
 
-`mirakc` コンテナではホストネットワーク、`/run/pcscd`、およびローカル Unix ソケット用の `/run/pxs1ud` を共有し、ホストの `/usr/lib64`・`/usr/lib/gcc`・`/etc/ld.so.conf.d` を `/opt/recisdb-host` 以下の対応する場所へ読み取り専用でマウントします。`/opt/bin` に復調器を `pxs1ud-isdbc.bin`、ラッパーを `pxs1ud-isdbc-bs` として配置し、`mirakc-bs-config.yml` の `channels` と `tuners` を既存設定へ統合します。
+`mirakc` コンテナではホストネットワーク、`/run/pcscd`、およびローカル Unix ソケット用の `/run/pxs1ud` を共有し、ホストの `/usr/lib64`・`/usr/lib/gcc`・`/etc/ld.so.conf.d` を `/opt/recisdb-host` 以下の対応する場所へ読み取り専用でマウントします。`/opt/bin` にビルド済みの `pxs1ud-isdbc` と `pxs1ud-isdbc-bs` を配置し、`<datadir>/pxs1ud-sdr/mirakc-bs-config.yml` の `channels` と `tuners` を既存設定へ統合します。
 
 ## ライセンス
 

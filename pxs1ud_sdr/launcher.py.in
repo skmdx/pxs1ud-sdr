@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+import os
+from pathlib import Path
+import sys
+
+if not (os.environ.get("PXS1UD_SDR_LIBDIR") and os.environ.get("PXS1UD_SDR_DATADIR")):
+    sys.path.insert(0, str((Path(__file__).resolve().parent / "@REL_DATADIR_FROM_BINDIR@").resolve()))
+from pxs1ud_sdr.@MODULE@ import main
+
+raise SystemExit(main())

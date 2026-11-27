@@ -13,9 +13,7 @@ import struct
 import threading
 import time
 
-import isdbt_iq as iq
-import isdbt_iq_probe as probe
-import pxs1ud_wire as wire
+from . import iq, probe, wire
 
 
 HEADER = struct.pack(">4sII", b"RTL0", 5, 0)

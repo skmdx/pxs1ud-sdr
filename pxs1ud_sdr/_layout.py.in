@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+REL_DATADIR = ".."
+REL_LIBDIR = "@REL_LIBDIR_FROM_PKGMODDIR@"

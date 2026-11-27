@@ -287,3 +287,21 @@ def assemble_overlay(source, linker, profiles):
             data = encoded
         image.extend(data)
     return bytes(image), names
+
+
+def main():
+    import argparse
+    from pathlib import Path
+    from pxs1ud_sdr.iq import assembler_profiles
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("assembly", type=Path)
+    parser.add_argument("linker", type=Path)
+    parser.add_argument("-o", "--output", type=Path, required=True)
+    args = parser.parse_args()
+    overlay, _ = assemble_overlay(args.assembly.read_text(), args.linker.read_text(), assembler_profiles())
+    args.output.write_bytes(overlay)
+
+
+if __name__ == "__main__":
+    main()

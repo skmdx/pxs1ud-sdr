@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import json
 import socket
 
-import isdbt_iq as iq
+from . import iq
 
 FREQ_MIN, FREQ_MAX = iq.FREQ_MIN, iq.FREQ_MAX
 GAPS = ((314_000_000, iq.BAND3_START - 1),)

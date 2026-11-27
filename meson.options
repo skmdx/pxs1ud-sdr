@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+option('usb', type: 'feature', value: 'auto', description: 'Build libusb-1.0 PX-S1UD receiver support')
+option('isdbc', type: 'boolean', value: true, description: 'Build standalone ISDB-C 64-QAM demodulator and mirakc wrapper')
+option('specan', type: 'feature', value: 'auto', description: 'Install the NumPy-based Web spectrum analyzer')
+option('native_cpu', type: 'feature', value: 'auto', description: 'Enable -march=native on native builds unless c_args selects an architecture')
+option('firmware_stock', type: 'string', value: '', description: 'Stock isdbt_rio.inp path for the optional firmware verification suite')
+option('ghidra_processor', type: 'string', value: '', description: 'Ghidra ARCompact processor module path for firmware verification')
+option('arc_tool_prefix', type: 'string', value: 'arc-linux-gnu-', description: 'GNU ARC binutils prefix for firmware cross-verification')

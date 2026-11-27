@@ -1,24 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
-"""Build the ISDB overlay or decode a verified continuous signed-byte I/Q recording."""
-import argparse
+"""ISDB-IQ6 overlay image builder, wire-format converters and capture archive decoder."""
 import ctypes
 from dataclasses import dataclass
 from fractions import Fraction
-import os
-import platform
-import shlex
-import subprocess
-import sys
-import tempfile
 import json
-from functools import reduce
-from functools import cache
+from functools import cache, reduce
 from hashlib import sha256
 from operator import xor
 from pathlib import Path
 import struct
 
-from arc_overlay import assemble_overlay
+from . import data_path, lib_path
 
 DEFAULT_STOCK = Path("/lib/firmware/isdbt_rio.inp")
 BASE = 0x40260
@@ -146,20 +138,9 @@ def assembler_profiles():
     return "\n".join(lines) + "\n.balign 4\n"
 
 
-def overlay():
-    directory = Path(__file__).resolve().parent
-    return assemble_overlay((directory / "isdbt_iq.S").read_text(),
-                            (directory / "isdbt_iq.ld").read_text(), assembler_profiles())
-
-
-def assemble(work, prefix):
-    source = Path(__file__).resolve().parent
-    obj, elf, blob = (work / name for name in ("iq.o", "iq.elf", "iq.bin"))
-    (work / "profiles.inc").write_text(assembler_profiles())
-    subprocess.run([prefix+"as", "-I", work, "-mcpu=arc700", "-o", obj, source/"isdbt_iq.S"], check=True)
-    subprocess.run([prefix+"ld", "-T", source/"isdbt_iq.ld", "-o", elf, obj], check=True)
-    subprocess.run([prefix+"objcopy", "-O", "binary", elf, blob], check=True)
-    return elf, blob
+@cache
+def overlay_bytes() -> bytes:
+    return data_path("isdbt_iq.bin").read_bytes()
 
 
 def unpack_iq(data, fmt):
@@ -181,25 +162,10 @@ def unpack_iq(data, fmt):
 
 @cache
 def native(component):
-    """Compile once per source/ABI, publishing only complete shared objects."""
+    """Load the Meson-built native shared library for the requested subsystem."""
     if component not in ("usb", "qam"):
         raise ValueError(component)
-    source = Path(__file__).with_name("isdbc_native.c")
-    abi = component, sys.platform, platform.machine(), ctypes.sizeof(ctypes.c_void_p)
-    identity = b"".join(source.with_name(name).read_bytes() for name in
-                        ("isdbc_native.c", "isdbc_fft.h", "isdbc_xor24.h")) + repr(abi).encode()
-    directory = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "pxs1ud-sdr"
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / (component + "-" + sha256(identity).hexdigest()[:20] + ".so")
-    if not path.exists():
-        flags = (["-DBUILD_USB", *shlex.split(subprocess.check_output(
-            ["pkg-config", "--cflags", "--libs", "libusb-1.0"], text=True))] if component == "usb" else [])
-        with tempfile.TemporaryDirectory(dir=directory) as scratch:
-            obj = Path(scratch) / path.name
-            subprocess.run([*shlex.split(os.environ.get("CC", "cc")), "-O3", "-std=c11",
-                            "-Wall", "-Wextra", "-fPIC", "-shared", str(source), *flags, "-lm", "-o", str(obj)], check=True)
-            os.replace(obj, path)
-    lib = ctypes.CDLL(str(path))
+    lib = ctypes.CDLL(str(lib_path(component)))
     if component == "qam":
         ptr, size = ctypes.c_void_p, ctypes.c_size_t
         lib.unpack_xor24.argtypes = [ptr, ptr, size]
@@ -213,6 +179,8 @@ def native(component):
         lib.iq_to_u8_decim.restype = size
         lib.iq_to_float_decim.argtypes = [ptr, ptr, ptr, size, ctypes.c_int]
         lib.iq_to_float_decim.restype = size
+        lib.qam_offset.argtypes = [ptr, ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int]
+        lib.qam_offset.restype = ctypes.c_double
     return lib
 
 
@@ -250,16 +218,13 @@ def qualification_length(rate):
 
 
 def qam_offset(data, rate, lane_bytes=1):
-    lib = native("usb")
-    lib.usb_qam_offset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int]
-    lib.usb_qam_offset.restype = ctypes.c_double
-    return lib.usb_qam_offset(data, len(data)//(2*lane_bytes), rate.numerator, rate.denominator, lane_bytes)
+    return native("qam").qam_offset(data, len(data)//(2*lane_bytes), rate.numerator, rate.denominator, lane_bytes)
 
 
 def build(stock):
     if sha256(stock).hexdigest() != STOCK_SHA256:
         raise ValueError("expected SMS-ISDBT 07.03.09 RIO")
-    patch, _ = overlay()
+    patch = overlay_bytes()
     image = bytearray(stock)
     # ARC long immediates store the high halfword first; each halfword is little-endian.
     for address in BAND3_LITERALS:
@@ -325,17 +290,3 @@ def decode(directory, output):
         np.savez(out, iq=lanes[:, 0] + 1j * lanes[:, 1], hz=meta["hz"],
                  nominal_sample_rate=float(rate), rate_num=rate.numerator, rate_den=rate.denominator, profile=profile,
                  decim=meta["decim"], shift=meta["shift"], bit_depth=p.bit_depth)
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
-    decoder = commands.add_parser("decode")
-    decoder.add_argument("directory", type=Path)
-    decoder.add_argument("output", type=Path)
-    args = parser.parse_args()
-    decode(args.directory, args.output)
-
-
-if __name__ == "__main__":
-    main()

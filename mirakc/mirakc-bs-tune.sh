@@ -4,7 +4,6 @@
 set -eu
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 bin="$dir/pxs1ud-isdbc"
-[ ! -x "$bin.bin" ] || bin="$bin.bin"
 # Caller options follow the default, so an explicit endpoint always wins.
 set -- --endpoint auto "$@"
 host=/opt/recisdb-host

@@ -262,12 +262,14 @@ int usb_forward(struct receiver *r, struct stream_plan *s, int fd,
     }
     return control_size;
 }
+#else
+#include <complex.h>
+#include <stdio.h>
+#include "isdbc_fft.h"
 
 /* The fourth power of symbol-spaced square QAM has a carrier line at 4*CFO.
  * Average both sampling phases over three blocks before selecting the line. */
-#include <complex.h>
-#include "isdbc_fft.h"
-double usb_qam_offset(const void *iq, int samples, uint32_t rate_num, uint32_t rate_den, int lane_bytes)
+double qam_offset(const void *iq, int samples, uint32_t rate_num, uint32_t rate_den, int lane_bytes)
 {
     enum { N = 16384, BLOCKS = 3, TAPS = 97 };
     const double pi = 3.141592653589793, baud = 5274000.;
@@ -351,8 +353,6 @@ double usb_qam_offset(const void *iq, int samples, uint32_t rate_num, uint32_t r
     free(power);
     return hz;
 }
-#else
-#include <stdio.h>
 #ifdef __AVX2__
 #include "isdbc_xor24.h"
 #endif

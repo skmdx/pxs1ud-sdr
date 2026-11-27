@@ -16,8 +16,12 @@ import sys
 import time
 from tempfile import TemporaryDirectory
 
-import isdbt_iq as iq
-import isdbt_iq_probe as probe
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from overlay.arc_overlay import assemble_overlay
+from pxs1ud_sdr import data_path, iq, probe, rtl_tcp, specan as analyzer, wire
 
 DMA, MUX, TAP = 0x856000, 0x840280, 0x8403b0
 SAMPLES = 0xe51000
@@ -36,16 +40,21 @@ def xor24(lanes):
 
 
 def verify_source_tree():
-    directory = Path(__file__).resolve().parent
-    if (directory / ".git").exists():
-        tracked = subprocess.check_output(["git", "-C", directory, "ls-files", "-z"]).split(b"\0")
+    if (ROOT / ".git").exists():
+        tracked = subprocess.check_output(["git", "-C", ROOT, "ls-files", "-z"]).split(b"\0")
         assert not any(re.search(rb"\.(?:inp|fw|bin|elf|o|so)(?:\.\d+)*$", p, re.I) for p in tracked)
-    overlay, _ = iq.overlay()
-    assert len(overlay) == 4484
-    assert iq.sha256(overlay).hexdigest() == "9284b815226da40c2da0b0002b4c8f3c78b0c30f60127cf530a612059bb542f4"
+    built = iq.overlay_bytes()
+    assembled, _ = assemble_overlay(
+        (ROOT / "overlay/isdbt_iq.S").read_text(),
+        (ROOT / "overlay/isdbt_iq.ld").read_text(),
+        iq.assembler_profiles(),
+    )
+    assert built == assembled and len(built) == 4484
+    assert iq.sha256(built).hexdigest() == "9284b815226da40c2da0b0002b4c8f3c78b0c30f60127cf530a612059bb542f4"
+    assert data_path("web", "index.html").is_file() and data_path("web", "analyzer.js").is_file()
 
 
-def host(work):
+def host(work, isdbc_exe):
     verify_source_tree()
     verify_archives(work)
     basis = np.left_shift(np.uint64(1), np.arange(64, dtype=np.uint64))
@@ -182,7 +191,7 @@ def host(work):
     verify_rtl_dsp()
     verify_rtl_protocol()
     verify_spectrum_analyzer(work)
-    verify_qam(work)
+    verify_qam(work, isdbc_exe)
     print("host: I/Q formats, frame validation, warm reload and synthetic QAM to TS passed")
 
 
@@ -228,7 +237,7 @@ def verify_archives(work):
 
 def verify_rtl_dsp():
     from scipy.signal import freqz
-    import pxs1ud_rtl_tcp as rtl
+    rtl = rtl_tcp
 
     rng = np.random.default_rng(78)
     samples = rng.integers(-128, 128, (16384, 2), dtype=np.int8)
@@ -271,7 +280,7 @@ def verify_rtl_protocol():
     import queue
     import socket
     import threading
-    import pxs1ud_rtl_tcp as rtl
+    rtl = rtl_tcp
 
     events = queue.Queue()
     shutdown = threading.Event()
@@ -315,9 +324,7 @@ def verify_spectrum_analyzer(work):
     from unittest.mock import patch
     import socket
     import threading
-    import pxs1ud_specan as analyzer
-    import pxs1ud_wire as wire
-    import pxs1ud_rtl_tcp as server
+    server = rtl_tcp
 
     rng = np.random.default_rng(79)
     x = rng.integers(-2048, 2048, (8192, 2), dtype=np.int16)
@@ -469,7 +476,6 @@ def verify_spectrum_analyzer(work):
 
 def verify_standalone_samples(exe, work, name, samples, expected, multiplex, carrier=True):
     import socket
-    import pxs1ud_wire as wire
 
     profile = iq.PROFILES[name]
     banks = len(samples) // profile.words
@@ -539,16 +545,11 @@ def tsmf_packets(packets):
     return b"".join(wanted)
 
 
-def verify_qam(work):
-    directory = Path(__file__).parent
+def verify_qam(work, isdbc_exe):
     with TemporaryDirectory(dir=work) as temp:
         scratch = Path(temp)
-        exe = scratch / "standalone"
-        subprocess.run(["cc", "-O3", "-march=native", "-Wall", "-Wextra", "-Werror",
-                        directory/"pxs1ud_isdbc.c", directory/"isdbc_native.c",
-                        "-lm", "-pthread", "-ldl", "-o", exe], check=True)
         for multiplex in (False, True):
-            transmit_qam(exe, scratch, multiplex)
+            transmit_qam(isdbc_exe, scratch, multiplex)
 
 
 def transmit_qam(exe, work, multiplex):
@@ -633,15 +634,25 @@ def transmit_qam(exe, work, multiplex):
             data = np.rint(lanes*(400 if wide else 24)).astype("<i2" if wide else "i1").tobytes()
             offset = iq.qam_offset(data, iq.PROFILES[name].rate(1), 2 if wide else 1)
             assert abs(offset-cfo)<160 if present else np.isnan(offset), (name, offset)
-        verify_standalone_samples(exe, work, name, samples, expected, multiplex)
-        if not multiplex:
-            verify_standalone_samples(exe, work, name, adjacent, b"", False, carrier=False)
+        if exe is not None:
+            verify_standalone_samples(exe, work, name, samples, expected, multiplex)
+            if not multiplex:
+                verify_standalone_samples(exe, work, name, adjacent, b"", False, carrier=False)
 
 
 def assemble(work, prefix):
-    elf, blob = iq.assemble(work,prefix)
-    overlay, symbols = iq.overlay()
-    assert blob.read_bytes() == overlay
+    source = ROOT / "overlay"
+    obj, elf, blob = (work / name for name in ("iq.o", "iq.elf", "iq.bin"))
+    (work / "profiles.inc").write_text(iq.assembler_profiles())
+    subprocess.run([prefix + "as", "-I", work, "-mcpu=arc700", "-o", obj, source / "isdbt_iq.S"], check=True)
+    subprocess.run([prefix + "ld", "-T", source / "isdbt_iq.ld", "-o", elf, obj], check=True)
+    subprocess.run([prefix + "objcopy", "-O", "binary", elf, blob], check=True)
+    overlay, symbols = assemble_overlay(
+        (source / "isdbt_iq.S").read_text(),
+        (source / "isdbt_iq.ld").read_text(),
+        iq.assembler_profiles(),
+    )
+    assert blob.read_bytes() == overlay == iq.overlay_bytes()
     rows = subprocess.check_output([prefix + "nm", "-n", elf], text=True).splitlines()
     gnu_symbols = {name: int(addr, 16) for addr, _, name in (r.split() for r in rows)}
     assert all(gnu_symbols[name] == addr for name, addr in symbols.items())
@@ -1234,12 +1245,13 @@ def main():
     parser.add_argument("--reload-source", type=Path, action="append", default=[], help="additional archived source image")
     parser.add_argument("--processor", type=Path)
     parser.add_argument("--work", type=Path, help="existing parent directory for temporary disassembly")
+    parser.add_argument("--isdbc", type=Path, help="built pxs1ud-isdbc executable")
     parser.add_argument("--tool-prefix", default="arc-linux-gnu-")
     args = parser.parse_args()
     if args.suite != "host" and args.stock is None:
         parser.error("--stock is required for firmware verification")
     if args.suite != "firmware":
-        host(args.work or Path.cwd())
+        host(args.work or Path.cwd(), args.isdbc.resolve() if args.isdbc else None)
     if args.suite == "host":
         return
     import jpype
