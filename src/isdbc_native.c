@@ -14,7 +14,7 @@
 #include <poll.h>
 #include <sys/uio.h>
 #include <time.h>
-enum { DEPTH = 16, MAX_PACKET = 65536, BATCH = 6 };
+enum { DEPTH = 32, MAX_PACKET = 65536, BATCH = 6 };
 int usb_queue_depth(void) { return DEPTH; }
 struct receiver {
     libusb_context *ctx;

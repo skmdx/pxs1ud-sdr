@@ -1700,7 +1700,7 @@ static void usage(const char *argv0)
             "Usage: %s --channel <MHz|Hz|Cnn>[:<tsid>] [options]\n"
             "  --endpoint <host:port|/path|auto> native receiver (auto: local socket, then TCP)\n"
             "  --b25                    decode selected TS using the local B-CAS card\n"
-            "  --profile <raw12|full12> wire profile (default: raw12)\n"
+            "  --profile <raw12|raw14|full12> wire profile (default: raw12)\n"
             "  --tsid <hex|dec>         override TSMF TSID filter (0 = auto)\n"
             "  --seconds <sec>          stop after N seconds (default: 0 = indefinite)\n"
             "  --stats                  print summary metrics to stderr on exit\n",
@@ -1708,7 +1708,7 @@ static void usage(const char *argv0)
 }
 
 static int open_stream(const char *endpoint, uint64_t hz, const char *profile, uint64_t banks,
-                       sock_reader *sr)
+                       long long expected_rate, sock_reader *sr)
 {
     const int max_busy_retries = 200; /* up to ~3 s during rapid channel switches */
     char req[256];
@@ -1746,7 +1746,7 @@ static int open_stream(const char *endpoint, uint64_t hz, const char *profile, u
             !strcmp(h.event, "start") && h.value[ID] == 1 && h.profile &&
             !strcmp(h.profile, profile) && h.value[HZ] == (long long)hz &&
             h.value[BANKS] == (long long)banks && h.value[DECIM] == 1 && h.value[SHIFT] == 4 &&
-            h.value[RATE_NUM] == 12000000 && h.value[RATE_DEN] == 1 &&
+            h.value[RATE_NUM] == expected_rate && h.value[RATE_DEN] == 1 &&
             h.value[FORMAT] == (!strcmp(profile, "full12") ? 4 : 3))
             return fd;
         fprintf(stderr, "pxs1ud-isdbc: receiver did not start the requested stream\n");
@@ -1816,7 +1816,8 @@ int main(int argc, char **argv)
         tsid = ch_tsid;
 
     bool is_full12 = !strcmp(profile, "full12");
-    if (!is_full12 && strcmp(profile, "raw12") != 0) {
+    bool is_raw14 = !strcmp(profile, "raw14");
+    if (!is_full12 && !is_raw14 && strcmp(profile, "raw12") != 0) {
         fprintf(stderr, "pxs1ud-isdbc: unsupported profile: %s\n", profile);
         return 2;
     }
@@ -1829,8 +1830,9 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
 
     /* Finite banks only if requested AND non-zero, otherwise 0 = indefinite streaming. */
-    unsigned bank_words = is_full12 ? 340 : 680;
-    const double fs = 12000000.0;
+    unsigned bank_words = is_full12 ? 340 : is_raw14 ? 156 : 680;
+    long long rate_hz = is_raw14 ? 14800000LL : 12000000LL;
+    const double fs = (double)rate_hz;
     uint64_t banks = (uint64_t)ceil(max_seconds * fs / bank_words);
 
     sock_reader sr;
@@ -1839,7 +1841,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "pxs1ud-isdbc: output initialization failed\n");
         return 1;
     }
-    int fd = open_stream(endpoint, hz, profile, banks, &sr);
+    int fd = open_stream(endpoint, hz, profile, banks, rate_hz, &sr);
     if (fd < 0) {
         tsmf_close(&tsmf);
         return g_stop ? 0 : 1;
@@ -1952,7 +1954,7 @@ int main(int argc, char **argv)
                         if (cal_retries < 2 && !g_stop) {
                             cal_retries++;
                             close_receiver(fd);
-                            fd = open_stream(endpoint, hz, profile, banks, &sr);
+                            fd = open_stream(endpoint, hz, profile, banks, rate_hz, &sr);
                             if (fd < 0) {
                                 exit_code = g_stop ? 0 : 1;
                                 break;

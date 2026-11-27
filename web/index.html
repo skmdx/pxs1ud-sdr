@@ -30,7 +30,7 @@ canvas{width:100%;display:block}#spectrum{height:clamp(240px,37vh,460px);cursor:
 <label>開始 (MHz)<input type="number" id="lo" value="400" step="any"></label><label>終了 (MHz)<input type="number" id="hi" value="450" step="any"></label>
 <label>ステップ (MHz)<input class="short" type="number" id="step" value="4" step="any"></label><label>面数 / 点<input class="short" type="number" id="banks" value="64" min="1" max="512"></label><label>繰り返し<input type="checkbox" id="repeat"></label></div>
 <div class="presets" id="presets"></div></section>
-<div class="fields"><label>プロファイル / スパン<select id="profile"><option value="full12">full12 · 12 bit / 12 Msps</option><option value="raw14">raw14 · 14.267 Msps</option><option value="raw12">raw12 · 12 Msps</option><option value="fir4">fir4 · 6 Msps</option><option>stride</option><optgroup id="subspans" label="FIR サブスパン"></optgroup></select></label>
+<div class="fields"><label>プロファイル / スパン<select id="profile"><option value="full12">full12 · 12 bit / 12 Msps</option><option value="raw14">raw14 · 14.8 Msps</option><option value="raw12">raw12 · 12 Msps</option><option value="fir4">fir4 · 6 Msps</option><option>stride</option><optgroup id="subspans" label="FIR サブスパン"></optgroup></select></label>
 <label>間引き<select id="decim" disabled><option>1</option><option selected>2</option><option>3</option><option>4</option></select></label>
 <label>シフト<select id="shift" disabled><option>0</option><option>1</option><option selected>2</option><option>3</option><option>4</option></select></label>
 <label>FFT 点数<select id="fft"><option>1024</option><option>2048</option><option selected>4096</option><option>8192</option></select></label>

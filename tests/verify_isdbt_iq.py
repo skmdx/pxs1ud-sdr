@@ -49,8 +49,8 @@ def verify_source_tree():
         (ROOT / "overlay/isdbt_iq.ld").read_text(),
         iq.assembler_profiles(),
     )
-    assert built == assembled and len(built) == 4484
-    assert iq.sha256(built).hexdigest() == "9284b815226da40c2da0b0002b4c8f3c78b0c30f60127cf530a612059bb542f4"
+    assert built == assembled and len(built) == 4960
+    assert iq.sha256(built).hexdigest() == "32bdf299e53d688fbbfbbcf374ebb31e3a87a68296343a5ade67413005444530"
     assert data_path("web", "index.html").is_file() and data_path("web", "analyzer.js").is_file()
 
 
@@ -98,7 +98,7 @@ def host(work, isdbc_exe):
             raise AssertionError("accepted truncated USB transfer")
     hz, token = 778000000, 7
     for name, shift, wire, counts in (("stride", 2, 0, [4,4,1]), ("stride", 4, 3, [4,4,1]),
-            ("fir4", 4, 1, [4,4,1]), ("raw12", 4, 3, [24,24,24,2]), ("raw14", 4, 3, [63,63,5]),
+            ("fir4", 4, 1, [4,4,1]), ("raw12", 4, 3, [24,24,24,2]), ("raw14", 4, 3, [104,104,5]),
             ("full12", 4, 4, [32,32,3])):
         p = iq.PROFILES[name]
         ratio, banks = p.decim or 2, sum(counts)
@@ -199,8 +199,8 @@ def verify_archives(work):
     rng = np.random.default_rng(12)
     for version, name, fmt in (("ISDB-IQ2", "stride", 0), ("ISDB-IQ2", "fir4", 1),
                                ("ISDB-IQ3", "raw12", 2), ("ISDB-IQ4", "raw14", 3),
-                               ("ISDB-IQ5", "full12", 4)):
-        p = iq.PROFILES[name]
+                               ("ISDB-IQ5", "full12", 4), ("ISDB-IQ7", "raw14", 3)):
+        p = iq.LEGACY_RAW14 if name == "raw14" and version != "ISDB-IQ7" else iq.PROFILES[name]
         decim = p.decim or 1
         limit = 1 << (p.bit_depth - 1)
         lanes = rng.integers(-limit, limit, (p.words // decim, 2), dtype="<i2" if fmt == 4 else "i1")
@@ -308,9 +308,9 @@ def verify_rtl_protocol():
                 c.sendall(b"".join(rtl.COMMAND.pack(k,0) for k in (8,9,10,14)))
                 time.sleep(.15)
                 assert events.empty()
-                c.sendall(rtl.COMMAND.pack(1,788_000_000)+rtl.COMMAND.pack(2,14_267_000))
+                c.sendall(rtl.COMMAND.pack(1,788_000_000)+rtl.COMMAND.pack(2,14_800_000))
                 assert events.get(timeout=3)==("idle",)
-                assert events.get(timeout=3)==("tune",787_998_424,14_266_667)
+                assert events.get(timeout=3)==("tune",787_998_424,14_800_000)
                 assert c.recv(2,socket.MSG_WAITALL)==bytes((128,129))
             assert events.get(timeout=3)==("idle",)
         finally:
@@ -617,27 +617,29 @@ def transmit_qam(exe, work, multiplex):
     pulse[other] = (np.sin(np.pi*u*(1-alpha)) + 4*alpha*u*np.cos(np.pi*u*(1+alpha))) / (
         np.pi*u*(1-(4*alpha*u)**2))
     pulse[~other] = 1+alpha*(4/np.pi-1)
-    length = round(len(values)*12000000/5274000)
-    center = np.asarray(resample(lfilter(pulse, [1.], up), length))
-    t = np.arange(length)/12000000
-    seq = rng.choice(np.arange(-7,8,2),len(values)) + 1j*rng.choice(np.arange(-7,8,2),len(values))
-    up[::4] = seq/np.sqrt(42)
-    adjacent = np.asarray(resample(lfilter(pulse, [1.], up), length)) * np.exp(2j*np.pi*6000000*t)
-    cfo = -17000 if multiplex else 24000
-    useful = center*np.exp(2j*np.pi*cfo*t)
-    # A +40 ppm symbol-clock offset exercises the steady-state timing handoff.
-    samples = resample(useful + .45*adjacent, round(length*1.000040))
-    for name in ("raw12", "full12"):
-        wide = name == "full12"
-        for wave, present in ((useful + 1.5*adjacent, True), (adjacent, False)):
-            lanes = np.column_stack((np.real(wave), np.imag(wave)))
-            data = np.rint(lanes*(400 if wide else 24)).astype("<i2" if wide else "i1").tobytes()
-            offset = iq.qam_offset(data, iq.PROFILES[name].rate(1), 2 if wide else 1)
-            assert abs(offset-cfo)<160 if present else np.isnan(offset), (name, offset)
-        if exe is not None:
-            verify_standalone_samples(exe, work, name, samples, expected, multiplex)
-            if not multiplex:
-                verify_standalone_samples(exe, work, name, adjacent, b"", False, carrier=False)
+    for fs_nom, names in ((12000000, ("raw12", "full12")), (14800000, ("raw14",))):
+        length = round(len(values)*fs_nom/5274000)
+        up[::4] = values
+        center = np.asarray(resample(lfilter(pulse, [1.], up), length))
+        t = np.arange(length)/fs_nom
+        seq = rng.choice(np.arange(-7,8,2),len(values)) + 1j*rng.choice(np.arange(-7,8,2),len(values))
+        up[::4] = seq/np.sqrt(42)
+        adjacent = np.asarray(resample(lfilter(pulse, [1.], up), length)) * np.exp(2j*np.pi*6000000*t)
+        cfo = -17000 if multiplex else 24000
+        useful = center*np.exp(2j*np.pi*cfo*t)
+        # A +40 ppm symbol-clock offset exercises the steady-state timing handoff.
+        samples = resample(useful + .45*adjacent, round(length*1.000040))
+        for name in names:
+            wide = name == "full12"
+            for wave, present in ((useful + 1.5*adjacent, True), (adjacent, False)):
+                lanes = np.column_stack((np.real(wave), np.imag(wave)))
+                data = np.rint(lanes*(400 if wide else 24)).astype("<i2" if wide else "i1").tobytes()
+                offset = iq.qam_offset(data, iq.PROFILES[name].rate(1), 2 if wide else 1)
+                assert abs(offset-cfo)<160 if present else np.isnan(offset), (name, offset)
+            if exe is not None:
+                verify_standalone_samples(exe, work, name, samples, expected, multiplex)
+                if not multiplex:
+                    verify_standalone_samples(exe, work, name, adjacent, b"", False, carrier=False)
 
 
 def assemble(work, prefix):
@@ -1066,9 +1068,6 @@ def firmware(language, image, syms):
             seen += 1
             m.word(DMA+0x24,base+(seen%p.ring_banks)*size+(1 if fault=="align" else 0))
             tick = period*p.ring_banks if fault=="lap" else period-2
-            if fault=="pre" and seen==2:
-                m.word(DMA+0x24,base+size)
-                tick=(p.ring_banks-1)*period
             m.word(timer,(m.word(timer)-tick)&0xffffffff)
 
         def after_pack():
@@ -1076,8 +1075,8 @@ def firmware(language, image, syms):
             if fault=="post":
                 m.word(DMA+0x24,base)
                 tick = (p.ring_banks-1)*period
-            if fault=="pre":
-                m.word(DMA+0x24,base+2*size)
+            if fault=="pre" and seen==p.frame_banks(0,decim):
+                m.word(DMA+0x24,base+((seen+1)%p.ring_banks)*size)
                 tick=period
             if fault=="back":
                 m.word(DMA+0x24,base)
@@ -1099,6 +1098,9 @@ def firmware(language, image, syms):
             sent += count
             slot_sequence.append(count)
             pending[ptr] = (addr,body)
+            if fault=="pre":
+                m.word(DMA+0x24,base+(seen%p.ring_banks)*size)
+                m.word(timer,(m.word(timer)-(p.ring_banks-1)*period)&0xffffffff)
             if fault not in ("queue", "delayed_tx", "stuck_tx"):
                 m.callback(tx_done,ptr)
                 pending.pop(ptr)
@@ -1172,19 +1174,19 @@ def firmware(language, image, syms):
         assert burst("stride",1,2,shift)==(0,0)
         assert burst("stride",1,2,shift,"clip")== (0,0)
     for name, banks, ratio, shift in (("stride",4,3,2),("stride",1,1,0),
-                                      ("fir4",5,2,4),("raw12",73,1,4),("raw14",65,1,4),("full12",98,1,4)):
+                                      ("fir4",5,2,4),("raw12",73,1,4),("raw14",106,1,4),("full12",98,1,4)):
         assert burst(name,banks,ratio,shift)==(0,0)
     for fault,expected_status in (("old_tx",(3,0)),("diagnostic",(3,0)),("stall",(1,1)),
                                  ("lap",(2,2)),("align",(2,3)),("back",(2,5))):
         for name in ("raw14","full12"):
             assert burst(name,3,1,4,fault)==expected_status, (name,fault)
     assert burst("raw12",73,1,4,"queue")== (5,0)
-    assert burst("raw14",190,1,4,"queue")== (5,0)
+    assert burst("raw14",313,1,4,"queue")== (5,0)
     assert burst("full12",97,1,4,"queue")== (5,0)
-    assert burst("raw14",127,1,4,"delayed_tx")== (0,0)
+    assert burst("raw14",209,1,4,"delayed_tx")== (0,0)
     for name in ("raw12","raw14","full12"):
         assert burst(name,3,1,4,"post")== (2,6)
-        assert burst(name,3,1,4,"pre")== (2,4)
+        assert burst(name,iq.PROFILES[name].frame_banks(0,1)+1,1,4,"pre")== (2,4)
     for fault,code,stage in (("apply",6,8),("divider",6,8),("readback",6,8),("restore",7,9),("locked",7,9)):
         assert burst("raw14",1,1,4,fault)==(code,stage)
     m.word(state,0)

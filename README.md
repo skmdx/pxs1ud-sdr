@@ -1,6 +1,6 @@
 # PX-S1UD の広帯域 I/Q 取得と ISDB-C 復調
 
-`ISDB-IQ6` は Siano RIO の純正 ISDB-T 07.03.09 に適用する RAM オーバーレイです。
+`ISDB-IQ7` は Siano RIO の純正 ISDB-T 07.03.09 に適用する RAM オーバーレイです。
 `pxs1ud-iq capture` は検証済みの物理面を録画し、`pxs1ud-iq stream` は符号付きの I, Q を交互に標準出力へ送ります。
 単体 C 復調器 `pxs1ud-isdbc` は J.83 Annex C の 5.274 MBd・64-QAM を MPEG-2 TS に復調します。
 
@@ -8,7 +8,7 @@
 |---|---:|---:|---|
 | `raw12` | 12 Msps | 680 | ライブ既定。間引きなし、24 MB/s |
 | `full12` | 12 Msps | 340 | 間引きなし、各レーンの全12ビットを保存。録画 36 MB/s、標準出力 48 MB/s |
-| `raw14` | 214/15 Msps | 256 | 間引きなし。取得時だけクロックを切替 |
+| `raw14` | 14.8 Msps | 156 | 間引きなし、29.6 MB/s。取得時だけ PLL2 を 222 MHz へ切替 |
 | `fir4` | 6 Msps | 4,080 | 4 タップ対称 FIR、12 MB/s |
 | `stride` | 12 Msps ÷ 間引き比 | 4,080 | 録画既定。間引き比 1～4、シフト 0～4 |
 
@@ -36,7 +36,7 @@ meson install -C build
 
 インストールせずにビルドディレクトリから直接実行する場合は `meson devenv -C build` を使います。
 
-Siano 純正ファームウェアおよび生成済みバイナリブロブはリポジトリに同梱・再配布しません。ビルド時に純 Python アセンブラ `overlay/arc_overlay.py` が `overlay/isdbt_iq.S` と `overlay/isdbt_iq.ld` から `ISDB-IQ6` オーバーレイを生成し、実行時に利用者が用意した `/lib/firmware/isdbt_rio.inp` と **ホストの RAM 上でのみ** 合成して受信機の揮発 SRAM にウォームロードします。原本ハッシュ、転送チェックサム、起動後の版名を照合します。
+Siano 純正ファームウェアおよび生成済みバイナリブロブはリポジトリに同梱・再配布しません。ビルド時に純 Python アセンブラ `overlay/arc_overlay.py` が `overlay/isdbt_iq.S` と `overlay/isdbt_iq.ld` から `ISDB-IQ7` オーバーレイを生成し、実行時に利用者が用意した `/lib/firmware/isdbt_rio.inp` と **ホストの RAM 上でのみ** 合成して受信機の揮発 SRAM にウォームロードします。原本ハッシュ、転送チェックサム、起動後の版名を照合します。
 
 ```sh
 pxs1ud-iq load
@@ -117,7 +117,7 @@ meson test -C build-fw
 
 ## 単体 C 復調器と mirakc 連携（ISDB-C BS）
 
-`pxs1ud-isdbc` はネイティブ IQ サーバから 12 Msps の `raw12`（既定）または `full12` を受信し、J.83 Annex C の 64-QAM を復調します。`--channel MHz:TSID` で TSMF 多重から選んだ 188 バイト TS を標準出力に、`--stats` で MER・RS・出力統計を終了時に標準エラーへ出します。`--seconds` の省略または `0` は連続受信、正値は指定秒数の有限取得です。有限取得で入力が欠けた場合や指定 TS のパケットを出力できなかった場合は異常終了します。
+`pxs1ud-isdbc` はネイティブ IQ サーバから `raw12`（既定、12 Msps）、`raw14`（14.8 Msps）、または `full12`（12 Msps・12 bit）を受信し、J.83 Annex C の 64-QAM を復調します。`--channel MHz:TSID` で TSMF 多重から選んだ 188 バイト TS を標準出力に、`--stats` で MER・RS・出力統計を終了時に標準エラーへ出します。`--seconds` の省略または `0` は連続受信、正値は指定秒数の有限取得です。有限取得で入力が欠けた場合や指定 TS のパケットを出力できなかった場合は異常終了します。
 
 ```sh
 pxs1ud-isdbc --channel "$channel" --b25 --seconds 5 --stats > decoded.ts

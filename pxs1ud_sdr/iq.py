@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
-"""ISDB-IQ6 overlay image builder, wire-format converters and capture archive decoder."""
+"""ISDB-IQ7 overlay image builder, wire-format converters and capture archive decoder."""
 import ctypes
 from dataclasses import dataclass
 from fractions import Fraction
@@ -17,11 +17,19 @@ BASE = 0x40260
 TAIL = 0x551a4
 LABEL = 0x52d14
 STOCK = b"SMS-ISDBT 07.03.09 RIO"
-VERSION = b"ISDB-IQ6"
-OLD_STREAMS = tuple(b"ISDB-IQ1" + suffix for suffix in (b"", b"a", b"b", b"c", b"d")) + (b"ISDB-IQ2", b"ISDB-IQ3", b"ISDB-IQ4", b"ISDB-IQ5")
+VERSION = b"ISDB-IQ7"
+OLD_STREAMS = tuple(b"ISDB-IQ1" + suffix for suffix in (b"", b"a", b"b", b"c", b"d")) + (
+    b"ISDB-IQ2",
+    b"ISDB-IQ3",
+    b"ISDB-IQ4",
+    b"ISDB-IQ5",
+    b"ISDB-IQ6",
+)
 FREQ_MIN, FREQ_MAX = 32_050_000, 1_255_500_000
 BAND3_START = 356_000_000
 BAND3_LITERALS = (0x40e12, 0x41be6, 0x4b8d0, 0x50d20)
+SEL11_ROWS = ((0x52bac, 0x0003006b), (0x52bd0, 0x0004006b))
+SEL11_SYSCLK_LITERAL = 0x4dc48
 STOCK_SHA256 = "054520642d5d09cb7ab7d08dbd6fd9ba9365de56adf2e7d7d06927f9845ff818"
 HOOKS = ((0x40262, 8), (0x425c2, 6), (0x42692, 6), (0x487f2, 8),
          (0x4312c, 4), (0x49156, 4), (0x50250, 4), (0x4367a, 4))
@@ -83,11 +91,12 @@ class Profile:
 
 
 RAW_SLOTS = (0x8000,) * 3
+LEGACY_RAW14 = Profile(3, 11, 214000000, 256, 8, DCCM, RAW_SLOTS, 1)
 PROFILES = {
     "stride": Profile(0, 8, 180000000, 4080, 3, BACKUP, (0x4100,) * 3, 0),
     "fir4": Profile(1, 8, 180000000, 4080, 3, BACKUP, (0x4100,) * 3, 2),
     "raw12": Profile(2, 8, 180000000, 680, 3, DCCM, RAW_SLOTS, 1),
-    "raw14": Profile(3, 11, 214000000, 256, 8, DCCM, RAW_SLOTS, 1),
+    "raw14": Profile(3, 11, 222000000, 156, 13, DCCM, RAW_SLOTS, 1),
     "full12": Profile(4, 8, 180000000, 340, 6, DCCM, RAW_SLOTS, 1, 3),
 }
 
@@ -97,12 +106,12 @@ SIGNED_INTERLEAVED, OFFSET_PAIRED, SIGNED_PAIRED, SIGNED_ROTATED, XOR24_12BIT = 
 
 def wire_format(profile, shift, version=VERSION):
     if profile == "full12":
-        if version not in (b"ISDB-IQ5", VERSION) or shift != 4:
+        if version not in (b"ISDB-IQ5", b"ISDB-IQ6", VERSION) or shift != 4:
             raise ValueError("full12 requires IQ5 or newer with shift=4")
         return XOR24_12BIT
     if profile == "fir4":
         return OFFSET_PAIRED
-    if version in (b"ISDB-IQ4", b"ISDB-IQ5", VERSION) and shift == 4:
+    if version in (b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", VERSION) and shift == 4:
         return SIGNED_ROTATED
     if version == b"ISDB-IQ3" and shift == 4:
         return SIGNED_PAIRED
@@ -233,6 +242,23 @@ def build(stock):
         if (high << 16 | low) != 360_000_000:
             raise ValueError(f"unexpected stock Band 3 threshold at {address:#x}")
         struct.pack_into("<HH", image, offset, BAND3_START >> 16, BAND3_START & 0xffff)
+    # Keep PLL1 at stock 193 MHz on selector 11 so CDC stays glitch-free at 222 MHz (14.8 Msps).
+    sysclk_11 = PROFILES["raw14"].sysclk
+    for row_addr, exp_r2m2 in SEL11_ROWS:
+        offset = 12 + row_addr - BASE
+        words = list(struct.unpack_from("<9I", stock, offset))
+        if (words[1], words[2], words[3], words[4], words[6]) != (0x000400c0, 0x020000c0, exp_r2m2, 0x258000d6, 0x01c00101):
+            raise ValueError(f"unexpected stock selector 11 row at {row_addr:#x}")
+        words[1], words[2] = 0x000400c1, 0x020000c1
+        words[3] = (exp_r2m2 & 0xffff0000) | (sysclk_11 // 2_000_000)
+        words[4] = 0x25b20000 | (sysclk_11 // 1_000_000)
+        words[6] = 0x01c10101
+        struct.pack_into("<9I", image, offset, *words)
+    clk_offset = 12 + SEL11_SYSCLK_LITERAL - BASE
+    high, low = struct.unpack_from("<HH", stock, clk_offset)
+    if (high << 16 | low) != 214_000_000:
+        raise ValueError("unexpected stock selector 11 readback frequency")
+    struct.pack_into("<HH", image, clk_offset, sysclk_11 >> 16, sysclk_11 & 0xffff)
     pos = 0
     for address, size in HOOKS:
         start = 12 + address - BASE
@@ -258,8 +284,8 @@ def recording_metadata(directory):
             meta["banks"] != meta["received"] or meta["overrun"] or meta["decim"] not in ratios):
         raise ValueError("incomplete I/Q recording")
     version = meta["version"].encode()
-    if version in (b"ISDB-IQ3", b"ISDB-IQ4", b"ISDB-IQ5", VERSION):
-        profile = PROFILES[meta["profile"]]
+    if version in (b"ISDB-IQ3", b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", VERSION):
+        profile = LEGACY_RAW14 if meta["profile"] == "raw14" and version != VERSION else PROFILES[meta["profile"]]
         profile.validate(meta["banks"], meta["decim"], meta["shift"])
         rate = profile.rate(meta["decim"])
         if (meta["rate_num"], meta["rate_den"]) != (rate.numerator, rate.denominator):
@@ -270,7 +296,7 @@ def recording_metadata(directory):
     else:
         meta["profile"] = meta.get("filter", "stride")
         meta["wire_format"] = wire_format(meta["profile"], meta.get("shift"), version)
-    profile = PROFILES[meta["profile"]]
+        profile = PROFILES[meta["profile"]]
     if (directory / profile.filename).stat().st_size != profile.sample_bytes * meta["banks"] * words // meta["decim"]:
         raise ValueError("sample file length does not match verified capture")
     return meta
@@ -281,8 +307,8 @@ def decode(directory, output):
 
     meta = recording_metadata(directory)
     profile = meta["profile"]
-    rate = PROFILES[profile].rate(meta["decim"])
-    p = PROFILES[profile]
+    p = LEGACY_RAW14 if profile == "raw14" and meta["version"].encode() != VERSION else PROFILES[profile]
+    rate = p.rate(meta["decim"])
     data = unpack_iq((directory / p.filename).read_bytes(), meta["wire_format"])
     raw = np.frombuffer(data, dtype="<i2" if p.bit_depth == 12 else "i1")
     lanes = raw.reshape(-1, 2).astype(np.float32)

@@ -165,8 +165,8 @@ version:
     adc r0,r0,0
     st r0,[\addr,\off+4]
     .endm
-/* r16=profile, r17=bank bytes, r18=next bank base, r19=TX slot,
-   r20=descriptor, r21=frame base, r22=produced unread bytes, r25=TX cursor. */
+/* r16=profile, r17=bank bytes, r18=next bank base, r19=DMA cursor,
+   r20=remaining frame banks, r21=unsubmitted banks, r22=unread bytes, r25=TX cursor. */
 stream:
     push_s blink
     .irp R,r13,r15,r16,r17,r18,r19,r20,r21,r22,r23,r24,r25,r26,r27
@@ -314,10 +314,54 @@ read_clock:
     st.di r0,[r15]
     mov r0,0
     st.di r0,[r15]
-    mov r19,0
+    /* Pre-initialize constant IQB3 header words and scatter descriptors before starting DMA. */
+    ld r5,[r14,16]
+    ld r1,[r14,28]
+    brne r1,4,init_fmt_ready
+    mov r3,full_range_formats
+    ldb r3,[r3,r5]
+    asl r3,r3,24
+    or r5,r5,r3
+init_fmt_ready:
+    asl r1,r1,16
+    or r5,r5,r1
+    ld r1,[r14,24]
+    asl r1,r1,8
+    or r5,r5,r1
+    mov r6,0
+    ld r7,[r16,36]
+init_slots:
+    asl r0,r6,5
+    add r3,r0,descs
+    add2 r1,r16,r6
+    ld r4,[r1,40]
+    mov r0,block_tag
+    st r0,[r4]
+    ld r0,[r14,12]
+    st r0,[r4,4]
+    ld r0,[r14,32]
+    st r0,[r4,20]
+    st r5,[r4,24]
+    mov r0,0x010b02b5
+    st r0,[r3]
+    mov_s r0,5
+    stw r0,[r3,6]
+    add r0,r3,12
+    st r0,[r3,8]
+    st r4,[r3,12]
+    mov_s r0,0
+    st r0,[r3,16]
+    st r0,[r3,20]
+    add r6,r6,1
+    cmp r6,r7
+    blo init_slots
+    mov r0,0
+    st r0,[r13,52]
+    st r0,[r13,72]
+    mov r19,r18
+    mov r21,0
     mov r22,0
     mov r25,0
-    st r18,[r14,cursor]
     ld.di r24,[timer]
     st r24,[r13,84]          /* time of last observed cursor progress */
     st r24,[r13,88]          /* last time accumulated into the 64-bit elapsed count */
@@ -329,6 +373,8 @@ read_clock:
     ld r27,[r16,12]
 next_bank:
     mov r23,32768
+    cmp r22,r17
+    bhs bank_ready
 poll:
     bl observe
     cmp r22,r17
@@ -346,28 +392,29 @@ no_progress:
     mov r0,1
     b stop
 bank_ready:
-    ld r5,[r13,88]
-    sub r5,r5,r24
-    inc64 r14,elapsed,r5
-    st r24,[r13,88]
     mov r9,4
     sub r0,r27,r26
     cmp r22,r0
     bhs lost
-    ld r1,[r14,first_ready]
-    cmp r1,0
-    bne have_first_ready
-    ld r1,[r14,elapsed]
-    st r1,[r14,first_ready]
-have_first_ready:
     brne r25,0,append_bank
-    asl r0,r19,5
-    add r20,r0,descs
-    ld r0,[r20,28]
+    ld r1,[r14,first_ready]
+    brne r1,0,have_first_ready
+    ld r5,[r13,88]
+    sub r5,r5,r24
+    st r5,[r14,elapsed]
+    st r5,[r14,first_ready]
+    st r24,[r13,88]
+have_first_ready:
+    ld r2,[r13,72]
+    asl r0,r2,5
+    add r3,r0,descs
+    ld r0,[r3,28]
     cmp r0,0
     bne queue_full
-    add2 r1,r16,r19
-    ld r21,[r1,40]
+    st r3,[r13,76]
+    add2 r1,r16,r2
+    ld r4,[r1,40]
+    st r4,[r13,80]
     ld r0,[r1,52]
     ld r1,[r16,8]
     cmp r1,dccm
@@ -375,50 +422,72 @@ have_first_ready:
     ld r0,[r14,24]
     asl r0,r0,1
 frame_capacity:
-    st r0,[r13,52]
-    mov r0,block_tag
-    st r0,[r21]
-    ld r0,[r14,12]
-    st r0,[r21,4]
+    ld r1,[r14,20]
+    breq r1,0,frame_banks_ready
+    ld r2,[r14,packed_count]
+    sub r1,r1,r2
+    min r0,r0,r1
+frame_banks_ready:
+    mov r20,r0
+    st r0,[r4,16]
     ld r0,[r14,packed_count]
     add.f r0,r0,1
-    st r0,[r21,8]
+    st r0,[r4,8]
     ld r0,[r14,packed_count+4]
     adc r0,r0,0
-    st r0,[r21,12]
-    mov r0,0
-    st r0,[r21,16]
-    ld r0,[r14,32]
-    st r0,[r21,20]
-    ld r0,[r14,16]
-    ld r1,[r14,28]
-    brne r1,4,frame_format_ready
-    mov r3,full_range_formats
-    ldb r3,[r3,r0]
-    asl r3,r3,24
-    or r0,r0,r3
-frame_format_ready:
-    asl r1,r1,16
-    or r0,r0,r1
-    ld r1,[r14,24]
-    asl r1,r1,8
-    or r0,r0,r1
-    st r0,[r21,24]
-    add r25,r21,28
+    st r0,[r4,12]
+    add r25,r4,28
 append_bank:
     mov r2,r25
     mov r1,r18
-    ld r0,[r14,16]
-    cmp r0,profile_full12
+    cmp r16,profiles+64*profile_full12
     beq xor24_setup
-    cmp r0,profile_fir4
+    cmp r16,profiles+64*profile_stride
+    beq stride_bank
+    cmp r16,profiles+64*profile_fir4
     beq fir_bank
-    ld r3,[r16,32]
-    cmp r3,1
-    bne stride_bank
     ld r4,[r16]
     mov r12,4
-    b full_range_setup
+full_range_setup:
+    lsr r10,r4,2
+    sub lp_count,r10,1
+    mov r7,0x0ff00ff0
+    ld.di r23,[timer]
+    mov.f r23,r23
+    ld.ab.di r0,[r1,r12]
+    ld.ab.di r3,[r1,r12]
+    ld.ab.di r4,[r1,r12]
+    ld.ab.di r8,[r1,r12]
+    .macro signed_quad prefetch
+    and r5,r0,r7
+    and r6,r3,r7
+    .if \prefetch
+    ld.ab.di r0,[r1,r12]
+    .endif
+    and r9,r4,r7
+    ror r6,r6,24
+    .if \prefetch
+    ld.ab.di r3,[r1,r12]
+    .endif
+    and r11,r8,r7
+    or r5,r5,r6
+    .if \prefetch
+    ld.ab.di r4,[r1,r12]
+    .endif
+    ror r11,r11,24
+    st.ab r5,[r2,4]
+    or r9,r9,r11
+    .if \prefetch
+    ld.ab.di r8,[r1,r12]
+    .endif
+    st.ab r9,[r2,4]
+    .endm
+pack_full_range:
+    lp full_range_last
+    signed_quad 1
+full_range_last:
+    signed_quad 0
+    b packed
 fir_bank:
     .irp R,16,17,18,19
     st r\R,[r13,56+4*(\R-16)]
@@ -547,37 +616,6 @@ pack_checked_end:
     checked_pair r4,r5,r6,r7,1
     checked_pair r6,r7,r4,r5,0
     b packed
-full_range_setup:
-    lsr r10,r4,2
-    sub lp_count,r10,1
-    mov r7,0x0ff00ff0
-    ld.di r23,[timer]
-    mov.f r23,r23
-    ld.ab.di r0,[r1,r12]
-    ld.ab.di r3,[r1,r12]
-    ld.ab.di r4,[r1,r12]
-    ld.ab.di r8,[r1,r12]
-    .macro signed_pair a,b,prefetch
-    and r5,\a,r7
-    .if \prefetch
-    ld.ab.di \a,[r1,r12]
-    .endif
-    and r6,\b,r7
-    ror r6,r6,24
-    .if \prefetch
-    ld.ab.di \b,[r1,r12]
-    .endif
-    or r5,r5,r6
-    st.ab r5,[r2,4]
-    .endm
-pack_full_range:
-    lp full_range_last
-    signed_pair r0,r3,1
-    signed_pair r4,r8,1
-full_range_last:
-    signed_pair r0,r3,0
-    signed_pair r4,r8,0
-    b packed
 
 /* Each XOR puts one nibble from each lane of d into the unused high bits.
    Recover d from those bits before undoing the three XORs on the host. */
@@ -620,18 +658,7 @@ pack_xor24:
 xor24_last:
     xor_group 0
 packed:
-    ld.di r0,[timer]
-    sub r23,r23,r0
     mov r25,r2
-    ld r1,[r14,pack_min]
-    cmp r1,0
-    mov.eq r1,r23
-    min r1,r1,r23
-    st r1,[r14,pack_min]
-    ld r1,[r14,pack_max]
-    max r1,r1,r23
-    st r1,[r14,pack_max]
-    inc64 r14,pack_sum,r23
     bl observe
     sub r2,r27,r26
     mov r9,6
@@ -641,54 +668,108 @@ packed:
     add r18,r18,r17
     cmp r18,r27
     mov.eq r18,r26
-    inc64 r14,packed_count,1
-    ld r0,[r21,16]
-    add r0,r0,1
-    st r0,[r21,16]
-    ld r1,[r13,52]
-    breq r0,r1,submit_frame
-    ld r0,[r14,20]
-    cmp r0,0
-    beq next_bank
-    ld r1,[r14,packed_count]
-    cmp r1,r0
-    blo next_bank
+    sub r23,r23,r24
+    ld r1,[r14,pack_min]
+    breq r1,0,store_pack_min
+    cmp r23,r1
+    bhs keep_pack_min
+store_pack_min:
+    st r23,[r14,pack_min]
+keep_pack_min:
+    ld r1,[r14,pack_max]
+    cmp r23,r1
+    blo keep_pack_max
+    beq keep_pack_max
+    st r23,[r14,pack_max]
+keep_pack_max:
+    inc64 r14,pack_sum,r23
+    add r21,r21,1
+    sub.f r20,r20,1
+    bz submit_frame
+    asl r0,r17,1
+    cmp r22,r0
+    bhi check_mid_elapsed
+    ld r2,[r13,52]
+    asl r0,r2,5
+    add r3,r0,descs
+    ld r0,[r3,28]
+    brne r0,2,check_mid_elapsed
+    bl try_kick_hif
+    bl observe
+check_mid_elapsed:
+    cmp r20,2
+    bne next_bank
+    ld r5,[r13,88]
+    sub r5,r5,r24
+    inc64 r14,elapsed,r5
+    st r24,[r13,88]
+    b next_bank
 submit_frame:
-    sub r1,r25,r21
-    mov r0,0x010b02b5     /* 693, source 11, destination 1 */
-    st r0,[r20]
-    add r0,r1,8
-    stw r0,[r20,4]
-    mov_s r0,5
-    stw r0,[r20,6]
-    add r0,r20,12
-    st r0,[r20,8]
-    st r21,[r20,12]
-    mov_s r0,0
-    st r0,[r20,16]
-    st r0,[r20,20]
-    st r1,[r20,24]
-    mov_s r0,1
-    st r0,[r20,28]
-    mov r0,r20
-    bl msg_submit
-    ld r1,[r14,packed_count]
-    st r1,[r14,submitted]
-    ld r2,[r14,packed_count+4]
-    st r2,[r14,submitted+4]
-    inc64 r14,frames,1
-    add r19,r19,1
-    ld r0,[r16,36]
-    cmp r19,r0
-    mov.eq r19,0
+    inc64 r14,packed_count,r21
+    mov r21,0
+    ld r3,[r13,76]
+    ld r4,[r13,80]
+    sub r1,r25,r4
     mov r25,0
+    add r0,r1,8
+    stw r0,[r3,4]
+    st r1,[r3,24]
+    mov_s r0,2
+    st r0,[r3,28]
+    ld r2,[r13,72]
+    add r2,r2,1
+    ld r0,[r16,36]
+    cmp r2,r0
+    mov.eq r2,0
+    st r2,[r13,72]
+    bl try_kick_hif
     ld r0,[r14,20]
-    cmp r0,0
-    beq next_bank
+    breq r0,0,after_submit
+    ld r1,[r14,packed_count]
     cmp r1,r0
-    blo next_bank
+    bhs stream_done
+after_submit:
+    bl observe
+    b next_bank
+stream_done:
     mov r0,0
     b stop
+/* Keep USB hardware double-buffered (<= 2 descriptors in HIF) so msg_submit
+   never collides with two back-to-back HIF completion interrupts. */
+try_kick_hif:
+    ld r2,[r13,52]
+    asl r0,r2,5
+    add r3,r0,descs
+    ld r0,[r3,28]
+    brne r0,2,kick_done
+    ld r0,[descs+28]
+    ld r1,[descs+60]
+    ld r4,[descs+92]
+    and r0,r0,1
+    and r1,r1,1
+    and r4,r4,1
+    add r0,r0,r1
+    add r0,r0,r4
+    cmp r0,2
+    bhs kick_done
+    push_s blink
+    mov_s r0,1
+    st r0,[r3,28]
+    ld r4,[r3,12]
+    ld r4,[r4,16]
+    inc64 r14,submitted,r4
+    inc64 r14,frames,1
+    ld r2,[r13,52]
+    add r2,r2,1
+    ld r0,[r16,36]
+    cmp r2,r0
+    mov.eq r2,0
+    st r2,[r13,52]
+    mov r0,r3
+    bl msg_submit
+    pop_s blink
+kick_done:
+    j_s [blink]
 /* Bound the time between observations before unwrapping the modulo cursor.
    Store the earlier timestamp so a preemption around the cursor is included. */
 observe:
@@ -708,10 +789,9 @@ observe:
     blo lost
     cmp r2,r27
     bhs lost
-    ld r5,[r14,cursor]
-    st r2,[r14,cursor]
     sub r1,r27,r26
-    sub.f r5,r2,r5
+    sub.f r5,r2,r19
+    mov r19,r2
     add.mi r5,r5,r1
     /* At the fastest profile and slowest qualified timer, <16 words/tick.
        Allow two tick edges and a DMA burst at the observation boundary. */
@@ -732,7 +812,11 @@ lost:
 queue_full:
     mov r0,5
 stop:
+    st r19,[r14,cursor]
     mov r19,r0
+    breq r21,0,flushed_packed
+    inc64 r14,packed_count,r21
+flushed_packed:
     mov r0,0
     st.di r0,[mux]
     st.di r0,[r15]
@@ -786,36 +870,70 @@ clock_error:
 return_loan:
     ld r0,[r16,8]
     cmp r0,dccm
-    bne release_owner
+    bne flush_or_drop_tx
     mov r0,backup
     mov r1,dccm
     bl copy_pages
+flush_or_drop_tx:
+    breq r19,0,drain_queued_tx
+    .irp off,28,60,92
+    ld r0,[descs+\off]
+    cmp r0,2
+    mov.eq r0,0
+    st r0,[descs+\off]
+    .endr
     ld r0,[r16,16]
     cmp r0,11
     bne release_owner
-    /* Completion callbacks run with interrupts enabled. Keep the USB clock
-       unchanged until every submitted descriptor has been returned. */
-    ld.di r4,[timer]
-    mov r6,8000000
-wait_tx:
-    sub.f r6,r6,1
-    bz restore_failed
-    ld.di r0,[timer]
-    sub r0,r4,r0
-    cmp r0,500000
-    bhs restore_failed
+    b start_wait_tx
+drain_queued_tx:
+    bl try_kick_hif
     ld r0,[descs+28]
     ld r1,[descs+60]
     ld r2,[descs+92]
+    breq r0,2,start_wait_tx
+    breq r1,2,start_wait_tx
+    breq r2,2,start_wait_tx
+    ld r0,[r16,16]
+    cmp r0,11
+    bne release_owner
+start_wait_tx:
+    /* Completion callbacks run with interrupts enabled. Keep the USB clock
+       unchanged until every submitted descriptor has been returned. */
+    ld.di r20,[timer]
+    mov r21,8000000
+wait_tx:
+    sub.f r21,r21,1
+    bz restore_failed
+    ld.di r0,[timer]
+    sub r0,r20,r0
+    cmp r0,500000
+    bhs restore_failed
+    bl try_kick_hif
+    ld r0,[descs+28]
+    ld r1,[descs+60]
+    ld r2,[descs+92]
+    breq r19,0,wait_all_if_11
     or r0,r0,r1
     or.f r0,r0,r2
     bnz wait_tx
-    ld.di r4,[timer]
+    b after_wait_tx
+wait_all_if_11:
+    breq r0,2,wait_tx
+    breq r1,2,wait_tx
+    breq r2,2,wait_tx
+    ld r3,[r16,16]
+    brne r3,11,release_owner
+    or r0,r0,r1
+    or.f r0,r0,r2
+    bnz wait_tx
+after_wait_tx:
+    ld.di r20,[timer]
 settle_tx:
-    sub.f r6,r6,1
+    sub.f r21,r21,1
     bz restore_failed
     ld.di r0,[timer]
-    sub r0,r4,r0
+    sub r0,r20,r0
     cmp r0,2000
     blo settle_tx
     mov r0,8
