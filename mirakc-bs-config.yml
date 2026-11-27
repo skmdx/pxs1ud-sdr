@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+# Merge these channel and tuner entries into the mirakc configuration.
+
+# Replace the example frequency and transport-stream ID with your cable lineup.
+channels:
+  - name: Cable BS
+    type: BS
+    channel: '423:0x1234'
+
+tuners:
+  - name: PX-S1UD ISDB-C
+    types: [BS]
+    command: >-
+      /opt/bin/pxs1ud-isdbc-bs --channel {{{channel}}}
+    decoded: true

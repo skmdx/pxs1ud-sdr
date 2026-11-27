@@ -1,0 +1,1269 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+"""Offline tests for the ISDB overlay, its Siano frames and its ARC machine code."""
+import argparse
+from collections.abc import Callable
+import io
+import os
+import json
+import numpy as np
+from functools import reduce
+from operator import xor
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import time
+from tempfile import TemporaryDirectory
+
+import isdbt_iq as iq
+import isdbt_iq_probe as probe
+
+DMA, MUX, TAP = 0x856000, 0x840280, 0x8403b0
+SAMPLES = 0xe51000
+PACKET, STACK, RETURN = 0x210000, 0x180000, 0x30000
+
+
+def rotated_pairs(lanes):
+    paired = lanes.reshape(-1,4)[:,[0,2,1,3]].copy().view("<u4").ravel()
+    return ((paired << 4) | (paired >> 28)).tobytes()
+
+
+def xor24(lanes):
+    x = lanes.astype("<u4") & 4095
+    words = (x[:,0] | x[:,1]<<16).reshape(-1,4)
+    return (words[:,:3] ^ (words[:,3,None] << np.array([12,8,4],"u4"))).astype("<u4").tobytes()
+
+
+def verify_source_tree():
+    directory = Path(__file__).resolve().parent
+    if (directory / ".git").exists():
+        tracked = subprocess.check_output(["git", "-C", directory, "ls-files", "-z"]).split(b"\0")
+        assert not any(re.search(rb"\.(?:inp|fw|bin|elf|o|so)(?:\.\d+)*$", p, re.I) for p in tracked)
+    overlay, _ = iq.overlay()
+    assert len(overlay) == 4484
+    assert iq.sha256(overlay).hexdigest() == "9284b815226da40c2da0b0002b4c8f3c78b0c30f60127cf530a612059bb542f4"
+
+
+def host(work):
+    verify_source_tree()
+    verify_archives(work)
+    basis = np.left_shift(np.uint64(1), np.arange(64, dtype=np.uint64))
+    random = np.random.default_rng(73).bit_generator.random_raw(65536)
+    inputs = np.concatenate((basis, random)).astype("<u8").view("<u4")
+    first, second = inputs[::2] & 0x0ff00ff0, inputs[1::2] & 0x0ff00ff0
+    wire_words = first | (second >> 24) | (second << 8)
+    lanes = np.column_stack((inputs >> 4, inputs >> 20)).astype("u1")
+    assert wire_words.tobytes() == rotated_pairs(lanes)
+    assert iq.unpack_iq(wire_words.tobytes(), iq.SIGNED_ROTATED) == lanes.tobytes()
+    basis32 = np.zeros((128,4), dtype="<u4")
+    n = np.arange(128)
+    basis32[n,n//32] = np.uint32(1) << (n%32).astype("u4")
+    groups = np.vstack((basis32, np.random.default_rng(75).integers(0,2**32,(524288,4),dtype="<u4")))
+    lanes12 = (groups.view("<i2")<<4>>4).reshape(-1,2)
+    assert iq.unpack_iq(xor24(lanes12), iq.XOR24_12BIT) == lanes12.tobytes()
+    with io.BytesIO() as sink:
+        with probe.FrameWriter(sink, 4096, 256) as writer:
+            for i in range(256): writer.write(bytes([i])*17)
+        assert sink.getvalue() == b"".join(bytes([i])*17 for i in range(256))
+    class FailedSink(io.BytesIO):
+        def write(self,data):
+            raise OSError("sink failure")
+    try:
+        with probe.FrameWriter(FailedSink(), 32, 1) as writer: writer.write(b"frame")
+    except OSError as error:
+        assert str(error) == "sink failure"
+    else:
+        raise AssertionError("lost asynchronous write failure")
+    pack = probe.pack
+    assert probe.frame(503).hex() == "f701000b08000000"
+    payload = pack(0x12345678)
+    for flags, pos in ((0, 8), (0x205, 514)):
+        frame = probe.HEADER.pack(504, 11, 0, 12, flags) + bytes(pos - 8) + payload
+        assert probe.response(frame, 512) == (504, 11, 0, flags, payload)
+        try:
+            probe.response(frame[:-1], 512)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted truncated USB transfer")
+    hz, token = 778000000, 7
+    for name, shift, wire, counts in (("stride", 2, 0, [4,4,1]), ("stride", 4, 3, [4,4,1]),
+            ("fir4", 4, 1, [4,4,1]), ("raw12", 4, 3, [24,24,24,2]), ("raw14", 4, 3, [63,63,5]),
+            ("full12", 4, 4, [32,32,3])):
+        p = iq.PROFILES[name]
+        ratio, banks = p.decim or 2, sum(counts)
+        settings = pack(probe.STREAM, token, p.number, banks, ratio, shift, hz)
+        rate = p.rate(ratio)
+        meta = dict(id=token, profile=name, hz=hz, banks=banks, decim=ratio, shift=shift,
+                    received=0, rate_num=rate.numerator, rate_den=rate.denominator)
+        packets = []
+        seq = 1
+        for count in counts:
+            fmt = p.number | ratio<<8 | shift<<16 | wire<<24
+            body = probe.DATA.pack(probe.BLOCK, token, seq, count, hz, fmt)
+            body += bytes([0,255,128,129]) * (count*p.bank_bytes(ratio)//4)
+            packets.append((693,11,1,5,body))
+            seq += count
+
+        def terminal(code=0):
+            ticks = round(banks*p.words*1000000/p.rate(1))
+            return (504,11,0,0,settings + probe.TERMINAL.pack(code,0,banks,banks,len(counts),
+                    len(counts)-1,ticks,17,10,20,12*banks,p.ring_base,banks,p.sysclk))
+
+        def collect(batch, stop=None, canonical=False):
+            m = dict(meta)
+            it = iter(batch)
+            def send(kind, body):
+                assert (kind,body) == (503,settings+bytes(84))
+            def read(timeout):
+                packet = next(it, None)
+                if packet is None:
+                    time.sleep(timeout/1000)
+                    raise TimeoutError
+                return packet
+            setattr(read, "queue_depth", 16)
+            out = io.BytesIO()
+            probe.collect(send, read, out, m, stop=stop, canonical=canonical)
+            return m, out.getvalue()
+
+        m, data = collect([*packets[:-1], terminal(), packets[-1]])
+        assert m["received"] == m["submitted"] == banks and m["seen_after_terminal"] == 1
+        refused = (504,11,0,0,settings + pack(3) + bytes(probe.TERMINAL.size-4))
+        assert collect([refused, *packets, terminal()])[0]["busy_waits"] == 1
+        assert len(data)==banks*p.bank_bytes(ratio) and m["received_frames"]==len(counts)
+        canonical = iq.unpack_iq(data, wire)
+        if wire != iq.XOR24_12BIT:
+            known = {0: bytes([0,255,128,129]), 1: bytes([128,0,127,1]), 3: bytes([240,24,15,8])}
+            assert canonical == known[wire] * (len(data)//4)
+        assert m["wire_format"] == wire
+        assert collect([*packets, terminal()], canonical=True)[1] == canonical
+        with TemporaryDirectory(dir=work) as temp:
+            directory = Path(temp)
+            (directory/p.filename).write_bytes(data)
+            (directory/"capture.json").write_text(json.dumps(dict(m,status="ok",version=iq.VERSION.decode())))
+            iq.decode(directory,directory/"decoded.npz")
+            with np.load(directory/"decoded.npz") as rec:
+                assert rec["iq"].size == len(data)//p.sample_bytes and int(rec["rate_num"]) == rate.numerator
+                assert rec["iq"].astype("<c8").view("<f4").astype("<i2" if wire==4 else "i1").tobytes() == canonical
+        first = packets[0]
+        bad_format = first[4][:27] + bytes([wire ^ 2]) + first[4][28:]
+        for damaged in ([packets[1]], [first, first], [(*first[:4], first[4][:-1])], [(*first[:4],bad_format)],
+                        [terminal(3), *packets], [terminal(5), *packets]):
+            try:
+                collect(damaged)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("accepted damaged or failed capture")
+        assert collect([terminal(5), *packets], stop=lambda: True)[0]["interrupted"]
+    payload = bytes(range(240)) + pack(1)
+    image = pack(0, len(payload), iq.BASE) + payload
+    for initial in (iq.STOCK, b"ISDB-IQ0", *iq.OLD_STREAMS, iq.VERSION):
+        staged = bytearray()
+        executed = []
+
+        def request(kind, body=b""):
+            if kind == 503:
+                return iq.VERSION if executed else initial
+            if kind == 702:
+                assert not body and not staged
+                return b""
+            if kind == 660:
+                assert body[:4] == pack(0xe00000 + len(staged)) and 0 < len(body[4:]) <= 240
+                staged.extend(body[4:])
+                return bytes(4)
+            assert kind == 662 and body == pack(0xe00000, len(payload), 0)
+            assert staged == payload + bytes(12)
+            return pack(sum(v for v, in struct.iter_unpack("<I", payload)) & 0xffffffff)
+
+        probe.reload_firmware(request, executed.append, image)
+        assert executed == [704]
+    verify_rtl_dsp()
+    verify_rtl_protocol()
+    verify_spectrum_analyzer(work)
+    verify_qam(work)
+    print("host: I/Q formats, frame validation, warm reload and synthetic QAM to TS passed")
+
+
+def verify_archives(work):
+    rng = np.random.default_rng(12)
+    for version, name, fmt in (("ISDB-IQ2", "stride", 0), ("ISDB-IQ2", "fir4", 1),
+                               ("ISDB-IQ3", "raw12", 2), ("ISDB-IQ4", "raw14", 3),
+                               ("ISDB-IQ5", "full12", 4)):
+        p = iq.PROFILES[name]
+        decim = p.decim or 1
+        limit = 1 << (p.bit_depth - 1)
+        lanes = rng.integers(-limit, limit, (p.words // decim, 2), dtype="<i2" if fmt == 4 else "i1")
+        if fmt == 4:
+            payload = xor24(lanes)
+        elif fmt == 3:
+            payload = rotated_pairs(lanes)
+        elif fmt in (1, 2):
+            payload = (lanes.reshape(-1, 4)[:, [0, 2, 1, 3]].view("u1") ^ (128 if fmt == 1 else 0)).tobytes()
+        else:
+            payload = lanes.tobytes()
+        with TemporaryDirectory(dir=work) as temp:
+            directory = Path(temp)
+            (directory/p.filename).write_bytes(payload)
+            rate = p.rate(decim)
+            meta = dict(version=version, status="ok", hz=0, profile=name, filter=name, banks=1,
+                        received=1, decim=decim, shift=4, overrun=0, wire_format=fmt,
+                        rate_num=rate.numerator, rate_den=rate.denominator)
+            manifest = directory/"capture.json"
+            manifest.write_text(json.dumps(meta))
+            archive = directory/"decoded.npz"
+            iq.decode(directory, archive)
+            with np.load(archive) as rec:
+                assert np.array_equal(rec["iq"].view("<f4").reshape(-1, 2), lanes)
+            if version != "ISDB-IQ2":
+                manifest.write_text(json.dumps(dict(meta, wire_format=0)))
+                try:
+                    iq.recording_metadata(directory)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("accepted wrong version's wire format")
+
+
+def verify_rtl_dsp():
+    from scipy.signal import freqz
+    import pxs1ud_rtl_tcp as rtl
+
+    rng = np.random.default_rng(78)
+    samples = rng.integers(-128, 128, (16384, 2), dtype=np.int8)
+    for factor in range(1, 7):
+        convert = iq.IQDecimator(factor).convert
+        raw = samples.tobytes()
+        whole = convert(raw)
+        sliced = iq.IQDecimator(factor)
+        assert whole == b"".join(sliced.convert(raw[k:k+514]) for k in range(0,len(raw),514))
+        if factor == 1:
+            assert whole == (samples.view("u1") ^ 128).tobytes()
+            continue
+        n = 56 * factor
+        taps = np.sinc(.9 / factor * (np.arange(n+1) - n/2)) * np.blackman(n+1)
+        taps = np.rint(32768 * taps / taps.sum()).astype("i4")
+        taps[n//2] += 32768-taps.sum()
+        reference = np.stack([np.convolve(lane.astype("i4"), taps)[:len(samples):factor]
+                              for lane in samples.T], axis=1)
+        assert whole == np.clip((reference+16384)//32768+128,0,255).astype("u1").tobytes()
+        f, h = freqz(taps / 32768, worN=32768, fs=1)
+        ripple = max(abs(20*np.log10(abs(h[f<=.4/factor]))))
+        stop_db = -20*np.log10(max(abs(h[f>=.5/factor])))
+        assert ripple < .1 and stop_db >= 45, (factor, ripple, stop_db)
+        print(f"FIR /{factor}: passband ±{ripple:.3f} dB, rejection {stop_db:.1f} dB")
+    for rate, (name, factor) in rtl.RATES.items():
+        fmt = iq.wire_format(name, 4)
+        wire = (rotated_pairs(samples) if fmt == iq.SIGNED_ROTATED else
+                (samples.reshape(-1,4)[:,[0,2,1,3]].view("u1") ^ 128).tobytes())
+        convert = iq.IQDecimator(factor).convert
+        assert iq.unpack_iq(wire, fmt) == samples.tobytes()
+        start = time.perf_counter()
+        for _ in range(96):
+            convert(iq.unpack_iq(wire,fmt))
+        throughput = 96*len(samples)/(time.perf_counter()-start)
+        print(f"u8 {rate} samples/s: {throughput/1e6:.1f} input Msps")
+        assert throughput > rate*factor, (rate, throughput)
+
+
+def verify_rtl_protocol():
+    import queue
+    import socket
+    import threading
+    import pxs1ud_rtl_tcp as rtl
+
+    events = queue.Queue()
+    shutdown = threading.Event()
+    def capture(config, client, stop):
+        events.put(("tune", config.tuned, config.rate))
+        client.sendall(bytes((128,129)))
+        stop.wait()
+        events.put(("idle",))
+
+    with socket.create_server(("127.0.0.1",0)) as listener:
+        address = listener.getsockname()
+        thread = threading.Thread(target=rtl.serve, args=(listener,shutdown,capture))
+        thread.start()
+        try:
+            with socket.create_connection(address,timeout=3) as c:
+                assert c.recv(12,socket.MSG_WAITALL) == struct.pack(">4sII",b"RTL0",5,0)
+                burst = b"".join(rtl.COMMAND.pack(k,v) for k,v in
+                                 [(2,2_390_000),(1,435_000_000),(5,0xfffffffe),(3,1),(4,12)])
+                c.sendall(burst[:7]); c.sendall(burst[7:])
+                assert events.get(timeout=3)==("tune",434_999_130,2_400_000)
+                assert c.recv(2,socket.MSG_WAITALL)==bytes((128,129))
+                with socket.create_connection(address,timeout=3) as second:
+                    assert second.recv(12)==b""
+                c.sendall(rtl.COMMAND.pack(1,0))
+                c.sendall(b"".join(rtl.COMMAND.pack(k,0) for k in (8,9,10,14)))
+                time.sleep(.15)
+                assert events.empty()
+                c.sendall(rtl.COMMAND.pack(1,788_000_000)+rtl.COMMAND.pack(2,14_267_000))
+                assert events.get(timeout=3)==("idle",)
+                assert events.get(timeout=3)==("tune",787_998_424,14_266_667)
+                assert c.recv(2,socket.MSG_WAITALL)==bytes((128,129))
+            assert events.get(timeout=3)==("idle",)
+        finally:
+            shutdown.set()
+            thread.join(4)
+        assert not thread.is_alive() and events.empty()
+
+
+def verify_spectrum_analyzer(work):
+    from contextlib import nullcontext
+    from unittest.mock import patch
+    import socket
+    import threading
+    import pxs1ud_specan as analyzer
+    import pxs1ud_wire as wire
+    import pxs1ud_rtl_tcp as server
+
+    rng = np.random.default_rng(79)
+    x = rng.integers(-2048, 2048, (8192, 2), dtype=np.int16)
+    z = iq.IQDecimator(1).complex_float(xor24(x), iq.XOR24_12BIT)
+    assert np.array_equal(np.frombuffer(z, "f4"), x.ravel() / 2048)
+    for factor in range(2, 7):
+        d = iq.IQDecimator(factor)
+        z = b"".join(d.complex_float(xor24(block), iq.XOR24_12BIT) for block in np.array_split(x, 4))
+        assert z == iq.IQDecimator(factor).complex_float(xor24(x), iq.XOR24_12BIT)
+        taps = np.sinc(0.9 / factor * (np.arange(56 * factor + 1) - 28 * factor)) * np.blackman(
+            56 * factor + 1
+        )
+        taps = np.rint(32768 * taps / taps.sum()).astype("i4")
+        taps[len(taps) // 2] += 32768 - taps.sum()
+        ref = np.stack([np.convolve(l.astype("i4"), taps)[: len(x) : factor] for l in x.T], axis=1)
+        np.testing.assert_allclose(np.frombuffer(z, "f4"), ref.ravel() / (32768 * 2048), atol=1e-7)
+
+    n, fs = 4096, 12e6
+    tone = 0.5 * np.exp(2j * np.pi * 1024 * np.arange(n) / n)
+    plain = analyzer.Spectrum(n, fs, "raw12", False)
+    corrected = analyzer.Spectrum(n, fs, "raw12", True)
+    p = plain.power(tone)
+    assert abs(p.sum() * fs / n - 0.25) < 1e-8 and plain.freq[p.argmax()] == fs / 4
+    np.testing.assert_allclose(
+        analyzer.dbfs(corrected.power(tone)[p.argmax()] / p.max()), 1.21, atol=0.02
+    )
+    stitched = analyzer.Stitch(100, 300, 10)
+    stitched.add(120, np.array([-10, 10]), np.array([0.01, 0.1]), 60)
+    assert stitched.levels()[:3] == [-20, -10, None]
+
+    calls = []
+
+    with (patch.object(server, "_timer_bounds", None),
+          patch.object(probe, "check_clock", side_effect=[(1, 2), (3, 4)]) as clock):
+        assert server.qualified_clock(None) == server.qualified_clock(None) == (1, 2)
+        with patch.object(probe, "acquire", side_effect=probe.ClockError("clock restore failed")):
+            try:
+                server.acquire()
+            except probe.ClockError:
+                pass
+            else:
+                raise AssertionError("clock error did not propagate")
+        assert server.qualified_clock(None) == (3, 4) and clock.call_count == 2
+
+    def acquire(conn, hz, banks, name, ratio, shift, settle, out, *, stop, timer, socket_output):
+        if socket_output is not None:
+            assert socket_output is out and json.loads(out.header(128))["n"] == 128
+        calls.append((name, ratio, shift, hz))
+        if hz == 166_000_000:
+            raise probe.TuneUnlocked()
+        profile = iq.PROFILES[name]
+        if not banks:
+            stop_event.wait(0.01)
+            while not stop():
+                time.sleep(0.005)
+        else:
+            out.write(bytes(banks * profile.bank_bytes(ratio)))
+        return dict(
+            received=banks,
+            overrun=0,
+            status_code=0 if banks else 5,
+            version_after=iq.VERSION.decode(),
+            timer_hz_bounds=[999999, 1000001],
+        )
+
+    stop_event = threading.Event()
+    with (
+        socket.create_server(("127.0.0.1", 0)) as rtl,
+        socket.create_server(("127.0.0.1", 0)) as native,
+        TemporaryDirectory(dir=work) as directory,
+        socket.socket(socket.AF_UNIX) as local,
+        patch.object(probe, "receiver", return_value=nullcontext(None)),
+        patch.object(probe, "acquire", acquire),
+    ):
+        local_path = str(Path(directory) / "iq.sock")
+        local.bind(local_path)
+        local.listen()
+        thread = threading.Thread(
+            target=server.serve, args=(rtl, stop_event), kwargs={"native_listener": native, "unix_listener": local}
+        )
+        thread.start()
+        address = native.getsockname()
+        try:
+            with (
+                socket.create_connection(address, timeout=3) as client,
+                client.makefile("rb") as reader,
+            ):
+                assert wire.record(reader)["event"] == "ready"
+                with wire.connect(local_path) as c, c.makefile("rb") as local_reader:
+                    assert wire.record(local_reader)["event"] == "busy"
+                with socket.create_connection(rtl.getsockname(), timeout=3) as other:
+                    assert other.recv(12) == b""
+                with (
+                    socket.create_connection(address, timeout=3) as other,
+                    other.makefile("rb") as busy,
+                ):
+                    assert wire.record(busy)["event"] == "busy"
+
+                def send(**args):
+                    client.sendall(wire.line(args))
+
+                def records():
+                    result = []
+                    while not result or result[-1]["event"] != "end":
+                        result.append(wire.record(reader))
+                    return result
+
+                for name, profile in iq.PROFILES.items():
+                    settings = (
+                        [(d, s) for d in range(1, 5) for s in range(5)]
+                        if name == "stride"
+                        else [(profile.decim, 4)]
+                    )
+                    for d, s in settings:
+                        send(op="stream", profile=name, decim=d, shift=s, hz=435000000, banks=1)
+                        start, data, terminal, _ = records()
+                        assert start["format"] == iq.wire_format(name, s)
+                        assert len(data["data"]) == profile.bank_bytes(d) and terminal["received"] == 1
+                send(op="stream", profile="raw14", hz=411000000, id=1)
+                assert wire.record(reader)["event"] == "start"
+                send(op="sweep", start_hz=312000000, stop_hz=360000000, step_hz=2000000, banks=1, id=2)
+                assert records()[0]["code"] == 5
+                swept = records()
+                assert [(v["hz"], v["reason"]) for v in swept if v["event"] == "skip"] == [
+                    (hz, "VCO gap") for hz in range(314000000, 356000000, 2000000)
+                ]
+                assert [v["hz"] for v in swept if v["event"] == "terminal"] == [
+                    312000000, 356000000, 358000000, 360000000,
+                ]
+                send(op="sweep", start_hz=156000000, stop_hz=166000000, step_hz=2000000, banks=1)
+                swept = records()
+                assert [(v["hz"], v["reason"]) for v in swept if v["event"] == "skip"] == [
+                    (166000000, "RF unlock")
+                ]
+                assert [v["hz"] for v in swept if v["event"] == "terminal"] == list(range(156000000,166000000,2000000))
+            for _ in range(30):
+                with wire.connect(local_path) as c, c.makefile("rb") as r:
+                    if wire.record(r)["event"] == "ready":
+                        break
+                time.sleep(0.01)
+            else:
+                raise AssertionError("receiver did not become idle")
+        finally:
+            stop_event.set()
+            thread.join(3)
+        assert not thread.is_alive()
+    print("native profiles, live switch, shared exclusion, sweep gaps, FIR and spectral calibration passed")
+
+
+def verify_standalone_samples(exe, work, name, samples, expected, multiplex, carrier=True):
+    import socket
+    import pxs1ud_wire as wire
+
+    profile = iq.PROFILES[name]
+    banks = len(samples) // profile.words
+    samples = samples[:banks * profile.words]
+    lanes = np.column_stack((samples.real, samples.imag))
+    if name == "full12":
+        data = xor24(np.rint(lanes * 400).clip(-2048, 2047).astype("<i2"))
+    else:
+        data = rotated_pairs(np.rint(lanes * 24).clip(-128, 127).astype("i1"))
+    seconds = (banks - .5) * profile.words / float(profile.rate(1))
+    ts = work / "standalone.ts"
+    with socket.create_server(("127.0.0.1", 0)) as listener, ts.open("wb") as out:
+        listener.settimeout(10)
+        endpoint = "%s:%d" % listener.getsockname()
+        with subprocess.Popen([exe, "--endpoint", endpoint, "--channel", "435:0x1234" if multiplex else "435",
+                               "--profile", name, "--seconds", str(seconds), "--stats"], stdout=out,
+                              stderr=subprocess.PIPE) as proc:
+            for attempt in range(1 if carrier else 3):
+                with listener.accept()[0] as client, client.makefile("rb") as reader:
+                    client.settimeout(10)
+                    client.sendall(wire.line(dict(event="ready")))
+                    plan = wire.Plan.parse(json.loads(reader.readline()))
+                    assert plan.banks == banks
+                    client.sendall(wire.line(plan.header(plan.start)))
+                    try:
+                        for pos in range(0, len(data), 16001):
+                            part = data[pos:pos + 16001]
+                            client.sendall(wire.line(dict(event="data", id=plan.id, n=len(part))) + part)
+                        client.sendall(wire.line(dict(event="terminal", id=plan.id, hz=plan.start,
+                                                      code=0, overrun=0, received=banks)))
+                        client.sendall(wire.line(dict(event="end", id=plan.id)))
+                    except (BrokenPipeError, ConnectionResetError):
+                        if carrier:
+                            raise
+            log = proc.communicate(timeout=10)[1]
+            if not carrier:
+                assert proc.returncode and not ts.stat().st_size and b"carrier lock failed" in log, log
+                return
+            assert proc.returncode == 0, log
+    stats = json.loads(log.splitlines()[-1])
+    output = ts.read_bytes()
+    start = expected.find(output)
+    assert stats["cal_retries"] == stats["rs_failed"] == stats["ring_overflows"] == 0, stats
+    assert len(output) == 188 * stats["emitted_pkts"] and len(output) > (200 if multiplex else 340) * 188
+    assert bool(stats["tsmf_frames"]) == multiplex and stats["tsmf_crc_err"] == 0
+    assert stats["rs_clean"] and stats["rs_corrected"] and stats["rs_corrected_bytes"] > stats["rs_corrected"]
+    assert start >= 0 and start % 188 == 0
+    print(f"C demodulator {name} mux={multiplex}: {len(output)//188} byte-exact packets", flush=True)
+
+
+def tsmf_packets(packets):
+    """Alternate two transport streams, with an MPEG-2 CRC-protected map every 53 slots."""
+    wanted = []
+    for start in range(0, len(packets), 53):
+        hdr = packets[start]
+        hdr[:] = 0
+        hdr[:9] = [0x47, 0, 0x2f, 0x10, 0x1a, 0x86, 0, 0xc0, 0]
+        hdr[9:11], hdr[13:15] = [0x56, 0x78], [0x12, 0x34]
+        hdr[73:99] = 0x12
+        crc = 0xffffffff
+        for byte in hdr[4:-4]:
+            crc ^= int(byte) << 24
+            for _ in range(8):
+                crc = ((crc << 1) ^ (0x04c11db7 if crc >> 31 else 0)) & 0xffffffff
+        hdr[-4:] = list(crc.to_bytes(4, "big"))
+        wanted.append(packets[start+2:start+53:2].tobytes())
+    return b"".join(wanted)
+
+
+def verify_qam(work):
+    directory = Path(__file__).parent
+    with TemporaryDirectory(dir=work) as temp:
+        scratch = Path(temp)
+        exe = scratch / "standalone"
+        subprocess.run(["cc", "-O3", "-march=native", "-Wall", "-Wextra", "-Werror",
+                        directory/"pxs1ud_isdbc.c", directory/"isdbc_native.c",
+                        "-lm", "-pthread", "-ldl", "-o", exe], check=True)
+        for multiplex in (False, True):
+            transmit_qam(exe, scratch, multiplex)
+
+
+def transmit_qam(exe, work, multiplex):
+    """Independent transmit path, including ISDB-C energy dispersal and outer coding."""
+    from scipy.signal import resample, lfilter
+
+    rng = np.random.default_rng(83)
+    packets = rng.integers(0,256,(600,188),dtype=np.uint8)
+    packets[:, :4] = [0x47,0x1f,0xff,0x10]
+    expected = tsmf_packets(packets) if multiplex else packets.tobytes()
+    data = packets.copy()
+    for group in data.reshape(-1,8*188):
+        reg = 0xa9
+        group[0] ^= 255
+        for i in range(1,len(group)):
+            mask = 0
+            for _ in range(8):
+                bit = ((reg>>13)^(reg>>14))&1
+                reg = ((reg<<1)|bit)&32767
+                mask = (mask<<1)|bit
+            if i%188: group[i] ^= mask
+    exp = [1]
+    for _ in range(254):
+        v = exp[-1]*2
+        exp.append(v^0x11d if v>=256 else v)
+    log = {v:i for i,v in enumerate(exp)}
+    mul = np.array([[exp[(log[i]+log[j])%255] if i and j else 0 for j in range(256)]
+                    for i in range(256)],dtype=np.uint8)
+    gen = np.ones(1,dtype=np.uint8)
+    for root in exp[:16]:
+        gen = np.r_[gen,np.uint8(0)] ^ np.r_[np.uint8(0),mul[root,gen]]
+    coded = np.pad(data,((0,0),(0,16)))
+    for i in range(188):
+        coded[:,i:i+17] ^= mul[coded[:,i,None],gen]
+    coded[:,:188] = data
+    # Exercise clean words and each correctable RS error weight on known packets.
+    for weight in range(1, 9):
+        coded[weight::9, 70:70 + weight] ^= np.uint8(0xa5)
+    wire = np.zeros(coded.size,dtype=np.uint8)
+    for branch in range(12):
+        src = coded.ravel()[branch::12]
+        delay=17*branch
+        wire[branch::12][delay:] = src[:len(src)-delay]
+    bits = np.unpackbits(wire).reshape(-1,6)
+    first,second = bits[:,5]+2*bits[:,3],bits[:,4]+2*bits[:,2]
+    first ^= first>>1
+    second ^= second>>1
+    quadrant = 0
+    points = []
+    transitions = ((0,1,2,3),(1,3,0,2),(2,0,3,1),(3,2,1,0))
+    for a,b,diff in zip(first,second,2*bits[:,0]+bits[:,1],strict=True):
+        quadrant=transitions[quadrant][diff]
+        x,y=int(a)*2+1,int(b)*2+1
+        if quadrant in (1,2): x,y=y,x
+        points.append(complex(-x if quadrant&2 else x,-y if quadrant&1 else y))
+    training = rng.choice(np.arange(-7,8,2),65536)+1j*rng.choice(np.arange(-7,8,2),65536)
+    values = np.r_[training,points]/np.sqrt(42)
+    up = np.zeros(len(values)*4,dtype=np.complex64)
+    up[::4]=values
+    t = np.arange(-80, 81) / 4
+    alpha = .13
+    pulse = np.empty_like(t)
+    other = t != 0
+    u = t[other]
+    pulse[other] = (np.sin(np.pi*u*(1-alpha)) + 4*alpha*u*np.cos(np.pi*u*(1+alpha))) / (
+        np.pi*u*(1-(4*alpha*u)**2))
+    pulse[~other] = 1+alpha*(4/np.pi-1)
+    length = round(len(values)*12000000/5274000)
+    center = np.asarray(resample(lfilter(pulse, [1.], up), length))
+    t = np.arange(length)/12000000
+    seq = rng.choice(np.arange(-7,8,2),len(values)) + 1j*rng.choice(np.arange(-7,8,2),len(values))
+    up[::4] = seq/np.sqrt(42)
+    adjacent = np.asarray(resample(lfilter(pulse, [1.], up), length)) * np.exp(2j*np.pi*6000000*t)
+    cfo = -17000 if multiplex else 24000
+    useful = center*np.exp(2j*np.pi*cfo*t)
+    # A +40 ppm symbol-clock offset exercises the steady-state timing handoff.
+    samples = resample(useful + .45*adjacent, round(length*1.000040))
+    for name in ("raw12", "full12"):
+        wide = name == "full12"
+        for wave, present in ((useful + 1.5*adjacent, True), (adjacent, False)):
+            lanes = np.column_stack((np.real(wave), np.imag(wave)))
+            data = np.rint(lanes*(400 if wide else 24)).astype("<i2" if wide else "i1").tobytes()
+            offset = iq.qam_offset(data, iq.PROFILES[name].rate(1), 2 if wide else 1)
+            assert abs(offset-cfo)<160 if present else np.isnan(offset), (name, offset)
+        verify_standalone_samples(exe, work, name, samples, expected, multiplex)
+        if not multiplex:
+            verify_standalone_samples(exe, work, name, adjacent, b"", False, carrier=False)
+
+
+def assemble(work, prefix):
+    elf, blob = iq.assemble(work,prefix)
+    overlay, symbols = iq.overlay()
+    assert blob.read_bytes() == overlay
+    rows = subprocess.check_output([prefix + "nm", "-n", elf], text=True).splitlines()
+    gnu_symbols = {name: int(addr, 16) for addr, _, name in (r.split() for r in rows)}
+    assert all(gnu_symbols[name] == addr for name, addr in symbols.items())
+    return symbols
+
+
+def disassemble(fd, image, symbols):
+    path = f"/proc/self/fd/{fd}"
+
+    def instructions(pc, size):
+        listing = subprocess.check_output(["unidasm", str(path), "-arch", "arcompact",
+            "-basepc", hex(pc), "-skip", str(pc - iq.BASE), "-count", str(size), "-norawbytes"],
+            text=True, pass_fds=(fd,))
+        return {int(a, 16): s for a, s in re.findall(r"(?m)^([0-9a-fA-F]+): (.+)$", listing)}
+
+    tail = instructions(iq.TAIL, len(image) - 12 - (iq.TAIL - iq.BASE))
+    assert instructions(0x426aa,8)[0x426aa] == "MOV r5, 0x00042c04"
+    assert not any(re.search(r"0x00f8[0-9a-f]{4}",op) for pc,op in tail.items() if pc < symbols["code_end"])
+    assert instructions(0x466ea, 8)[0x466ea] == "JL 0x00009260"
+    hooks = (("JL", "start"), ("B.", "ts_geometry"), ("MOV_S r0", "tx_done"),
+             ("JL", "diag_gate"), ("B.", "fixed_ts_size"), ("B.", "demod_guard"),
+             ("BEQ.", "select_503"), ("B.", "demod_tick"))
+    for (pc, size), (name, target) in zip(iq.HOOKS, hooks, strict=True):
+        op = instructions(pc, size)[pc]
+        assert op.startswith(name) and int(op.split("0x")[-1], 16) == symbols[target], (hex(pc), op)
+    for start, end in LOOPS:
+        op = tail[symbols[start]]
+        assert op == f"LP (start {symbols[start] + 4:08x}, end {symbols[end]:08x})", op
+    full_range = [op for pc, op in tail.items() if symbols["pack_full_range"] < pc < symbols["full_range_last"]]
+    assert (len(full_range), sum(op.startswith("LD") for op in full_range),
+            sum(op.startswith("ST") for op in full_range)) == (14, 4, 2), full_range
+    checked = [op for pc, op in tail.items() if symbols["pack_checked"] < pc < symbols["pack_checked_end"]]
+    assert not any(op.startswith(("B", "J")) for op in checked), checked
+    assert len(checked) == 40 and sum(op.startswith("LD") for op in checked) == 4, checked
+    assert [op.split()[0] for op in checked if op.startswith("ST")] == ["ST.AB"] * 2
+    xor_ops = [op.split()[0] for pc,op in tail.items() if symbols["pack_xor24"] < pc < symbols["xor24_last"]]
+    assert len(xor_ops)==17 and xor_ops.count("LD.AB.DI")==4 and xor_ops.count("ST.AB")==3, xor_ops
+    externals = set()
+    for pc, op in tail.items():
+        if pc >= symbols["code_end"]: break
+        if re.match(r"(?:B\w*[._]|BL |JL )", op) and (target := re.search(r"0x([0-9a-f]{8})$", op)):
+            dest = int(target[1], 16)
+            if dest not in tail:
+                externals.add(dest)
+    assert externals == {0x445f0, 0x425c8, 0x505e4, 0x509c6, 0xb64, 0xb94, 0x9260, 0x4f4c0, 0x46068, 0x4c564, 0x4dbf8, 0x47194, 0x4915a, 0x491b6, 0x4367e}, externals
+
+
+LOOPS = (("pack_checked", "pack_checked_end"), ("pack_full_range", "full_range_last"),
+         ("pack_xor24","xor24_last"), ("fir_loop", "fir_end"), ("copy_loop","copy_end"))
+
+
+class Rio:
+    """Execute the image, intercept ROM services and model only the DMA peripheral."""
+
+    def __init__(self, language, image, symbols):
+        import jpype
+
+        self.lang = language
+        self.space = language.getDefaultSpace()
+        self.array = jpype.JClass("byte[]")
+        self.inspect = jpype.JClass("ghidra.pcode.exec.PcodeExecutorStatePiece$Reason").INSPECT
+        state = jpype.JClass("ghidra.pcode.exec.PcodeStateCallbacks")
+        callbacks = jpype.JClass("ghidra.pcode.emu.PcodeEmulationCallbacks")
+        illegal = jpype.JClass("java.lang.IllegalStateException")
+        defaults = callbacks.none()
+        self.hooks: dict[int, Callable[[], object]] = {}
+        # The standalone p-code executor does not propagate SLEIGH globalset
+        # context to LP_END. Execute the ARC loop boundary before its instruction.
+        self.loop_ends = {symbols[end]: symbols[start] + 4 for start, end in LOOPS}
+        self.scatter: Callable[[int], object] | None = None
+        self.locked = False
+        self.dma_control = []
+        self.capture_writes: list[int] | None = None
+        self.forbidden = (self.space.getAddress(0xf80000), self.space.getAddress(0xf8ffff))
+
+        def written(piece, address, length, value):
+            a = address.getOffset()
+            if a < 0xf90000 and a+length > 0xf80000:
+                raise illegal("write to excluded address range")
+            if self.capture_writes is not None and (0x800000 <= a < 0x900000 or 0xe50000 <= a < 0xf80000):
+                self.capture_writes.append(a)
+            if length and a < 0x5a000 and a + length > iq.BASE:
+                raise illegal(f"write to RIO application at {a:#x}")
+            if a == DMA + 0x44 and length == 4:
+                self.word(DMA + 0x3c, self.word(DMA + 0x3c) & ~int.from_bytes(bytes(value), "little"))
+            if a == DMA and length == 4:
+                self.dma_control.append(int.from_bytes(bytes(value), "little"))
+
+        def missing(piece, ranges, reason):
+            if ranges.intersects(*self.forbidden):
+                raise illegal("read from excluded address range")
+            return state.NONE.readUninitialized(piece, ranges, reason)
+
+        shared = jpype.JProxy(state, dict(dataWritten=written,
+                              readUninitialized=missing))
+
+        class Callbacks:
+            def wrapFor(self, thread):
+                return shared if thread is None else state.NONE
+
+            def __getattr__(self, name):
+                return getattr(defaults, name)
+
+        self.machine = jpype.JClass("ghidra.pcode.emu.PcodeEmulator")(
+            language, jpype.JProxy(callbacks, inst=Callbacks()))
+        self.memory = self.machine.getSharedState()
+        self.thread = self.machine.newThread()
+        self.interrupt = self.machine.newThread()
+        data = self.array(image[12:])
+        self.memory.setVarInternal(self.space, self.array(probe.pack(iq.BASE)), len(data), data)
+
+    def write(self, addr, data):
+        self.memory.setVar(self.space.getAddress(addr), len(data), False, self.array(data))
+
+    def read(self, addr, size):
+        return bytes(self.memory.getVar(self.space.getAddress(addr), size, False, self.inspect))
+
+    def word(self, addr, value=None):
+        if value is not None:
+            self.write(addr, probe.pack(value))
+        return int.from_bytes(self.read(addr, 4), "little")
+
+    def reg(self, name, value=None):
+        state, reg = self.thread.getState(), self.lang.getRegister(name)
+        if value is not None:
+            state.setVar(reg, self.array(value.to_bytes(reg.getMinimumByteSize(), "little")))
+        return int.from_bytes(bytes(state.getVar(reg, self.inspect)), "little")
+
+    def jump(self, pc):
+        self.thread.overrideCounter(self.space.getAddress(pc))
+
+    def enter(self, pc):
+        self.reg("sp", STACK)
+        self.reg("blink", RETURN)
+        self.jump(pc)
+
+    def until(self, *stops, limit=210000):
+        for _ in range(limit):
+            pc = self.thread.getCounter().getOffset()
+            if pc in self.loop_ends and self.reg("is_in_loop"):
+                remaining = self.reg("lp_count") - 1
+                self.reg("lp_count", remaining)
+                if remaining:
+                    self.jump(self.loop_ends[pc])
+                    continue
+                self.reg("is_in_loop", 0)
+            if pc in stops:
+                return pc
+            self.thread.stepInstruction()
+        raise AssertionError(f"CPU instruction budget exhausted at {self.thread.getCounter().getOffset():#x}")
+
+    def callback(self, pc, descriptor=0):
+        main = self.thread
+        self.thread = self.interrupt
+        try:
+            self.enter(pc)
+            self.reg("sp", STACK + 0x8000)
+            self.reg("r1", descriptor)
+            self.until(RETURN)
+        finally:
+            self.thread = main
+
+    def request(self, kind, body=b""):
+        packet = probe.frame(kind, body)
+        self.write(PACKET - 4, b"head" + packet + b"tail")
+        self.enter(0x50212)  # after stock ROM register-save prologue
+        self.reg("r0", PACKET)
+        while True:
+            service = self.until(0x9260, 0xb64, 0xb94, 0x38c4, 0x42970,
+                                 0x49dc, 0x4a08, 0xfdac, 0x444, 0x24a0, 0x265c, 0x48e4, *self.hooks)
+            if service in self.hooks:
+                self.hooks[service]()
+                self.thread.stepInstruction()
+                continue
+            pointer = self.reg("r0")
+            if service == 0x9260:
+                assert not self.locked and self.read(PACKET - 4, 4) == b"head"
+                if self.read(pointer, 2) == struct.pack("<H", 693):
+                    assert self.scatter
+                    self.scatter(pointer)
+                    self.reg("r0", 0)  # ROM callers ignore the return register.
+                    self.jump(self.reg("blink"))
+                    continue
+                # Stock 702 sets a status word beyond its eight-byte wire header.
+                if kind != 702:
+                    assert self.read(PACKET + len(packet), 4) == b"tail"
+                size = int.from_bytes(self.read(pointer + 4, 2), "little")
+                tag, src, dst, flags, data = probe.response(self.read(pointer, size), 512)
+                assert (tag, src, dst, flags) == (kind + 1, 11, 0, 0)
+                return data
+            if service == 0xb64:
+                assert not self.locked
+                self.locked = True
+                self.reg("r0", 0x1234)
+            elif service == 0xb94:
+                assert self.locked and pointer == 0x1234
+                self.locked = False
+            elif service == 0x48e4:
+                self.reg("r0", pointer // self.reg("r1"))
+            elif service == 0x38c4:
+                assert kind == 776 and self.reg("r1") != 0
+            elif service == 0x42970:
+                assert kind == 702
+            elif service == 0x24a0:
+                assert kind == 660 and pointer == int.from_bytes(body[:4],"little") + 0x20000
+                assert self.reg("r1") == PACKET + 12 and self.reg("r2") == len(body) - 4
+                self.write(pointer, self.read(self.reg("r1"), self.reg("r2")))
+            elif service == 0x265c:
+                assert kind == 662 and pointer == 0xe20000 and self.reg("r2") == 0
+                data = self.read(pointer, self.reg("r1"))
+                self.reg("r0", sum(w for w, in struct.iter_unpack("<I", data)) & 0xffffffff)
+            else:
+                assert kind == 503 and not body
+                if service == 0x4a08:
+                    assert pointer == PACKET
+                elif service == 0x49dc:
+                    assert pointer == 258
+                    self.reg("r0", 0x220000)
+                elif service == 0xfdac:
+                    assert self.reg("r1") == iq.LABEL and self.reg("r2") == 250
+                    self.write(pointer, self.read(iq.LABEL, 250).split(b"\0")[0].ljust(250, b"\0"))
+                elif service == 0x444:
+                    self.reg("r0", len(self.read(pointer, 250).split(b"\0")[0]))
+            self.jump(self.reg("blink"))
+
+
+def firmware(language, image, syms):
+    m = Rio(language, image, syms)
+    pack = probe.pack
+    state, desc = syms["state"], syms["descs"]
+    m.word(state, 13)
+    m.write(desc, b"\xaa" * 128)
+    m.enter(0x40262)
+    m.until(0x445f0)
+    assert m.word(state) == 0 and all(m.word(desc + i * 32 + 28) == 0 for i in range(3))
+    assert m.request(503) == iq.VERSION
+    # Main tune, offset adjustment and WBO correction must agree with RF routing.
+    for hz, band, ref in ((355999999, 2, 1500000), (356000000, 3, 24000000),
+                          (359000000, 3, 24000000)):
+        for entry in (0x40db6, 0x41bbe, 0x4b86e):
+            m.enter(entry)
+            m.word(0x40240, 12000000)
+            m.word(0xf6d0bc, hz)
+            m.reg("r0", hz)
+            m.reg("r1", 0)
+            m.until(0x48e4)
+            assert (m.reg("r0"), m.reg("r1")) == (hz, ref)
+        m.enter(0x50d00)
+        m.reg("r16", hz)
+        m.until(0x44dd0)
+        assert m.reg("r0") == band
+    for active in (0,1,2):
+        for stock in (0,1,2):
+            m.word(state,active)
+            m.word(0xf68700,stock)
+            m.enter(0x4367a)
+            m.reg("r1",0xf68700)
+            m.until(0x4367e)
+            assert m.reg("r0") == (2 if active and stock==0 else stock)
+            assert m.word(0xf68700)==stock
+    # Execute the stock call site, including admission, rejection and return.
+    for owner,diagnostic in ((0,0),(1,0),(0,1),(7,0)):
+        m.word(state,owner)
+        m.word(state+4,diagnostic)
+        m.enter(0x487f2)
+        for i in range(4): m.reg(f"r{i}",i+10)
+        entered = False
+        while (pc := m.until(0xb64,0xb94,0x4f4c0,0x487fa)) != 0x487fa:
+            if pc==0x4f4c0:
+                assert m.word(state+4)==1 and not m.locked
+                assert [m.reg(f"r{i}") for i in range(4)]==list(range(10,14))
+                entered=True
+                m.reg("r0",1)
+            elif pc==0xb64:
+                assert not m.locked
+                m.locked=True
+                m.reg("r0",0x1234)
+            else:
+                assert m.locked and m.reg("r0")==0x1234
+                m.locked=False
+            m.jump(m.reg("blink"))
+        assert entered == (owner==diagnostic==0)
+        assert m.reg("r0")==int(entered) and m.word(state+4)==diagnostic
+    m.word(state+4,0)
+    m.word(state, 1)
+    m.enter(0x49156)
+    m.until(0x491b6)
+    m.word(state, 0)
+    m.reg("r14", 0xf6cc7c)
+    m.write(0xf6cc7c, struct.pack("<H", 99))
+    m.enter(0x49156)
+    m.until(0x49166)
+    m.write(0xf6cc7c, bytes(2))
+    timer = syms["timer"]
+    m.word(timer, 0x12345678)
+    assert m.request(503, pack(probe.CLOCK, 0)) == pack(probe.CLOCK, 0x12345678)
+    m.enter(0x425c2)
+    for size in (12, 16):
+        m.until(0xf9ec)
+        assert m.reg("r2") == size
+        m.write(m.reg("r0"), m.read(m.reg("r1"), size))
+        m.jump(m.reg("blink"))
+    m.until(0x42698)
+    tx_done = m.reg("r0")
+    assert tx_done == syms["tx_done"]
+    m.enter(0x4430a)  # commit of the callback after ROM transport setup
+    m.reg("r13", tx_done)
+    m.until(0x039c)
+    assert m.word(0xf6ac74) == tx_done
+    m.enter(0x426aa)
+    m.until(0x206c)
+    irq = m.reg("r5")
+    assert irq == 0x42c04 and m.reg("r0") == 9
+    m.enter(0x426c4)
+    m.until(0x42710)
+    assert (m.word(DMA + 4), m.word(DMA + 8)) == (0xe50000, 0xe50000 + 3760)
+    for size in (1880, 4096):
+        m.enter(0x4312c)
+        m.reg("r0", size)
+        m.until(RETURN)
+        assert m.reg("r0") == (0 if size == 1880 else 0xffffffff)
+    m.word(0xf68524, 6)
+    m.write(0xf6791c, struct.pack("<H", 0x2270))
+    for hz in (758000000, 770000000, 786500000, 803000000):
+        assert m.request(776, pack(hz, 8, 12000000, 0)) == bytes(4)
+        assert m.word(0xf6b258) == hz
+    m.word(0xf6cd1c, hz)  # tune task applied the request
+    saved = {DMA: 0x116, DMA + 0x14: 0xf68704, DMA + 0x18: 0xf69704,
+             DMA + 0x30: 1024, DMA + 0x34: 24, DMA + 0x40: 4, TAP: 17, MUX: 0}
+    for addr, value in saved.items():
+        m.word(addr, value)
+    m.word(0xf6cc50,8)
+    m.word(0x40240,16000000)
+    original = np.random.default_rng(17).bytes(8192)
+    m.write(iq.DCCM-4,b"left"+original+b"rght")
+    # The adjacent low word is the stock periodic worker state; run it separately above.
+    pending = {}
+
+    def burst(name, banks, decim, shift, fault=""):
+        p = iq.PROFILES[name]
+        prefix = pack(probe.STREAM,27,p.number,banks,decim,shift,hz)
+        history = np.zeros((2,2),dtype=np.int32)
+        seen = 0
+        sent = 0
+        expected = bytearray()
+        slot_sequence = []
+        selectors = []
+        frontend = []
+        settled_at = None
+        wait_polls = 0
+        m.dma_control.clear()
+        base, size = p.ring_base, 4*p.words
+        period = round(1000000*p.words/p.rate(1))
+        # Deterministic hardware peripheral model. The stock frequency readback
+        # executes from the image. Only the PLL service itself is intercepted.
+        def apply():
+            sel = m.reg("r0")
+            if sel == 8:
+                assert not pending and settled_at is not None
+                assert (settled_at-m.word(timer)) & 0xffffffff >= 2000
+            assert (m.reg("r1"),m.reg("r2")) == (0x52990,21)
+            selectors.append(sel)
+            reject = (fault=="apply" and sel==11) or (fault=="restore" and sel==8)
+            m.reg("r0", int(not reject))
+            m.jump(m.reg("blink"))
+
+        def frontend_return():
+            # The native path selects the frontend and pulses its latch.
+            # Only the common ROM epilogue is outside the application image.
+            sp = m.reg("sp")
+            assert not m.word(DMA)&8 and not m.word(MUX)
+            assert m.word(0x840258)==1
+            frontend.append((selectors[-1],m.word(0x8400e0)))
+            if (fault,selectors[-1]) in (("divider",11),("restore_divider",8)):
+                m.word(0x8400e0,m.word(0x8400e0)^1)
+            m.reg("r13",m.word(sp))
+            m.reg("sp",sp+8)
+            m.jump(m.word(sp+4))
+
+        def advance():
+            nonlocal seen,history
+            assert m.word(DMA+0x40)&0x400 == 0
+            assert (m.word(DMA+0x14),m.word(DMA+0x18),m.word(DMA+0x30)) == (base,base+size*p.ring_banks,p.words)
+            assert m.word(MUX)==1 and m.word(TAP)==0
+            if fault=="stall":
+                m.word(DMA+0x24,base)
+                return
+            values = np.random.default_rng(seen).integers(-2048,2048,(p.words,2),dtype=np.int32)
+            if name == "stride" and shift < 4:
+                edges = np.array([-2048, -129<<shift, -128<<shift, (-128<<shift)+1,
+                                  (128<<shift)-1, 128<<shift, (128<<shift)+1, 2047])
+                if fault == "clip":
+                    values[:] = np.where(values < 0,-2048,2047)
+                elif fault == "all_levels":
+                    codes = (np.arange(p.words)//decim + seen*(p.words//decim)) % 4096 - 2048
+                    values[:] = np.column_stack((codes, -1-codes))
+                else:
+                    values[:len(edges)*decim:decim] = np.column_stack((edges, edges[::-1]))
+            words = ((values[:,0]&4095) | ((values[:,1]&4095)<<16) | 0x70007000).astype("<u4")
+            m.write(base+(seen%p.ring_banks)*size,words.tobytes())
+            if name=="fir4":
+                x = np.vstack((history,values))+2048
+                y = np.add.reduce([c*x[i:i+p.words:2] for i,c in enumerate((3,5,5,3))])
+                expected.extend((y>>8).astype("u1").reshape(-1,2,2).transpose(0,2,1).tobytes())
+                history = values[-2:]
+            elif name=="full12":
+                expected.extend(xor24(values))
+            else:
+                lanes = (values[::decim]>>shift).clip(-128,127).astype("i1")
+                expected.extend(rotated_pairs(lanes) if shift == 4 else lanes.tobytes())
+            seen += 1
+            m.word(DMA+0x24,base+(seen%p.ring_banks)*size+(1 if fault=="align" else 0))
+            tick = period*p.ring_banks if fault=="lap" else period-2
+            if fault=="pre" and seen==2:
+                m.word(DMA+0x24,base+size)
+                tick=(p.ring_banks-1)*period
+            m.word(timer,(m.word(timer)-tick)&0xffffffff)
+
+        def after_pack():
+            tick = 2
+            if fault=="post":
+                m.word(DMA+0x24,base)
+                tick = (p.ring_banks-1)*period
+            if fault=="pre":
+                m.word(DMA+0x24,base+2*size)
+                tick=period
+            if fault=="back":
+                m.word(DMA+0x24,base)
+            m.word(timer,(m.word(timer)-tick)&0xffffffff)
+
+        def scatter(ptr):
+            nonlocal sent
+            slot = len(slot_sequence)%len(p.slots)
+            assert ptr==desc+32*slot and ptr not in pending and m.word(ptr+28)==1
+            addr,zero,offset,length = struct.unpack("<4I",m.read(m.word(ptr+8),16))
+            count = min(p.frame_banks(len(slot_sequence),decim),banks-sent)
+            fmt = p.number | decim<<8 | shift<<16 | iq.wire_format(name,shift)<<24
+            assert (addr,zero,offset,length)==(p.slots[slot],0,0,28+count*p.bank_bytes(decim))
+            assert probe.HEADER.unpack(m.read(ptr,8))==(693,11,1,length+8,5)
+            body = m.read(addr,length)
+            assert body[:28]==probe.DATA.pack(probe.BLOCK,27,sent+1,count,hz,fmt)
+            assert body[28:]==expected, (name,seen)
+            expected.clear()
+            sent += count
+            slot_sequence.append(count)
+            pending[ptr] = (addr,body)
+            if fault not in ("queue", "delayed_tx", "stuck_tx"):
+                m.callback(tx_done,ptr)
+                pending.pop(ptr)
+        def drain_tx():
+            nonlocal wait_polls
+            assert not m.locked
+            wait_polls += 1
+            m.word(timer,(m.word(timer)-50000)&0xffffffff)
+            if wait_polls >= 3 and pending and fault != "stuck_tx":
+                ptr = next(iter(pending))
+                m.callback(tx_done,ptr)
+                pending.pop(ptr)
+
+        def settle_tx():
+            nonlocal settled_at
+            assert not pending
+            if settled_at is None:
+                settled_at = m.word(timer)
+            m.word(timer,(m.word(timer)-500)&0xffffffff)
+
+        m.scatter = scatter
+        if fault=="old_tx": m.word(desc+92,1)
+        if fault=="diagnostic": m.word(state+4,1)
+        if fault=="readback": m.word(0x40240,19200000)
+        m.word(timer,60)
+        m.hooks = {syms["next_bank"]:advance,syms["packed"]:after_pack,0x46068:apply,
+                   syms["wait_tx"]:drain_tx, syms["settle_tx"]:settle_tx}
+        m.word(0xf6b2a4,13)
+        m.word(0x8400e0,11)
+        m.hooks[0x3a4] = frontend_return
+        if fault=="stop":
+            # Inject a stale enable readback throughout the bounded wait.
+            m.hooks[syms["wait_dma_stop"]] = lambda: m.word(DMA,8)
+        if fault=="stall":
+            m.hooks[syms["poll"]] = lambda: m.word(timer,(m.word(timer)-3)&0xffffffff)
+        m.capture_writes = [] if fault in ("old_tx","diagnostic","locked") else None
+        reply = m.request(503,prefix+bytes(84))
+        if m.capture_writes is not None: assert not m.capture_writes, m.capture_writes
+        m.capture_writes = None
+        m.hooks = {}
+        assert reply[:28]==prefix
+        code,stage,packed,submitted,frames,done,ticks,first,low,high,total,cursor,prod,clk = probe.TERMINAL.unpack(reply[28:])
+        assert submitted==sent and frames==len(slot_sequence) and done==frames-len(pending)
+        assert m.read(iq.DCCM-4,8200)==b"left"+original+b"rght"
+        if code==0 and p.selector==11:
+            assert frontend==[(11,1),(8,11)] and m.word(0x8400e0)==11
+        assert all(m.word(reg)==value for reg,value in saved.items())
+        if code==0:
+            assert packed==prod==sent==banks and clk==p.sysclk and 0 < first <= ticks
+            assert (low,high,total)==(2,2,2*banks)
+        if fault=="stuck_tx":
+            assert selectors==[11] and m.word(0xf6cc50)==11 and settled_at is None and pending
+        elif selectors:
+            assert selectors==[11,8] and m.word(0xf6cc50)==(11 if fault=="restore" else 8)
+        elif p.selector==11 and code not in (3,7):
+            raise AssertionError("missing profile switch")
+        assert m.word(state)==(7 if code==7 else 0)
+        assert m.request(503)==iq.VERSION
+        for ptr,(addr,body) in pending.items():
+            assert m.read(addr,len(body))==body
+            m.callback(tx_done,ptr)
+        pending.clear()
+        if fault=="old_tx": m.word(desc+92,0)
+        if fault=="diagnostic": m.word(state+4,0)
+        m.word(0x40240,16000000)
+        return code,stage
+    for ratio in range(1,5):
+        assert burst("stride",1,ratio,4)==(0,0)
+    for shift in range(4):
+        assert burst("stride",3,2,shift,"all_levels")== (0,0)
+        assert burst("stride",1,2,shift)==(0,0)
+        assert burst("stride",1,2,shift,"clip")== (0,0)
+    for name, banks, ratio, shift in (("stride",4,3,2),("stride",1,1,0),
+                                      ("fir4",5,2,4),("raw12",73,1,4),("raw14",65,1,4),("full12",98,1,4)):
+        assert burst(name,banks,ratio,shift)==(0,0)
+    for fault,expected_status in (("old_tx",(3,0)),("diagnostic",(3,0)),("stall",(1,1)),
+                                 ("lap",(2,2)),("align",(2,3)),("back",(2,5))):
+        for name in ("raw14","full12"):
+            assert burst(name,3,1,4,fault)==expected_status, (name,fault)
+    assert burst("raw12",73,1,4,"queue")== (5,0)
+    assert burst("raw14",190,1,4,"queue")== (5,0)
+    assert burst("full12",97,1,4,"queue")== (5,0)
+    assert burst("raw14",127,1,4,"delayed_tx")== (0,0)
+    for name in ("raw12","raw14","full12"):
+        assert burst(name,3,1,4,"post")== (2,6)
+        assert burst(name,3,1,4,"pre")== (2,4)
+    for fault,code,stage in (("apply",6,8),("divider",6,8),("readback",6,8),("restore",7,9),("locked",7,9)):
+        assert burst("raw14",1,1,4,fault)==(code,stage)
+    m.word(state,0)
+    m.word(0xf6cc50,8)
+    assert burst("raw14",1,1,4,"restore_divider")== (7,9)
+    assert burst("raw14",1,1,4,"locked")== (7,9)
+    m.word(state,0)
+    assert burst("raw14",1,1,4,"stop")== (7,7)
+    m.word(state,0)
+    assert burst("raw14",1,1,4,"stuck_tx")== (7,9)
+    assert burst("raw14",1,1,4,"locked")== (7,9)
+    m.enter(0x455ec)
+    m.until(0x0394)
+    assert m.request(702) == b""
+    chunk = image[12:252]
+    assert m.request(660, pack(0xe00000) + chunk) == bytes(4)
+    assert m.read(0xe20000, len(chunk)) == chunk
+    checksum = sum(w for w, in struct.iter_unpack("<I", chunk)) & 0xffffffff
+    assert m.request(662, pack(0xe00000, len(chunk), 0)) == pack(checksum)
+    m.write(PACKET, probe.frame(704))
+    m.enter(0x50212)
+    m.reg("r0", PACKET)
+    m.until(0x40278)
+    print("firmware: version, tunes, TS bounds, scatter aggregation and slot reuse, clipping, recovery and reload passed")
+
+
+def verify_reload(language, sources, image, symbols):
+    """Run each source image's HIF code; model the reset at the stock loader entry."""
+    for source in sources:
+        device = Rio(language,source,symbols)
+        label = device.request(503)
+        assert label == source[12+iq.LABEL-iq.BASE:][:len(iq.STOCK)].split(b"\0")[0]
+        def request(kind, body=b""):
+            return device.request(kind,body)
+        def boot(kind):
+            nonlocal device
+            assert kind==704
+            device.write(PACKET,probe.frame(kind))
+            device.enter(0x50212)
+            device.reg("r0",PACKET)
+            device.until(0x40278)
+            staged = device.read(0xe20000,len(image))
+            assert staged==image[12:]+bytes(12)
+            device = Rio(language,image[:12]+staged[:-12],symbols)
+            device.enter(0x40262)
+            device.until(0x445f0)
+        probe.reload_firmware(request,boot,image)
+        assert device.request(503)==iq.VERSION
+        print("warm reload:",label.decode(),"->",iq.VERSION.decode(),flush=True)
+
+
+def main():
+    if not __debug__:
+        raise SystemExit("run without -O")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--suite", choices=("all", "host", "firmware"), default="all")
+    parser.add_argument("--stock", type=Path, help="original .09 image (firmware/all)")
+    parser.add_argument("--reload-source", type=Path, action="append", default=[], help="additional archived source image")
+    parser.add_argument("--processor", type=Path)
+    parser.add_argument("--work", type=Path, help="existing parent directory for temporary disassembly")
+    parser.add_argument("--tool-prefix", default="arc-linux-gnu-")
+    args = parser.parse_args()
+    if args.suite != "host" and args.stock is None:
+        parser.error("--stock is required for firmware verification")
+    if args.suite != "firmware":
+        host(args.work or Path.cwd())
+    if args.suite == "host":
+        return
+    import jpype
+    from pyghidra.launcher import HeadlessPyGhidraLauncher
+
+    original = args.stock.read_bytes()
+    image = iq.build(original)
+    assert reduce(xor, image) == 0 and struct.unpack_from("<II", image, 4) == (len(image) - 12, iq.BASE)
+    with TemporaryDirectory(dir=args.work or Path.cwd()) as work:
+        syms = assemble(Path(work), args.tool_prefix)
+        with os.fdopen(os.memfd_create("overlay", os.MFD_CLOEXEC), "wb") as application:
+            application.write(image[12:])
+            application.flush()
+            disassemble(application.fileno(), image, syms)
+    launcher = HeadlessPyGhidraLauncher()
+    if args.processor:
+        launcher.add_vmargs("-Dghidra.external.modules=" + str(args.processor.resolve()))
+    launcher.start()
+    lang_id = jpype.JClass("ghidra.program.model.lang.LanguageID")("ARCompact:LE:32:default")
+    service = jpype.JClass("ghidra.program.util.DefaultLanguageService").getLanguageService()
+    language = service.getLanguage(lang_id)
+    firmware(language, image, syms)
+    verify_reload(language, [original, *(p.read_bytes() for p in args.reload_source), image], image, syms)
+
+
+if __name__ == "__main__":
+    main()

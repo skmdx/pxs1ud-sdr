@@ -1,0 +1,354 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+"""Share one ISDB I/Q receiver between rtl_tcp and native wire-I/Q clients."""
+import argparse
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
+import logging
+import json
+from pathlib import Path
+import selectors
+import signal
+import socket
+import struct
+import threading
+import time
+
+import isdbt_iq as iq
+import isdbt_iq_probe as probe
+import pxs1ud_wire as wire
+
+
+HEADER = struct.pack(">4sII", b"RTL0", 5, 0)
+COMMAND = struct.Struct(">BI")
+RATES = wire.RATES
+FREQ_MIN, FREQ_MAX = wire.FREQ_MIN, wire.FREQ_MAX
+LOG = logging.getLogger("rtl_tcp")
+
+
+@dataclass(frozen=True)
+class Settings:
+    frequency: int = 100_000_000
+    rate: int = 2_400_000
+    ppm: int = 0
+
+    @property
+    def tuned(self):
+        return wire.corrected(self.frequency, self.ppm)
+
+    def command(self, cmd, value):
+        if cmd == 1:
+            updated = replace(self, frequency=value)
+        elif cmd == 2:
+            rate = min(RATES, key=lambda r: abs(r - value))
+            if rate != value:
+                LOG.info("requested %d samples/s, using %d", value, rate)
+            return replace(self, rate=rate)
+        elif cmd == 5:
+            ppm = value if value < 1 << 31 else value - (1 << 32)
+            updated = replace(self, ppm=ppm)
+        else:
+            # Hardware gain and bias controls are optional in rtl_tcp.
+            return self
+        if FREQ_MIN <= updated.frequency <= FREQ_MAX and FREQ_MIN <= updated.tuned <= FREQ_MAX:
+            return updated
+        LOG.warning("ignored out-of-range tune (%d Hz, %d ppm)", updated.frequency, updated.ppm)
+        return self
+
+
+# Sessions are serialized by serve(). The reference survives interface release.
+_timer_bounds = None
+
+
+def qualified_clock(request):
+    global _timer_bounds
+    if _timer_bounds is None:
+        _timer_bounds = probe.check_clock(request)
+    return _timer_bounds
+
+
+def acquire(*args, **kwargs):
+    global _timer_bounds
+    try:
+        return probe.acquire(*args, timer=qualified_clock, **kwargs)
+    except probe.ClockError:
+        _timer_bounds = None
+        raise
+
+
+def receive(settings, client, stop):
+    name, factor = RATES[settings.rate]
+    profile = iq.PROFILES[name]
+    fmt = iq.wire_format(name, 4)
+    decimator = iq.IQDecimator(factor)
+
+    class Output:
+        def write(self, data):
+            if not stop.is_set():
+                client.sendall(decimator.convert(iq.unpack_iq(bytes(data), fmt)))
+            return len(data)
+
+        def flush(self):
+            pass
+
+    with probe.receiver() as connection:
+        acquire(connection, settings.tuned, 0, name, profile.decim, 4, 100, Output(),
+                stop=stop.is_set)
+
+
+def session(client, shutdown, capture):
+    desired = Settings()
+    partial = bytearray()
+    delay = 0.10
+    deadline = time.monotonic() + delay
+    worker = None
+    stopping = threading.Event()
+    failures = []
+
+    def run(settings, stop):
+        try:
+            capture(settings, client, stop)
+            if not stop.is_set():
+                raise OSError("continuous capture ended unexpectedly")
+        except Exception as error:
+            failures.append(error)
+
+    client.settimeout(0.75)  # A stalled socket must not hold the USB device.
+    client.sendall(HEADER)
+    try:
+        with selectors.DefaultSelector() as sel:
+            sel.register(client, selectors.EVENT_READ)
+            while not shutdown.is_set():
+                if worker and not worker.is_alive():
+                    worker.join()
+                    worker = None
+                    if failures:
+                        raise failures[0]
+                if worker is None and time.monotonic() >= deadline:
+                    stopping = threading.Event()
+                    worker = threading.Thread(target=run, args=(desired, stopping))
+                    worker.start()
+                for key, _ in sel.select(.025):
+                    data = client.recv(4096)
+                    if not data:
+                        return
+                    partial.extend(data)
+                    new = desired
+                    length = len(partial) // COMMAND.size * COMMAND.size
+                    for cmd, value in COMMAND.iter_unpack(partial[:length]):
+                        new = new.command(cmd, value)
+                    del partial[:length]
+                    if new != desired:
+                        desired = new
+                        deadline = time.monotonic() + delay
+                        stopping.set()
+    finally:
+        stopping.set()
+        if worker:
+            worker.join()
+        if failures:
+            LOG.warning("stream ended: %s", failures[0])
+
+
+def native_capture(plan, emit, stop):
+    class Output:
+        fd = emit.client.fileno()
+        lock = emit.lock
+
+        def header(self, n):
+            return wire.line(dict(event="data", id=plan.id, n=n))
+
+        def write(self, data):
+            if not stop.is_set():
+                emit(dict(event="data", id=plan.id, n=len(data)), data)
+            return len(data)
+
+        def flush(self):
+            pass
+
+    output = Output()
+    with probe.receiver() as conn:
+        for hz in plan.centers():
+            if stop.is_set():
+                break
+            header = plan.header(hz)
+            if plan.op == "sweep" and any(lo <= header["tuned_hz"] <= hi for lo, hi in wire.GAPS):
+                emit(dict(event="skip", id=plan.id, hz=hz, reason="VCO gap"))
+                continue
+            emit(header)
+            try:
+                m = acquire(
+                    conn,
+                    header["tuned_hz"],
+                    plan.banks,
+                    plan.profile,
+                    plan.decim,
+                    plan.shift,
+                    80,
+                    output,
+                    stop=stop.is_set,
+                    socket_output=output if plan.op == "stream" else None,
+                )
+            except probe.TuneUnlocked:
+                if plan.op != "sweep":
+                    raise
+                emit(dict(event="skip", id=plan.id, hz=hz, reason="RF unlock"))
+                continue
+            emit(
+                dict(
+                    event="terminal",
+                    id=plan.id,
+                    hz=hz,
+                    received=m["received"],
+                    overrun=m["overrun"],
+                    code=m["status_code"],
+                    version=m["version_after"],
+                )
+            )
+
+
+class NativeSender:
+    def __init__(self, client):
+        self.client = client
+        self.lock = threading.Lock()
+
+    def __call__(self, msg, data=None):
+        with self.lock:
+            self.client.sendall(wire.line(msg))
+            if data is not None:
+                self.client.sendall(data)
+
+
+def native_session(client, shutdown, capture):
+    client.settimeout(1)
+    if client.family == socket.AF_UNIX:
+        # Unix sockets have no TCP receive window. Buffer the incoming I/Q
+        # while the client calibrates and replays its first 131072 samples.
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * 1024 * 1024)
+    emit = NativeSender(client)
+    stopping = threading.Event()
+
+    def run(plan, stop):
+        try:
+            capture(plan, emit, stop)
+            emit(dict(event="end", id=plan.id))
+        except (ValueError, OSError) as e:
+            LOG.warning("native capture: %s", e)
+            try:
+                emit(dict(event="error", id=plan.id, reason=str(e)))
+            except OSError:
+                pass
+
+    emit({"event": "ready"})
+    buf = bytearray()
+    pending = worker = None
+    try:
+        with selectors.DefaultSelector() as sel:
+            sel.register(client, selectors.EVENT_READ)
+            while not shutdown.is_set():
+                if worker is not None and not worker.is_alive():
+                    worker.join()
+                    worker = None
+                if pending is not None and worker is None:
+                    stopping = threading.Event()
+                    worker = threading.Thread(target=run, args=(pending, stopping))
+                    worker.start()
+                    pending = None
+                if not sel.select(0.025):
+                    continue
+                data = client.recv(4096)
+                if not data:
+                    return
+                buf.extend(data)
+                while b"\n" in buf:
+                    raw, _, buf = buf.partition(b"\n")
+                    if len(raw) > wire.MAX_LINE:
+                        raise ValueError("command too long")
+                    obj = json.loads(raw)
+                    if not isinstance(obj, dict):
+                        raise ValueError("expected a JSON object")
+                    try:
+                        pending = None if obj.get("op") == "stop" else wire.Plan.parse(obj)
+                    except (TypeError, ValueError) as e:
+                        emit(dict(event="error", id=obj.get("id"), reason=str(e)))
+                        continue
+                    stopping.set()
+                if len(buf) > wire.MAX_LINE:
+                    raise ValueError("command too long")
+    finally:
+        stopping.set()
+        if worker is not None:
+            worker.join()
+
+
+def serve(listener, shutdown, capture=receive, native_listener=None, native=native_capture, unix_listener=None):
+    """One session thread owns the device until its final USB drain completes."""
+
+    def handle(client, is_native):
+        with client:
+            try:
+                if is_native:
+                    native_session(client, shutdown, native)
+                else:
+                    session(client, shutdown, capture)
+            except (OSError, ValueError) as exc:
+                LOG.info("client closed: %s", exc)
+        LOG.info("idle")
+
+    owner = None
+    with selectors.DefaultSelector() as sel:
+        sel.register(listener, selectors.EVENT_READ, (listener, False))
+        if native_listener:
+            sel.register(native_listener, selectors.EVENT_READ, (native_listener, True))
+        if unix_listener:
+            sel.register(unix_listener, selectors.EVENT_READ, (unix_listener, True))
+        try:
+            while not shutdown.is_set():
+                for key, _ in sel.select(0.1):
+                    port, is_native = key.data
+                    client, _ = port.accept()
+                    if owner and owner.is_alive():
+                        with client:
+                            if is_native:
+                                try:
+                                    client.sendall(wire.line(dict(event="busy")))
+                                except OSError:
+                                    pass
+                        continue
+                    owner = threading.Thread(target=handle, args=(client, is_native))
+                    owner.start()
+        finally:
+            if owner:
+                owner.join()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--rtl-tcp-port", "--port", type=int, default=1234)
+    parser.add_argument("--iq-port", type=int, default=1235)
+    parser.add_argument("--iq-unix", type=Path, help="also listen on this native Unix socket")
+    parser.add_argument("--stock", type=Path, default=iq.DEFAULT_STOCK, help="load the current I/Q overlay if required")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
+    shutdown = threading.Event()
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, lambda *_: shutdown.set())
+    with ExitStack() as stack:
+        listener = stack.enter_context(socket.create_server((args.host, args.rtl_tcp_port)))
+        iq_listener = stack.enter_context(socket.create_server((args.host, args.iq_port)))
+        unix_listener = None
+        if args.iq_unix:
+            args.iq_unix.unlink(missing_ok=True)
+            unix_listener = stack.enter_context(socket.socket(socket.AF_UNIX))
+            unix_listener.bind(str(args.iq_unix))
+            stack.callback(args.iq_unix.unlink, missing_ok=True)
+            args.iq_unix.chmod(0o660)
+            unix_listener.listen()
+        with probe.receiver() as (request, send, _):
+            if request(503) != iq.VERSION:
+                probe.reload_firmware(request, send, iq.build(args.stock.read_bytes()))
+        serve(listener, shutdown, native_listener=iq_listener, unix_listener=unix_listener)
+
+
+if __name__ == "__main__":
+    main()

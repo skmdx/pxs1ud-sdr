@@ -1,0 +1,16 @@
+*.inp
+*.fw
+*.bin
+*.elf
+*.o
+*.so
+*.so.*
+*.a
+*.pyc
+__pycache__/
+.venv/
+pxs1ud-isdbc
+*.npz
+*.iq8
+*.iq12
+*.ts

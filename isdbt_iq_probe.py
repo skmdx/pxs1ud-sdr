@@ -1,0 +1,492 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+"""Capture a continuous ISDB I/Q burst from a PX-S1UD."""
+import argparse
+import ctypes
+import errno
+from fractions import Fraction
+import io
+import math
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import secrets
+import signal
+import queue
+import threading
+import struct
+import time
+import sys
+
+from isdbt_iq import DEFAULT_STOCK, FREQ_MIN, FREQ_MAX, PROFILES, OLD_STREAMS, STOCK, VERSION, build, unpack_iq, native, wire_format
+
+HEADER = struct.Struct("<HBBHH")
+STREAM, CLOCK, BLOCK = (int.from_bytes(t, "little") for t in (b"BQS3", b"BQT1", b"IQB3"))
+RESULT = ("ok", "dma_timeout", "overrun", "busy", "invalid_request", "usb_queue_full", "clock_error", "restore_error")
+DATA = struct.Struct("<IIQIII")
+TERMINAL = struct.Struct("<IIQQQQQIIIQIQI")
+
+
+def pack(*words):
+    return struct.pack(f"<{len(words)}I", *words)
+
+
+def frame(kind, body=b""):
+    return HEADER.pack(kind, 0, 11, 8 + len(body), 0) + body
+
+
+def response(packet, packet_size):
+    if len(packet) < 8:
+        raise ValueError("short USB header")
+    kind, src, dst, size, flags = HEADER.unpack_from(packet)
+    pos = packet_size + ((flags >> 8) & 3) if flags & 4 else 8
+    if size < 8 or pos + size - 8 > len(packet):
+        raise ValueError("invalid USB frame length")
+    return kind, src, dst, flags, packet[pos:pos + size - 8]
+
+
+class UsbReader:
+    def __init__(self, lib, ptr):
+        self.lib, self.ptr = lib, ptr
+        self.buffer = ctypes.create_string_buffer(65536)
+        self.queue_depth = lib.usb_queue_depth()
+
+    def __call__(self, timeout_ms=250):
+        size = self.lib.usb_read(self.ptr, self.buffer, timeout_ms)
+        if size == -7:
+            raise TimeoutError("USB IN timeout")
+        if size < 0:
+            raise OSError(f"USB IN failed (libusb {size})")
+        return response(self.buffer[:size], 512)
+
+
+class ForwardPlan(ctypes.Structure):
+    _fields_ = [(k, ctypes.c_uint32) for k in ("id", "hz", "format", "bank_bytes", "frame_banks", "banks", "terminal_bytes", "frame_ns")] + [
+        ("received", ctypes.c_uint64), ("frames", ctypes.c_uint64), ("write_error", ctypes.c_int)]
+
+
+@contextmanager
+def receiver():
+    lib = native("usb")
+    ptr = ctypes.c_void_p()
+    lib.usb_start.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    lib.usb_finish.argtypes = [ctypes.c_void_p]
+    lib.usb_read.argtypes = lib.usb_send.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+    rc = lib.usb_start(ctypes.byref(ptr))
+    if rc < 0:
+        raise OSError(f"cannot claim one PX-S1UD High-Speed interface (libusb {rc})")
+    lib.usb_forward.argtypes = [ctypes.c_void_p, ctypes.POINTER(ForwardPlan), ctypes.c_int,
+                                ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int]
+    read = UsbReader(lib, ptr)
+    try:
+        def send(kind, body=b""):
+            data = frame(kind, body)
+            if lib.usb_send(ptr, data, len(data)) != len(data):
+                raise OSError("USB write failed")
+
+        def request(kind, body=b""):
+            send(kind, body)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                try:
+                    tag, src, dst, _, payload = read()
+                except TimeoutError:
+                    continue
+                if (tag, src, dst) == (kind + 1, 11, 0):
+                    return payload
+            raise TimeoutError(f"no response to {kind}")
+
+        yield request, send, read
+    finally:
+        lib.usb_finish(ptr)
+
+
+def reload_firmware(request, send, image):
+    previous = request(503)
+    if previous not in (STOCK, b"ISDB-IQ0", *OLD_STREAMS, VERSION):
+        raise ValueError(f"unsupported reload source: {previous!r}")
+    if request(702) != b"":
+        raise ValueError("reload start failed")
+    payload = image[12:]
+    wire = payload + bytes(12)
+    for offset in range(0, len(wire), 240):
+        if request(660, pack(0xe00000 + offset) + wire[offset:offset + 240]) != bytes(4):
+            raise ValueError(f"download rejected at byte {offset}")
+    checksum = sum(w for w, in struct.iter_unpack("<I", payload)) & 0xffffffff
+    if request(662, pack(0xe00000, len(payload), 0)) != pack(checksum):
+        raise ValueError("reload checksum mismatch")
+    send(704)
+    for _ in range(3):
+        time.sleep(0.5)
+        try:
+            label = request(503)
+        except TimeoutError:
+            continue
+        if label == VERSION:
+            return
+        if label != previous:
+            raise ValueError(f"unexpected version after reload: {label!r}")
+    raise TimeoutError(f"{VERSION.decode()} did not start")
+
+
+class ClockError(ValueError):
+    """The timer reference or the firmware that supplied it is no longer valid."""
+
+
+def check_clock(request):
+    def sample():
+        before = time.monotonic()
+        body = request(503, pack(CLOCK, 0))
+        if len(body) != 8 or body[:4] != pack(CLOCK):
+            raise ClockError("invalid timer response")
+        return before, int.from_bytes(body[4:], "little"), time.monotonic()
+
+    sample()  # Drain first-query latency before establishing the timing reference.
+    a, first, b = sample()
+    lower, upper = 0.0, float("inf")
+    for delay in (0.5, 2.0):
+        time.sleep(delay)
+        c, last, d = sample()
+        ticks = (first - last) & 0xffffffff
+        lower = max(lower, ticks / (d - a))
+        upper = min(upper, ticks / (c - b))
+        if 900000 <= lower <= upper <= 1100000:
+            return lower, upper
+        if lower > upper or upper < 900000 or lower > 1100000:
+            break
+    raise ClockError(f"RIO timer could not be qualified: {lower:.0f}..{upper:.0f} Hz")
+
+
+class FrameWriter:
+    """Own a fixed pool of USB payload buffers until the sink consumes them."""
+
+    def __init__(self, output, capacity, depth, fmt=None):
+        self.output = output
+        self.fmt = fmt
+        self.free = queue.SimpleQueue()
+        for _ in range(depth):
+            self.free.put(memoryview(bytearray(capacity)))
+        self.ready = queue.Queue(depth + 1)
+        self.error = None
+        self.ended = False
+        self.thread = threading.Thread(target=self._write_frames)
+
+    def _write_frames(self):
+        try:
+            while (entry := self.ready.get()) is not None:
+                buf, length = entry
+                data = buf[:length]
+                if self.fmt is not None:
+                    data = unpack_iq(bytes(data), self.fmt)
+                if self.output.write(data) != len(data):
+                    raise OSError("short output write")
+                self.free.put(buf)
+            self.output.flush()
+            if self.fmt is not None:
+                self.output.close()
+        except Exception as error:
+            self.error = error
+
+    def write(self, data):
+        if self.error is not None:
+            raise self.error
+        try:
+            buf = self.free.get_nowait()
+        except queue.Empty:
+            raise OSError("output backlog exceeded USB buffer pool") from None
+        buf[:len(data)] = data
+        self.ready.put_nowait((buf, len(data)))
+
+    def close(self):
+        if not self.ended:
+            self.ready.put_nowait(None)
+            self.ended = True
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        self.thread.join()
+        if exc[0] is None and self.error is not None:
+            raise self.error
+
+
+def collect(send, read, output, meta, stop=None, canonical=False, end_of_data=None, socket_output=None):
+    banks, ratio = meta["banks"], meta["decim"]
+    profile = PROFILES[meta["profile"]]
+    profile.validate(banks, ratio, meta["shift"])
+    fmt = meta["wire_format"] = wire_format(meta["profile"], meta["shift"])
+    header_format = profile.number | ratio << 8 | meta["shift"] << 16 | fmt << 24
+    meta["received_frames"] = 0
+    settings = (meta["id"], profile.number, banks, ratio, meta["shift"], meta["hz"])
+    prefix = pack(STREAM, *settings)
+    frame_banks = profile.frame_banks(0, ratio)
+    frame_period = float(profile.words * frame_banks / profile.rate(1))
+    forward = None
+    if socket_output is not None:
+        sizes = profile.bank_bytes(ratio)
+        transfer = ForwardPlan(meta["id"], meta["hz"], header_format, sizes, frame_banks, banks,
+                               len(prefix) + TERMINAL.size, round(frame_period * 1e9))
+        full, last = (socket_output.header(n * sizes) for n in (frame_banks, banks % frame_banks))
+        forward = socket_output, transfer, full, last
+    command = prefix + bytes(TERMINAL.size)
+    send(503, command)
+    admission_deadline = time.monotonic() + .5
+    terminal = False
+    terminal_error = None
+    meta["seen_after_terminal"] = 0
+    deadline = time.monotonic() + 3
+    stopping = False
+    write_error = None
+    def stop_reading():
+        # Leave the posted URBs in place. Allow the device to fill them, all TX
+        # slots, and a final frame in flight before resuming the terminal drain.
+        time.sleep((read.queue_depth + len(profile.slot_sizes) + 2) * frame_period + .002)
+
+    while terminal_error or not terminal or meta["received"] < meta.get("submitted", banks):
+        if stop and stop() and not stopping:
+            # Leave the queued IN requests intact. When they fill, the device
+            # takes its bounded queue-full exit and restores the DMA registers.
+            stopping = True
+            stop_reading()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if terminal_error:
+                raise terminal_error
+            raise TimeoutError(f"stream stopped after {meta['received']} banks")
+        ms = max(1, min(250, int(remaining * 1000)))
+        if forward is not None:
+            sink, transfer, full, last = forward
+            with sink.lock:
+                size = read.lib.usb_forward(read.ptr, ctypes.byref(transfer),
+                                            -1 if stopping else sink.fd, full, last,
+                                            read.buffer, ms)
+            if size < 0:
+                raise OSError(f"invalid stream or USB error (libusb {size})")
+            new_frames = transfer.frames - meta["received_frames"]
+            meta["received"], meta["received_frames"] = transfer.received, transfer.frames
+            if terminal:
+                meta["seen_after_terminal"] += new_frames
+            if new_frames and not terminal_error:
+                deadline = time.monotonic() + 3
+            if transfer.write_error and write_error is None:
+                write_error = OSError(transfer.write_error, "socket stream write failed")
+                stopping = True
+                stop_reading()
+            if not size:
+                continue
+            tag, src, dst, flags, body = response(read.buffer[:size], 512)
+        else:
+            try:
+                tag, src, dst, flags, body = read(ms)
+            except TimeoutError:
+                continue
+        if (tag, src, dst) == (504, 11, 0) and body.startswith(pack(STREAM)):
+            if terminal or len(body) != len(prefix) + TERMINAL.size or not body.startswith(prefix) or flags:
+                raise ValueError("invalid terminal response")
+            (code, stage, packed, sent, frames, done, ticks, first, minimum, maximum, total,
+             cursor, producer, sysclk) = TERMINAL.unpack_from(body, len(prefix))
+            # RF lock can precede the stock tuner's handoff of the DMA engine.
+            # Only the all-zero work record proves that this request never ran.
+            if (code == 3 and not stopping and not meta["received_frames"] and
+                    not any(body[len(prefix) + 4:]) and time.monotonic() < admission_deadline):
+                time.sleep(.01)
+                send(503, command)
+                meta["busy_waits"] = meta.get("busy_waits", 0) + 1
+                continue
+            if code >= len(RESULT) or sent > packed or done > frames or frames > sent or (banks and packed > banks):
+                raise ValueError("inconsistent terminal counters")
+            meta.update(device_status=RESULT[code], status_code=code, submitted=sent, packed=packed,
+                        overrun=int(code == 2), elapsed_ticks=ticks, fail_stage=stage,
+                        first_ready_ticks=first, pack_min=minimum, pack_max=maximum, pack_sum=total,
+                        dma_cursor=cursor, producer_banks=producer, sysclk_hz=sysclk,
+                        done_count=done, submitted_frames=frames)
+            if stopping and code == 5 and not stage and sent >= meta["received"]:
+                meta["interrupted"] = True
+            elif code or not banks or sent != banks or stage or sysclk != profile.sysclk or producer < packed:
+                error_type = ClockError if code in (6, 7) or (not code and sysclk != profile.sysclk) else ValueError
+                terminal_error = error_type(f"device stopped: {RESULT[code]}, sent={sent}, stage={stage}")
+            else:
+                bank_seconds = profile.words / profile.rate(1)
+                if not (banks * bank_seconds * 900000 - 2 <= ticks <=
+                        (banks + profile.ring_banks) * bank_seconds * 1100000 + 2):
+                    terminal_error = ClockError(f"implausible capture duration: {ticks} ticks for {banks} banks")
+            if terminal_error:
+                deadline = time.monotonic() + 0.200
+            terminal = True
+        elif (tag, src, dst) == (693, 11, 1):
+            seq = meta["received"] + 1
+            banks_per_frame = profile.frame_banks(meta["received_frames"], ratio)
+            count = min(banks_per_frame, banks - seq + 1) if banks else banks_per_frame
+            expected = DATA.pack(BLOCK, meta["id"], seq, count, meta["hz"], header_format) if count > 0 else b""
+            if ((flags & ~0x300) != 5 or not expected or len(body) != DATA.size + count * profile.bank_bytes(ratio)
+                    or not body.startswith(expected)):
+                raise ValueError(f"invalid block, expected sequence {seq}")
+            if write_error is None:
+                try:
+                    output.write(unpack_iq(body[28:], fmt) if canonical else body[28:])
+                except OSError as error:
+                    write_error = error
+                    stopping = True
+                    stop_reading()
+            if not terminal_error:
+                deadline = time.monotonic() + 3
+            meta["received"] += count
+            meta["received_frames"] += 1
+            if end_of_data is not None and banks and meta["received"] == banks:
+                end_of_data()  # deliver EOF before the terminal control/version round trips
+            if terminal:
+                meta["seen_after_terminal"] += 1
+
+    if meta["received"] != meta["submitted"] or meta["received_frames"] != meta["submitted_frames"]:
+        raise ValueError("terminal and data frame counts disagree")
+    if write_error is not None:
+        peer_closed = write_error.errno in (errno.EPIPE, errno.ECONNRESET)
+        if banks or not (socket_output and peer_closed and meta.get("interrupted")):
+            raise write_error
+
+
+class TuneUnlocked(TimeoutError):
+    """The statistics interface responds but RF lock was not obtained."""
+
+
+def tune(request, hz, settle_ms):
+    if request(776, pack(hz, 8, int(PROFILES["stride"].rate(1)), 0)) != bytes(4):
+        raise ValueError("tune rejected")
+    time.sleep(min(settle_ms, 12) / 1000)
+    deadline = time.monotonic() + 2
+    while True:
+        stats = request(653)
+        if len(stats) == 288 and struct.unpack_from("<I", stats, 40)[0] == hz and struct.unpack_from("<I", stats, 12)[0]:
+            time.sleep(min(settle_ms, 8) / 1000)
+            return
+        if time.monotonic() >= deadline:
+            raise TuneUnlocked("RF lock or applied frequency mismatch")
+        time.sleep(.01)
+
+
+def acquire(connection, hz, banks, filtering, ratio, shift, settle_ms, output, *, streaming=False, stop=None, metadata=None,
+            timer=check_clock, socket_output=None):
+    request, send, read = connection
+    profile = PROFILES[filtering]
+    profile.validate(banks, ratio, shift)
+    rate = profile.rate(ratio)
+    meta: dict = dict(version=VERSION.decode(), hz=hz, banks=banks, profile=filtering, decim=ratio,
+                rate_num=rate.numerator, rate_den=rate.denominator, bank_words=profile.words,
+                shift=shift, settle_ms=settle_ms, id=secrets.randbelow(0xffffffff)+1,
+                received=0, status="incomplete")
+    if request(503) != VERSION:
+        raise ClockError(f"expected {VERSION.decode()}")
+    try:
+        tune(request, hz, settle_ms)
+        meta["timer_hz_bounds"] = timer(request)
+        if streaming:
+            from isdbt_iq import qualification_length, qam_offset
+            trial_banks = math.ceil(qualification_length(rate) * ratio / profile.words)
+            offsets = []
+            for attempt in range(12):
+                if stop and stop():
+                    meta["interrupted"] = True
+                    return meta
+                trial = dict(meta, banks=trial_banks, id=secrets.randbelow(0xffffffff)+1)
+                sample = io.BytesIO()
+                collect(send, read, sample, trial, canonical=True)
+                data = sample.getvalue()
+                offset = qam_offset(data, rate, 2 if profile.bit_depth == 12 else 1)
+                offsets.append(round(offset) if math.isfinite(offset) else None)
+                if abs(offset) <= 75000:
+                    break
+                if attempt < 11:
+                    tune(request, hz, settle_ms)
+            else:
+                raise ValueError(f"QAM band centre outside acquisition range: {offsets} Hz")
+            meta["qualification_offsets_hz"] = offsets
+        fmt = wire_format(filtering, shift) if streaming else None
+        # Allow half a second of sink latency at the actual frame cadence.
+        buffer_banks = math.ceil(profile.rate(1) / (2 * profile.words))
+        frame_banks = min(profile.frame_banks(i, ratio) for i in range(len(profile.slot_sizes)))
+        depth = math.ceil(min(banks or buffer_banks, buffer_banks) / frame_banks)
+        if socket_output is not None:
+            collect(send, read, output, meta, stop=stop, socket_output=socket_output)
+        else:
+            with FrameWriter(output, max(profile.slot_sizes), depth, fmt) as writer:
+                collect(send, read, writer, meta, stop=stop, end_of_data=writer.close if streaming else None)
+        meta["status"] = "stopped" if meta.get("interrupted") else "ok"
+        return meta
+    finally:
+        try:
+            meta["version_after"] = request(503).decode()
+        finally:
+            if metadata is not None:
+                metadata.write_text(json.dumps(meta, indent=2) + "\n")
+            print(json.dumps(meta), file=sys.stderr, flush=True)
+        if meta["version_after"] != VERSION.decode():
+            raise ClockError("receiver did not return to the control loop")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    loader = commands.add_parser("load")
+    stock = loader.add_mutually_exclusive_group()
+    stock.add_argument("path", nargs="?", type=Path)
+    stock.add_argument("--stock", type=Path)
+    cap = commands.add_parser("capture")
+    stream = commands.add_parser("stream", help="write interleaved signed I/Q (full12: little-endian int16)")
+    for command in (cap, stream):
+        command.add_argument("hz", type=int)
+        command.add_argument("--settle-ms", type=int, default=150)
+    cap.add_argument("outdir", type=Path)
+    for command, default in ((cap, "stride"), (stream, "raw12")):
+        command.add_argument("--profile", choices=PROFILES, default=default)
+        length = command.add_mutually_exclusive_group()
+        length.add_argument("--banks", type=int, help="physical DMA banks")
+        length.add_argument("--seconds", type=Fraction)
+    cap.add_argument("--decim", type=int, choices=(1, 2, 3, 4))
+    cap.add_argument("--shift", type=int, choices=range(5))
+    args = parser.parse_args()
+    if args.command == "load":
+        image = build((args.stock or args.path or DEFAULT_STOCK).read_bytes())
+        with receiver() as (request, send, _):
+            reload_firmware(request, send, image)
+        return
+    if not FREQ_MIN <= args.hz <= FREQ_MAX or not 0 <= args.settle_ms <= 5000:
+        parser.error("expected 32.05–1255.5 MHz in Hz and 0–5000 ms settling")
+    profile = PROFILES[args.profile]
+    ratio = getattr(args, "decim", None) or profile.decim or 2
+    shift = getattr(args, "shift", None)
+    if shift is None:
+        shift = 4 if profile.decim or args.command=="stream" else 2
+    banks = args.banks if args.banks is not None else (0 if args.command == "stream" else 120)
+    if args.seconds is not None:
+        if args.seconds < 0:
+            parser.error("negative duration")
+        banks = math.ceil(args.seconds * profile.rate(1) / profile.words)
+    try:
+        profile.validate(banks, ratio, shift)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.command == "stream":
+        interrupted = False
+        def interrupt(signum, frame):
+            nonlocal interrupted
+            interrupted = True
+        signal.signal(signal.SIGINT, interrupt)
+        signal.signal(signal.SIGTERM, interrupt)
+        with receiver() as conn:
+            acquire(conn, args.hz, banks, args.profile, ratio, shift, args.settle_ms, sys.stdout.buffer,
+                    streaming=True, stop=lambda: interrupted)
+        return
+    if not banks:
+        parser.error("capture requires a positive length")
+    args.outdir.mkdir()
+    partial = args.outdir / "stream.partial"
+    with receiver() as conn, partial.open("xb", buffering=1 << 20) as output:
+        acquire(conn, args.hz, banks, args.profile, ratio, shift, args.settle_ms, output,
+                metadata=args.outdir / "capture.json")
+    partial.rename(args.outdir / profile.filename)
+
+
+if __name__ == "__main__":
+    main()
