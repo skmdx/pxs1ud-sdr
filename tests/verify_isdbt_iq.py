@@ -166,6 +166,35 @@ def host(work, isdbc_exe):
             else:
                 raise AssertionError("accepted damaged or failed capture")
         assert collect([terminal(5), *packets], stop=lambda: True)[0]["interrupted"]
+        assert collect([refused], stop=lambda: True)[0]["interrupted"]
+    # If the initial stop_reading pause wakes before queue_full, collect pauses again rather than looping forever.
+    from unittest.mock import patch
+    with patch.object(probe.time, "sleep") as fake_sleep:
+        p = iq.PROFILES["fir4"]
+        ratio = p.decim
+        fmt = iq.wire_format("fir4", 4)
+        fb = p.frame_banks(0, ratio)
+        total_frames = 25
+        total_banks = fb * total_frames
+        meta = dict(id=77, hz=841_000_000, banks=0, profile="fir4", decim=ratio, shift=4,
+                    rate_num=p.rate(ratio).numerator, rate_den=p.rate(ratio).denominator,
+                    bank_words=p.words, received=0, status="incomplete")
+        hdr_fmt = p.number | ratio << 8 | 4 << 16 | fmt << 24
+        settings = pack(probe.STREAM, 77, p.number, 0, ratio, 4, 841_000_000)
+        payload_chunk = bytes(fb * p.bank_bytes(ratio))
+        frames = [
+            (693, 11, 1, 5, probe.DATA.pack(probe.BLOCK, 77, 1 + i * fb, fb, 841_000_000, hdr_fmt) + payload_chunk)
+            for i in range(total_frames)
+        ]
+        term = (504, 11, 0, 0, settings + probe.TERMINAL.pack(
+            5, 0, total_banks, total_banks, total_frames, total_frames - 1,
+            1000, 17, 10, 20, 12 * total_banks, p.ring_base, total_banks, p.sysclk))
+        it = iter([*frames, term])
+        def read_stop(timeout):
+            return next(it)
+        setattr(read_stop, "queue_depth", 16)
+        probe.collect(lambda k, b: None, read_stop, io.BytesIO(), meta, stop=lambda: True)
+        assert meta["interrupted"] and fake_sleep.call_count == 2, fake_sleep.call_count
     payload = bytes(range(240)) + pack(1)
     image = pack(0, len(payload), iq.BASE) + payload
     for initial in (iq.STOCK, b"ISDB-IQ0", *iq.OLD_STREAMS, iq.VERSION):
@@ -304,7 +333,7 @@ def verify_rtl_protocol():
                 assert c.recv(2,socket.MSG_WAITALL)==bytes((128,129))
                 with socket.create_connection(address,timeout=3) as second:
                     assert second.recv(12)==b""
-                c.sendall(rtl.COMMAND.pack(1,0))
+                c.sendall(rtl.COMMAND.pack(1,0) + rtl.COMMAND.pack(1,330_000_000))
                 c.sendall(b"".join(rtl.COMMAND.pack(k,0) for k in (8,9,10,14)))
                 time.sleep(.15)
                 assert events.empty()

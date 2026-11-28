@@ -47,9 +47,10 @@ class Settings:
         else:
             # Hardware gain and bias controls are optional in rtl_tcp.
             return self
-        if FREQ_MIN <= updated.frequency <= FREQ_MAX and FREQ_MIN <= updated.tuned <= FREQ_MAX:
+        if (FREQ_MIN <= updated.frequency <= FREQ_MAX and FREQ_MIN <= updated.tuned <= FREQ_MAX
+                and not any(lo <= f <= hi for f in (updated.frequency, updated.tuned) for lo, hi in wire.GAPS)):
             return updated
-        LOG.warning("ignored out-of-range tune (%d Hz, %d ppm)", updated.frequency, updated.ppm)
+        LOG.warning("ignored unsupported tune (%d Hz, %d ppm)", updated.frequency, updated.ppm)
         return self
 
 
@@ -79,6 +80,7 @@ class LiveSender:
     def __init__(self, client):
         self.client = client
         self.pending = memoryview(b"")
+        self.last_send = time.monotonic()
 
     def _flush(self):
         while self.pending:
@@ -89,6 +91,7 @@ class LiveSender:
             if not sent:
                 raise BrokenPipeError("rtl_tcp peer closed")
             self.pending = self.pending[sent:]
+            self.last_send = time.monotonic()
         return True
 
     def send_frame(self, make_payload):
@@ -129,9 +132,15 @@ def receive(settings, client, stop, sender=None):
         def flush(self):
             pass
 
-    with probe.receiver() as connection:
-        acquire(connection, settings.tuned, 0, name, profile.decim, 4, 100, Output(),
-                stop=stop.is_set)
+    try:
+        with probe.receiver() as connection:
+            acquire(connection, settings.tuned, 0, name, profile.decim, 4, 100, Output(),
+                    stop=stop.is_set)
+    except probe.TuneUnlocked as error:
+        LOG.warning("tune unlocked at %d Hz: %s", settings.tuned, error)
+        silence = b"\x80\x80" * max(512, settings.rate // 50)
+        while not stop.wait(0.02):
+            tx.send_frame(lambda: silence)
 
 
 def session(client, shutdown, capture):
@@ -175,6 +184,9 @@ def session(client, shutdown, capture):
                     stopping = threading.Event()
                     worker = threading.Thread(target=run, args=(desired, stopping))
                     worker.start()
+                elif worker is None and sender is not None and time.monotonic() - sender.last_send >= 0.35:
+                    # Keep gr-osmosdr's 1 s SO_RCVTIMEO from firing during continuous retuning.
+                    sender.send_frame(lambda: b"\x80\x80" * 512)
                 for key, _ in sel.select(.025):
                     try:
                         data = client.recv(4096)

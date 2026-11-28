@@ -253,11 +253,18 @@ def collect(send, read, output, meta, stop=None, canonical=False, end_of_data=No
     meta["seen_after_terminal"] = 0
     deadline = time.monotonic() + 3
     stopping = False
+    stopping_frames = 0
+    stop_attempts = 0
+    stop_limit = read.queue_depth + len(profile.slot_sizes) + 4
     write_error = None
     def stop_reading():
+        nonlocal stopping_frames, stop_attempts
         # Leave the posted URBs in place. Allow the device to fill them, all TX
-        # slots, and a final frame in flight before resuming the terminal drain.
-        time.sleep((read.queue_depth + len(profile.slot_sizes) + 2) * frame_period + .002)
+        # slots, and any startup/in-flight frames before resuming the terminal drain.
+        stop_attempts += 1
+        stopping_frames = 0
+        extra = read.queue_depth * (stop_attempts - 1)
+        time.sleep((stop_limit + extra) * frame_period + .020)
 
     while terminal_error or not terminal or meta["received"] < meta.get("submitted", banks):
         if stop and stop() and not stopping:
@@ -289,6 +296,10 @@ def collect(send, read, output, meta, stop=None, canonical=False, end_of_data=No
                 write_error = OSError(transfer.write_error, "socket stream write failed")
                 stopping = True
                 stop_reading()
+            elif stopping and not terminal and new_frames:
+                stopping_frames += new_frames
+                if stopping_frames > stop_limit:
+                    stop_reading()
             if not size:
                 continue
             tag, src, dst, flags, body = response(read.buffer[:size], 512)
@@ -317,7 +328,10 @@ def collect(send, read, output, meta, stop=None, canonical=False, end_of_data=No
                         first_ready_ticks=first, pack_min=minimum, pack_max=maximum, pack_sum=total,
                         dma_cursor=cursor, producer_banks=producer, sysclk_hz=sysclk,
                         done_count=done, submitted_frames=frames)
-            if stopping and code == 5 and not stage and sent >= meta["received"]:
+            if stopping and not stage and (
+                (code == 5 and sent >= meta["received"])
+                or (code == 3 and not sent and not packed and not meta["received_frames"])
+            ):
                 meta["interrupted"] = True
             elif code or not banks or sent != banks or stage or sysclk != profile.sysclk or producer < packed:
                 error_type = ClockError if code in (6, 7) or (not code and sysclk != profile.sysclk) else ValueError
@@ -353,6 +367,10 @@ def collect(send, read, output, meta, stop=None, canonical=False, end_of_data=No
                 end_of_data()  # deliver EOF before the terminal control/version round trips
             if terminal:
                 meta["seen_after_terminal"] += 1
+            elif stopping:
+                stopping_frames += 1
+                if stopping_frames > stop_limit:
+                    stop_reading()
 
     if meta["received"] != meta["submitted"] or meta["received_frames"] != meta["submitted_frames"]:
         raise ValueError("terminal and data frame counts disagree")
@@ -394,7 +412,15 @@ def acquire(connection, hz, banks, filtering, ratio, shift, settle_ms, output, *
     if request(503) != VERSION:
         raise ClockError(f"expected {VERSION.decode()}")
     try:
+        if stop and stop():
+            meta["interrupted"] = True
+            meta["status"] = "stopped"
+            return meta
         tune(request, hz, settle_ms)
+        if stop and stop():
+            meta["interrupted"] = True
+            meta["status"] = "stopped"
+            return meta
         meta["timer_hz_bounds"] = timer(request)
         if streaming:
             trial_banks = math.ceil(qualification_length(rate) * ratio / profile.words)
