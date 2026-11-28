@@ -2,7 +2,7 @@
 
 PLEX PX-S1UD（USB ID `3275:0080`、Siano SMS2270 RIO）で広帯域 I/Q キャプチャ・ネットワーク配信を行うツールと、J.83 Annex C（ISDB-C）64-QAM 復調器の実装です。
 
-リポジトリには純正ファームウェアやビルド済みバイナリを含めていません。ビルド時にソースからアセンブルした RAM パッチ（`ISDB-IQ7`）を、実行環境の `/lib/firmware/isdbt_rio.inp`（`SMS-ISDBT 07.03.09 RIO`）へメモリ上で合成してチューナの SRAM にロードします。
+リポジトリには純正ファームウェアやビルド済みバイナリを含めていません。ビルド時にソースからアセンブルした RAM パッチ（`ISDB-IQ8`）を、実行環境の `/lib/firmware/isdbt_rio.inp`（`SMS-ISDBT 07.03.09 RIO`）へメモリ上で合成してチューナの SRAM にロードします。
 
 ## プロファイル一覧
 

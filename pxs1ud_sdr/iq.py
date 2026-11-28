@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
-"""ISDB-IQ7 overlay image builder, wire-format converters and capture archive decoder."""
+"""ISDB-IQ8 overlay image builder, wire-format converters and capture archive decoder."""
 import ctypes
 from dataclasses import dataclass
 from fractions import Fraction
@@ -17,17 +17,41 @@ BASE = 0x40260
 TAIL = 0x551a4
 LABEL = 0x52d14
 STOCK = b"SMS-ISDBT 07.03.09 RIO"
-VERSION = b"ISDB-IQ7"
+VERSION = b"ISDB-IQ8"
 OLD_STREAMS = tuple(b"ISDB-IQ1" + suffix for suffix in (b"", b"a", b"b", b"c", b"d")) + (
     b"ISDB-IQ2",
     b"ISDB-IQ3",
     b"ISDB-IQ4",
     b"ISDB-IQ5",
     b"ISDB-IQ6",
+    b"ISDB-IQ7",
 )
 FREQ_MIN, FREQ_MAX = 32_050_000, 1_255_500_000
 BAND3_START = 356_000_000
 BAND3_LITERALS = (0x40e12, 0x41be6, 0x4b8d0, 0x50d20)
+# PX-S1UD wires the RF connector only to SMS2270 Pin A10 (UHF LNA), leaving VHF-L/H pins
+# A8/A9 unconnected. Patch band selector 0x44dd0 (Bands 0/1/2, < 356 MHz) so the VHF mixer
+# receives RF from the UHF LNA (0x852000 bit 19, 0x852040 bit 6) instead of the disconnected
+# VHF LNA (0x852040 bits 7, 8), and set 0x852040[14:9]=0x00 to prevent 5x UHF overload.
+VHF_UHF_LNA_PATCHES = (
+    # Band 0 (< 84 MHz)
+    (0x44e10, 0xd801, 0xd800),  # 0x852040 bit 7 (VHF LNA load): 1 -> 0
+    (0x44e1c, 0xd901, 0xd900),  # 0x852040 bit 8 (VHF LNA enable): 1 -> 0
+    (0x44e28, 0xd900, 0xd901),  # 0x852000 bit 19 (UHF LNA enable): 0 -> 1
+    (0x44e46, 0xd83f, 0xd800),  # 0x852040[14:9] (RF tank cap): 0x3f -> 0x00
+    (0x44e5a, 0xd800, 0xd801),  # 0x852040 bit 6 (UHF LNA path): 0 -> 1
+    # Band 1 (84..150 MHz)
+    (0x44f14, 0xd801, 0xd800),
+    (0x44f20, 0xd901, 0xd900),
+    (0x44f2c, 0xd900, 0xd901),
+    (0x44f4a, 0xd83f, 0xd800),
+    (0x44f5e, 0xd800, 0xd801),  # shared with Band 2
+    # Band 2 (150..356 MHz)
+    (0x44ff8, 0xd801, 0xd800),
+    (0x45004, 0xd901, 0xd900),
+    (0x45010, 0xd900, 0xd901),
+    (0x4502e, 0xd83f, 0xd800),
+)
 SEL11_ROWS = ((0x52bac, 0x0003006b), (0x52bd0, 0x0004006b))
 SEL11_SYSCLK_LITERAL = 0x4dc48
 STOCK_SHA256 = "054520642d5d09cb7ab7d08dbd6fd9ba9365de56adf2e7d7d06927f9845ff818"
@@ -106,12 +130,12 @@ SIGNED_INTERLEAVED, OFFSET_PAIRED, SIGNED_PAIRED, SIGNED_ROTATED, XOR24_12BIT = 
 
 def wire_format(profile, shift, version=VERSION):
     if profile == "full12":
-        if version not in (b"ISDB-IQ5", b"ISDB-IQ6", VERSION) or shift != 4:
+        if version not in (b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", VERSION) or shift != 4:
             raise ValueError("full12 requires IQ5 or newer with shift=4")
         return XOR24_12BIT
     if profile == "fir4":
         return OFFSET_PAIRED
-    if version in (b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", VERSION) and shift == 4:
+    if version in (b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", VERSION) and shift == 4:
         return SIGNED_ROTATED
     if version == b"ISDB-IQ3" and shift == 4:
         return SIGNED_PAIRED
@@ -242,6 +266,11 @@ def build(stock):
         if (high << 16 | low) != 360_000_000:
             raise ValueError(f"unexpected stock Band 3 threshold at {address:#x}")
         struct.pack_into("<HH", image, offset, BAND3_START >> 16, BAND3_START & 0xffff)
+    for address, expected, patched in VHF_UHF_LNA_PATCHES:
+        offset = 12 + address - BASE
+        if struct.unpack_from("<H", stock, offset)[0] != expected:
+            raise ValueError(f"unexpected stock VHF band instruction at {address:#x}")
+        struct.pack_into("<H", image, offset, patched)
     # Keep PLL1 at stock 193 MHz on selector 11 so CDC stays glitch-free at 222 MHz (14.8 Msps).
     sysclk_11 = PROFILES["raw14"].sysclk
     for row_addr, exp_r2m2 in SEL11_ROWS:
@@ -284,8 +313,8 @@ def recording_metadata(directory):
             meta["banks"] != meta["received"] or meta["overrun"] or meta["decim"] not in ratios):
         raise ValueError("incomplete I/Q recording")
     version = meta["version"].encode()
-    if version in (b"ISDB-IQ3", b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", VERSION):
-        profile = LEGACY_RAW14 if meta["profile"] == "raw14" and version != VERSION else PROFILES[meta["profile"]]
+    if version in (b"ISDB-IQ3", b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", VERSION):
+        profile = LEGACY_RAW14 if meta["profile"] == "raw14" and version not in (b"ISDB-IQ7", VERSION) else PROFILES[meta["profile"]]
         profile.validate(meta["banks"], meta["decim"], meta["shift"])
         rate = profile.rate(meta["decim"])
         if (meta["rate_num"], meta["rate_den"]) != (rate.numerator, rate.denominator):
@@ -307,7 +336,7 @@ def decode(directory, output):
 
     meta = recording_metadata(directory)
     profile = meta["profile"]
-    p = LEGACY_RAW14 if profile == "raw14" and meta["version"].encode() != VERSION else PROFILES[profile]
+    p = LEGACY_RAW14 if profile == "raw14" and meta["version"].encode() not in (b"ISDB-IQ7", VERSION) else PROFILES[profile]
     rate = p.rate(meta["decim"])
     data = unpack_iq((directory / p.filename).read_bytes(), meta["wire_format"])
     raw = np.frombuffer(data, dtype="<i2" if p.bit_depth == 12 else "i1")

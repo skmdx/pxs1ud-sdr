@@ -228,8 +228,9 @@ def verify_archives(work):
     rng = np.random.default_rng(12)
     for version, name, fmt in (("ISDB-IQ2", "stride", 0), ("ISDB-IQ2", "fir4", 1),
                                ("ISDB-IQ3", "raw12", 2), ("ISDB-IQ4", "raw14", 3),
-                               ("ISDB-IQ5", "full12", 4), ("ISDB-IQ7", "raw14", 3)):
-        p = iq.LEGACY_RAW14 if name == "raw14" and version != "ISDB-IQ7" else iq.PROFILES[name]
+                               ("ISDB-IQ5", "full12", 4), ("ISDB-IQ7", "raw14", 3),
+                               ("ISDB-IQ8", "raw14", 3)):
+        p = iq.LEGACY_RAW14 if name == "raw14" and version not in ("ISDB-IQ7", "ISDB-IQ8") else iq.PROFILES[name]
         decim = p.decim or 1
         limit = 1 << (p.bit_depth - 1)
         lanes = rng.integers(-limit, limit, (p.words // decim, 2), dtype="<i2" if fmt == 4 else "i1")
@@ -981,6 +982,25 @@ def firmware(language, image, syms):
         m.reg("r16", hz)
         m.until(0x44dd0)
         assert m.reg("r0") == band
+    # Verify patched 0x44dd0 routes VHF bands (0/1/2) through the UHF LNA (Pin A10) with cap=0x00,
+    # while leaving Band 3 (UHF) on its stock front-end path.
+    m.word(0xf6b1e8 + 0x4c, 1)
+    m.word(0xf6b1e8 + 0x50, 1)
+    for band in (0, 1, 2, 3):
+        for reg in (0x852000, 0x852004, 0x852008, 0x85202c, 0x852034, 0x852040):
+            m.word(reg, 0)
+        m.enter(0x44dd0)
+        m.reg("r0", band)
+        m.until(0x03a4)
+        r00, r04, r40 = m.word(0x852000), m.word(0x852004), m.word(0x852040)
+        assert (r00 >> 19) & 1 == 1, (band, hex(r00))
+        assert (r40 >> 8) & 1 == 0 and (r40 >> 7) & 1 == 0 and (r40 >> 6) & 1 == 1, (band, hex(r40))
+        if band < 3:
+            assert (r40 >> 9) & 0x3f == 0x00, (band, hex(r40))
+            assert r40 & 1 == 1 and (r04 >> 7) & 1 == 0, (band, hex(r40), hex(r04))
+        else:
+            assert (r40 >> 9) & 0x3f == 0x17, (band, hex(r40))
+            assert r40 & 1 == 0 and (r04 >> 7) & 1 == 1, (band, hex(r40), hex(r04))
     for active in (0,1,2):
         for stock in (0,1,2):
             m.word(state,active)
