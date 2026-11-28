@@ -318,6 +318,52 @@ def verify_rtl_protocol():
             thread.join(4)
         assert not thread.is_alive() and events.empty()
 
+    # Backpressure drops whole frames without failing and preserves 2-byte I/Q alignment across odd partial writes.
+    class PartialSocket:
+        def __init__(self, allowances):
+            self.allowances = list(allowances)
+            self.sent = bytearray()
+
+        def send(self, data, flags=0):
+            assert flags & socket.MSG_DONTWAIT
+            if not self.allowances:
+                raise BlockingIOError
+            n = self.allowances.pop(0)
+            if n == 0:
+                raise BlockingIOError
+            chunk = bytes(data[:n])
+            self.sent.extend(chunk)
+            return len(chunk)
+
+    fake = PartialSocket([3, 0, 0, 1, 4])
+    tx = rtl.LiveSender(fake)
+    calls = 0
+    def payload(data):
+        nonlocal calls
+        calls += 1
+        return data
+    assert tx.send_frame(lambda: payload(b"\x01\x02\x03\x04\x05\x06")) is True
+    assert bytes(fake.sent) == b"\x01\x02\x03" and calls == 1
+    assert tx.send_frame(lambda: payload(b"\xaa\xbb")) is False  # dropped without running converter
+    assert calls == 1
+    tx.reset()  # retune discards stale tail except 1 byte needed to close the odd (I, Q) pair
+    assert tx.send_frame(lambda: payload(b"\x10\x20\x30\x40")) is True
+    assert bytes(fake.sent) == b"\x01\x02\x03\x04\x10\x20\x30\x40" and len(fake.sent) % 2 == 0
+    # Verify real CPython non-blocking socket drops without raising TimeoutError when peer stops reading.
+    writer_sock, reader_sock = socket.socketpair()
+    with writer_sock, reader_sock:
+        writer_sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        reader_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        writer_sock.setblocking(False)
+        live = rtl.LiveSender(writer_sock)
+        t0 = time.monotonic()
+        dropped = 0
+        for _ in range(200):
+            if not live.send_frame(lambda: b"\x80\x80" * 2048):
+                dropped += 1
+        assert dropped > 0 and time.monotonic() - t0 < 0.2
+    print("rtl_tcp protocol, retune, exclusion and backpressure alignment passed")
+
 
 def verify_spectrum_analyzer(work):
     from contextlib import nullcontext

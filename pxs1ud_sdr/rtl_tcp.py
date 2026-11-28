@@ -73,16 +73,57 @@ def acquire(*args, **kwargs):
         raise
 
 
-def receive(settings, client, stop):
+class LiveSender:
+    """Non-blocking rtl_tcp sender that drops whole frames on backpressure while keeping 2-byte I/Q alignment."""
+
+    def __init__(self, client):
+        self.client = client
+        self.pending = memoryview(b"")
+
+    def _flush(self):
+        while self.pending:
+            try:
+                sent = self.client.send(self.pending, socket.MSG_DONTWAIT)
+            except BlockingIOError:
+                return False
+            if not sent:
+                raise BrokenPipeError("rtl_tcp peer closed")
+            self.pending = self.pending[sent:]
+        return True
+
+    def send_frame(self, make_payload):
+        if not self._flush():
+            return False
+        self.pending = memoryview(make_payload())
+        self._flush()
+        return True
+
+    def reset(self):
+        # Drop stale queued samples on retune, keeping at most 1 byte to finish an odd partial I/Q pair.
+        self.pending = self.pending[:1] if len(self.pending) & 1 else memoryview(b"")
+
+
+def enable_keepalive(client):
+    try:
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for name, value in (("TCP_KEEPIDLE", 15), ("TCP_KEEPINTVL", 5), ("TCP_KEEPCNT", 3)):
+            if hasattr(socket, name):
+                client.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
+    except OSError:
+        pass
+
+
+def receive(settings, client, stop, sender=None):
     name, factor = RATES[settings.rate]
     profile = iq.PROFILES[name]
     fmt = iq.wire_format(name, 4)
     decimator = iq.IQDecimator(factor)
+    tx = sender if sender is not None else LiveSender(client)
 
     class Output:
         def write(self, data):
             if not stop.is_set():
-                client.sendall(decimator.convert(iq.unpack_iq(bytes(data), fmt)))
+                tx.send_frame(lambda: decimator.convert(iq.unpack_iq(bytes(data), fmt)))
             return len(data)
 
         def flush(self):
@@ -101,17 +142,24 @@ def session(client, shutdown, capture):
     worker = None
     stopping = threading.Event()
     failures = []
+    sender = LiveSender(client) if capture is receive else None
 
     def run(settings, stop):
         try:
-            capture(settings, client, stop)
+            if sender is not None:
+                capture(settings, client, stop, sender=sender)
+            else:
+                capture(settings, client, stop)
             if not stop.is_set():
                 raise OSError("continuous capture ended unexpectedly")
         except Exception as error:
             failures.append(error)
 
-    client.settimeout(0.75)  # A stalled socket must not hold the USB device.
+    client.settimeout(0.75)  # Keep the handshake bounded; streaming uses non-blocking sends + keepalive.
+    enable_keepalive(client)
     client.sendall(HEADER)
+    if sender is not None:
+        client.setblocking(False)
     try:
         with selectors.DefaultSelector() as sel:
             sel.register(client, selectors.EVENT_READ)
@@ -119,6 +167,8 @@ def session(client, shutdown, capture):
                 if worker and not worker.is_alive():
                     worker.join()
                     worker = None
+                    if sender is not None:
+                        sender.reset()
                     if failures:
                         raise failures[0]
                 if worker is None and time.monotonic() >= deadline:
@@ -126,7 +176,10 @@ def session(client, shutdown, capture):
                     worker = threading.Thread(target=run, args=(desired, stopping))
                     worker.start()
                 for key, _ in sel.select(.025):
-                    data = client.recv(4096)
+                    try:
+                        data = client.recv(4096)
+                    except BlockingIOError:
+                        continue
                     if not data:
                         return
                     partial.extend(data)
