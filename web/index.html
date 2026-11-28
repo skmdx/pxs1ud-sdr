@@ -21,24 +21,24 @@ canvas{width:100%;display:block}#spectrum{height:clamp(240px,37vh,460px);cursor:
 @media(max-width:700px){main{padding:14px}.fields,.bar{gap:8px}header{gap:6px}.graph .row{padding:8px}.fields input{max-width:100%}}
 </style>
 <main><header><h1>スペクトラムアナライザ <small>PX-S1UD</small></h1><output id="status" role="status">待機中</output></header>
-<div class="bar"><div class="buttons"><button id="liveMode" aria-pressed="true">ライブスパン</button><button id="sweepMode" aria-pressed="false">広帯域掃引</button></div>
+<div class="bar"><div class="buttons"><button id="liveMode" aria-pressed="true">リアルタイム</button><button id="sweepMode" aria-pressed="false">広帯域スイープ</button></div>
 <div class="buttons"><button id="start">測定開始</button><button id="stop">停止</button></div></div>
 <div id="liveFields" class="fields"><label>中心周波数 (MHz)<input id="hz" type="number" min="32.05" max="1255.5" step="any" value="435"></label>
-<label>移動幅 (MHz)<input id="increment" class="short" type="number" min=".001" step="any" value="1"></label>
+<label>ステップ幅 (MHz)<input id="increment" class="short" type="number" min=".001" step="any" value="1"></label>
 <div class="buttons"><button id="down">−</button><button id="up">＋</button></div><div class="presets" id="stations"></div></div>
 <section id="sweepFields" hidden><div class="fields">
 <label>開始 (MHz)<input type="number" id="lo" value="400" step="any"></label><label>終了 (MHz)<input type="number" id="hi" value="450" step="any"></label>
-<label>ステップ (MHz)<input class="short" type="number" id="step" value="4" step="any"></label><label>面数 / 点<input class="short" type="number" id="banks" value="64" min="1" max="512"></label><label>繰り返し<input type="checkbox" id="repeat"></label></div>
+<label>ステップ (MHz)<input class="short" type="number" id="step" value="4" step="any"></label><label>バンク数 / 点<input class="short" type="number" id="banks" value="64" min="1" max="512"></label><label>繰り返し<input type="checkbox" id="repeat"></label></div>
 <div class="presets" id="presets"></div></section>
-<div class="fields"><label>プロファイル / スパン<select id="profile"><option value="full12">full12 · 12 bit / 12 Msps</option><option value="raw14">raw14 · 14.8 Msps</option><option value="raw12">raw12 · 12 Msps</option><option value="fir4">fir4 · 6 Msps</option><option>stride</option><optgroup id="subspans" label="FIR サブスパン"></optgroup></select></label>
+<div class="fields"><label>プロファイル / 帯域幅<select id="profile"><option value="full12">full12 · 12 bit / 12 Msps</option><option value="raw14">raw14 · 14.8 Msps</option><option value="raw12">raw12 · 12 Msps</option><option value="fir4">fir4 · 6 Msps</option><option>stride</option><optgroup id="subspans" label="狭帯域 FIR"></optgroup></select></label>
 <label>間引き<select id="decim" disabled><option>1</option><option selected>2</option><option>3</option><option>4</option></select></label>
 <label>シフト<select id="shift" disabled><option>0</option><option>1</option><option selected>2</option><option>3</option><option>4</option></select></label>
 <label>FFT 点数<select id="fft"><option>1024</option><option>2048</option><option selected>4096</option><option>8192</option></select></label>
 <label>平均回数<input class="short" id="avg" type="number" value="4" min="1" max="64"></label>
-<label>IF 逆補償<input type="checkbox" id="corr"></label>
+<label>IF 帯域補正<input type="checkbox" id="corr"></label>
 <label>基準 (dBFS/Hz)<input class="short" id="ref" type="number" value="-60"></label>
 <label>レンジ (dB)<input class="short" id="range" type="number" min="1" max="200" value="80"></label><button id="auto">自動スケール</button><button id="peak">ピーク検索</button></div>
-<section class="graph"><div class="row"><h2>電力スペクトル密度</h2><div class="legend"><label><input type="checkbox" id="showLive" checked> Live</label><label><input type="checkbox" id="showMax"> Max Hold</label><label><input type="checkbox" id="showMin"> Min Hold</label><button id="clear">保持をクリア</button></div></div>
-<canvas id="spectrum" aria-label="周波数スペクトラム"></canvas><div class="row"><h2>ウォーターフォール</h2><span class="hint">上から新しい順</span></div><canvas id="waterfall"></canvas></section>
-<div class="row bottom"><output id="markers">A —　 B —</output><label class="hint" id="pickMode" hidden>掃引グラフのクリック <select id="action"><option value="zoom">ライブで拡大</option><option value="mark">マーカを置く</option></select></label><span class="hint" id="gaps">クリックでマーカ、Shift＋クリックまたはダブルクリックで中心移動</span></div>
+<section class="graph"><div class="row"><h2>電力スペクトル密度</h2><div class="legend"><label><input type="checkbox" id="showLive" checked> Live</label><label><input type="checkbox" id="showMax"> Max Hold</label><label><input type="checkbox" id="showMin"> Min Hold</label><button id="clear">Hold クリア</button></div></div>
+<canvas id="spectrum" aria-label="周波数スペクトラム"></canvas><div class="row"><h2>ウォーターフォール</h2><span class="hint">上が最新</span></div><canvas id="waterfall"></canvas></section>
+<div class="row bottom"><output id="markers">A —　 B —</output><label class="hint" id="pickMode" hidden>スイープ波形クリック時 <select id="action"><option value="zoom">リアルタイム表示へ移動</option><option value="mark">マーカを配置</option></select></label><span class="hint" id="gaps">クリック: マーカ配置 / Shift+クリック・ダブルクリック: 中心周波数を移動</span></div>
 </main><script src="/analyzer.js"></script></html>

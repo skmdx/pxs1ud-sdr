@@ -83,17 +83,17 @@ function reset() {
   sweepGaps = [];
   el('markers').textContent = 'A —　 B —';
   el('gaps').textContent = sweep
-    ? '斜線は既知の未ロック中心周波数'
-    : 'クリックでマーカ、Shift＋クリックまたはダブルクリックで中心移動';
+    ? '斜線部は VCO 未ロック区間（自動スキップ）'
+    : 'クリック: マーカ配置 / Shift+クリック・ダブルクリック: 中心周波数を移動';
   draw();
 }
 function message(m) {
   if (m.event === 'error') throw Error(m.reason);
-  if (m.event === 'busy') throw Error('使用中：受信クライアントを閉じてから測定してください');
+  if (m.event === 'busy') throw Error('デバイス使用中: 他のクライアントを終了してから開始してください');
   if (m.event === 'skip') {
     skipped++;
     el('status').textContent = (m.hz / 1e6).toFixed(3) + ' MHz · ' + m.reason;
-    el('gaps').textContent = '斜線は既知の未ロック区間';
+    el('gaps').textContent = '斜線部は VCO 未ロック区間（自動スキップ）';
     return;
   }
   if (m.event === 'terminal') acquired++;
@@ -182,13 +182,13 @@ async function start(jumping = false) {
           message(m);
         }
       }
-      if (!again && !ended) throw Error('受信が終了応答より先に切断されました');
+      if (!again && !ended) throw Error('データの受信途中で接続が切れました');
       if (!again && !(sweep && el('repeat').checked)) break;
       if (ended) retryUntil = performance.now() + 2300;
       // Release the previous USB session before starting another sweep.
       await new Promise((r) => setTimeout(r, again ? 180 : 100));
     }
-    el('status').textContent = '掃引完了 · ' + acquired + ' 点取得 / ' + skipped + ' 点スキップ';
+    el('status').textContent = 'スイープ完了 · ' + acquired + ' 点取得 / ' + skipped + ' 点スキップ';
   } catch (e) {
     if (!controller.signal.aborted) el('status').textContent = e.message;
   } finally {
