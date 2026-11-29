@@ -35,7 +35,7 @@ meson install -C build
 
 - `-Dusb=auto|enabled|disabled`: USB 受信ライブラリと `pxs1ud-rtl-tcp` のビルド切り替え（復調や表示のみ行うマシンでは `disabled` 指定可）
 - `-Disdbc=true|false`: ISDB-C 復調コマンド `pxs1ud-isdbc` と `mirakc` 連携ラッパー `pxs1ud-isdbc-bs` のビルド切り替え
-- `-Dspecan=auto|enabled|disabled`: Web スペクトラムアナライザ `pxs1ud-specan` をインストールするか（`auto` は `numpy` 検出時に有効）
+- `-Dspecan=auto|enabled|disabled`: NumPy ベースの Web スペクトラムアナライザ `pxs1ud-specan` と実波スキャナ `pxs1ud-scan` をインストールするか（`auto` は `numpy` 検出時に有効）
 - `-Dnative_cpu=auto|enabled|disabled`: `-march=native` の付与（配布用パッケージを作る場合は `disabled`）
 - `-Dfirmware_stock` / `-Dghidra_processor` / `-Darc_tool_prefix`: ファームウェアの逆アセンブル・エミュレーション検証テスト（`firmware` スイート）で使う外部ツールの指定
 
@@ -78,6 +78,18 @@ pxs1ud-specan --receiver 127.0.0.1:1235
 ```
 
 固定周波数でのリアルタイム表示（全 5 プロファイルおよび 1–3 Msps の狭帯域 FIR 表示）、周波数帯を繋ぎ合わせる広帯域スイープ、Max/Min Hold、2 点マーカでの周波数・レベル差読み取り、実測値に基づく IF 帯域補正を備えています。待受けアドレスは `--host`（複数指定可）で変更できます。
+
+### `pxs1ud-scan`
+
+ネイティブ I/Q ポート（デフォルト `127.0.0.1:1235`）を用いて指定帯域をデュアル LO オーバーラップで掃引し、熱雑音・DC リーク・I/Q イメージ・LO 高調波折り返し・無変調クロック系スプリアス・実 RF 高調波（2〜5 次）を機械的に除外して実波のみを一覧出力する CLI です。
+
+```sh
+pxs1ud-scan 76M 108M
+pxs1ud-scan 380M 476M --show-rejected
+pxs1ud-scan 40M 960M --json scan.json
+```
+
+全周波数を異なる 2 つ以上の中心周波数（LO）から観測して最小包絡線をとることで LO 依存ゴースト（`4·f_LO − f_UHF` の 3 次高調波折り返しや I/Q イメージ）を除去し、さらに狭帯域集中度とフレーム間電力変動係数による無変調 CW／クロック系スプリアス判定、帯域内および帯域外プローブ（`f/2`・`f/3`）による高調波判定を行います。`--profile auto`（既定）では `raw12` を基本としつつ、`sel=8` でクロックシフトが発生する 84–96 MHz 帯のみ自動で `raw14` へ切り替えます。
 
 ### ネイティブ I/Q プロトコルとデータ形式
 

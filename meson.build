@@ -144,7 +144,10 @@ endif
 if specan_enabled
   subdir('web')
   build_deps += web_assets
-  py_sources += ['pxs1ud_sdr/specan.py']
+  py_sources += [
+    'pxs1ud_sdr/scan.py',
+    'pxs1ud_sdr/specan.py',
+  ]
 endif
 
 install_data(
@@ -164,7 +167,10 @@ entrypoints = {
   'pxs1ud-iq': 'probe',
 }
 if specan_enabled
-  entrypoints += {'pxs1ud-specan': 'specan'}
+  entrypoints += {
+    'pxs1ud-scan': 'scan',
+    'pxs1ud-specan': 'specan',
+  }
 endif
 if usb_dep.found()
   entrypoints += {'pxs1ud-rtl-tcp': 'rtl_tcp'}

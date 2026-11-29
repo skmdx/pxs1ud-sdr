@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from overlay.arc_overlay import assemble_overlay
-from pxs1ud_sdr import data_path, iq, probe, rtl_tcp, specan as analyzer, wire
+from pxs1ud_sdr import data_path, iq, probe, rtl_tcp, scan as scanner, specan as analyzer, wire
 
 DMA, MUX, TAP = 0x856000, 0x840280, 0x8403b0
 SAMPLES = 0xe51000
@@ -220,6 +220,7 @@ def host(work, isdbc_exe):
     verify_rtl_dsp()
     verify_rtl_protocol()
     verify_spectrum_analyzer(work)
+    verify_scanner()
     verify_qam(work, isdbc_exe)
     print("host: I/Q formats, frame validation, warm reload and synthetic QAM to TS passed")
 
@@ -548,6 +549,104 @@ def verify_spectrum_analyzer(work):
             thread.join(3)
         assert not thread.is_alive()
     print("native profiles, live switch, shared exclusion, sweep gaps, FIR and spectral calibration passed")
+
+
+def verify_scanner():
+    assert scanner.parse_freq("76M") == 76_000_000
+    assert scanner.parse_freq("131.81m") == 131_810_000
+    assert scanner.parse_freq("435000k") == 435_000_000
+    assert scanner.parse_freq("1.09G") == 1_090_000_000
+    for bad in ("", "10M", "2000M", "abc", "100X"):
+        try:
+            scanner.parse_freq(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"accepted invalid frequency {bad!r}")
+
+    # Auto profile splitting skips the 314..356 MHz VCO gap and uses raw14 for 83.5..96.5 MHz.
+    segs = scanner.split_profile_ranges(76_000_000, 380_000_000, "auto")
+    assert [(a, b, p) for a, b, p in segs] == [
+        (76_000_000, 83_499_999, "raw12"),
+        (83_500_000, 96_500_000, "raw14"),
+        (96_500_001, 313_999_999, "raw12"),
+        (356_000_000, 380_000_000, "raw12"),
+    ]
+
+    # Dual-LO planning guarantees >=2 DC-free observations per frequency and exact grid alignment.
+    fs, nfft, pb = 12_000_000.0, 8192, 4_000_000
+    quantum_hz, _ = scanner.grid_quantum(fs, nfft)
+    centers = scanner.plan_centers(128_000_000, 138_000_000, fs, nfft, pb, profile="raw12")
+    assert len(centers) >= 4 and all(c % quantum_hz == 0 for c in centers)
+    for f in range(128_000_000, 138_000_001, 100_000):
+        cov = [lo for lo in centers if scanner.DC_MASK_HZ <= abs(f - lo) <= pb]
+        assert len(cov) >= 2, (f, cov)
+
+    # End-to-end synthetic Dual-LO capture test:
+    # Real modulated narrowband (131.2M) & wideband (133.5M) must survive;
+    # DC spike, IQ image, 3rd-harmonic LO alias (399.1M -> 4*LO-399.1), clock spurs,
+    # off-grid CW spur, DMA sideband and AGC gain shift must all be rejected/handled cleanly.
+    offsets = np.fft.fftshift(np.fft.fftfreq(nfft, 1.0 / fs))
+    df = fs / nfft
+    rng = np.random.default_rng(101)
+    captures = []
+    for idx, lo in enumerate(centers):
+        agc_scale = 0.06 if idx % 2 else 1.0  # simulate -12 dB AGC pull-down on alternate LOs
+        base_noise = 1e-8 * agc_scale
+        psd = base_noise * (1.0 + 0.08 * rng.standard_normal(nfft)).clip(0.3)
+        cv = np.full(nfft, 0.95, dtype=np.float64)
+        f_bins = lo + offsets
+
+        def add_signal(f0, bw_hz, snr_db, tone_cv):
+            lin = base_noise * (10.0 ** (snr_db / 10.0))
+            if bw_hz <= 2 * df:
+                k = int(np.argmin(np.abs(f_bins - f0)))
+                if abs(f_bins[k] - f0) <= df:
+                    psd[max(0, k - 1) : min(nfft, k + 2)] += lin * np.array([0.25, 1.0, 0.25])[
+                        max(0, 1 - k) : 3 - max(0, k + 2 - nfft)
+                    ]
+                    cv[k] = tone_cv
+            else:
+                m = np.abs(f_bins - f0) <= 0.5 * bw_hz
+                psd[m] += lin
+                cv[m] = tone_cv
+
+        # Real signals (fixed RF across all LOs)
+        add_signal(131_200_000.0, 18_000.0, 18.0, 0.85)
+        add_signal(133_500_000.0, 180_000.0, 24.0, 1.05)
+        # Unwanted artifacts:
+        add_signal(float(lo), 1_500.0, 35.0, 0.05)  # DC spike
+        add_signal(2.0 * lo - 133_500_000.0, 180_000.0, 17.0, 1.0)  # I/Q image of 133.5M
+        add_signal(4.0 * lo - 399_095_000.0, 40_000.0, 20.0, 0.75)  # 3x LO harmonic of 399.095M
+        add_signal(132_000_000.0, 1_500.0, 25.0, 0.09)  # strong clock spur
+        add_signal(129_000_000.0, 1_500.0, 6.5, 0.72)  # weak jittery clock spur
+        add_signal(134_123_000.0, 1_500.0, 22.0, 0.08)  # off-grid unmodulated CW spur
+        add_signal(132_094_870.0, 4_000.0, 12.0, 0.80)  # DMA bank sideband of 132M clock spur
+        captures.append(scanner.Capture(lo_hz=lo, psd=psd, t_cv=cv))
+
+    dets, rej = scanner.analyze_captures(
+        captures, 128_000_000, 138_000_000, fs, nfft, pb, bank_rate_hz=94_872.0
+    )
+    det_mhz = [round(d.freq_hz / 1e6, 2) for d in dets]
+    assert det_mhz == [131.2, 133.5], (det_mhz, dets)
+    reasons = {r.reason for r in rej}
+    assert {"clock_spur", "cw_spur", "spur_sideband", "iq_image"} <= reasons, reasons
+    # With --keep-cw, off-grid 134.123 MHz is kept while 129/132 MHz clock spurs stay rejected.
+    dets_cw, _ = scanner.analyze_captures(
+        captures, 128_000_000, 138_000_000, fs, nfft, pb, keep_cw=True, bank_rate_hz=94_872.0
+    )
+    assert [round(d.freq_hz / 1e6, 3) for d in dets_cw] == [131.2, 133.5, 134.123], dets_cw
+
+    # In-band RF harmonic filtering rejects 2x harmonic of 80.2 MHz but never rejects a wide TV channel
+    # because of an unrelated narrow signal at f/3.
+    fm = scanner.Detection(80_200_000.0, 80_200_000.0, 120_000.0, 32.0, 25.0, -50.0, 1.2, 0.15, "fm/mid")
+    h2 = scanner.Detection(160_400_000.0, 160_400_000.0, 200_000.0, 14.0, 11.0, -68.0, 1.1, 0.18, "fm/mid")
+    nar = scanner.Detection(157_714_000.0, 157_714_000.0, 10_000.0, 30.0, 26.0, -52.0, 0.8, 0.30, "narrow")
+    tv = scanner.Detection(473_143_000.0, 473_143_000.0, 5_600_000.0, 18.0, 15.0, -64.0, 0.9, 0.02, "wideband")
+    kept, harm = scanner.filter_rf_harmonics([fm, h2, nar, tv])
+    assert [round(d.freq_hz / 1e6, 1) for d in kept] == [80.2, 157.7, 473.1]
+    assert len(harm) == 1 and harm[0].reason == "rf_harmonic" and abs(harm[0].freq_hz - 160_400_000.0) < 1
+    print("dual-LO scanner planning, spur/ghost/image/harmonic filtering passed")
 
 
 def verify_standalone_samples(exe, work, name, samples, expected, multiplex, carrier=True):

@@ -1,0 +1,948 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+"""Detect real RF signals while mechanically rejecting noise, spurs, images and harmonics."""
+
+import argparse
+from dataclasses import asdict, dataclass
+from fractions import Fraction
+import json
+import math
+from pathlib import Path
+import re
+import time
+
+import numpy as np
+
+from . import iq, specan, wire
+
+# Usable clean half-passband per profile (well inside IF_RESPONSE flatness).
+PROFILE_PASSBAND_HZ = {
+    "raw12": 4_000_000,
+    "fir4": 2_000_000,
+    "raw14": 5_000_000,
+}
+DC_MASK_HZ = 60_000
+# Hardware band edges on SMS2270 (Band 0 <84M, Band 1 84..150M, Band 2 150..356M, Band 3 >=356M).
+HW_BAND_EDGES = (84_000_000, 150_000_000, iq.BAND3_START)
+# Stock sel=8 (raw12/fir4) spur-avoidance shifts SYSclk away from 180 MHz in 84..96 MHz (180/2=90 MHz).
+SEL8_SHIFT_RANGE = (83_500_000, 96_500_000)
+FREQ_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kKmMgG]?)(?:[hH][zZ])?\s*$")
+FREQ_UNITS = {"": 1, "k": 1_000, "m": 1_000_000, "g": 1_000_000_000}
+
+
+@dataclass(frozen=True)
+class Capture:
+    lo_hz: int
+    psd: np.ndarray
+    t_cv: np.ndarray
+
+
+@dataclass(frozen=True)
+class Detection:
+    freq_hz: float
+    peak_hz: float
+    bw_hz: float
+    snr_db: float
+    avg_snr_db: float
+    dbfs: float
+    t_cv: float
+    conc3: float
+    kind: str
+
+
+@dataclass(frozen=True)
+class Rejected:
+    freq_hz: float
+    bw_hz: float
+    snr_db: float
+    reason: str
+    detail: str = ""
+
+
+def parse_freq(text):
+    m = FREQ_RE.match(text)
+    if not m:
+        raise ValueError(f"invalid frequency: {text!r}")
+    hz = round(float(m.group(1)) * FREQ_UNITS[m.group(2).lower()])
+    if not wire.FREQ_MIN <= hz <= wire.FREQ_MAX:
+        raise ValueError(
+            f"frequency {hz / 1e6:.3f} MHz outside {wire.FREQ_MIN / 1e6:.2f}–{wire.FREQ_MAX / 1e6:.1f} MHz"
+        )
+    return hz
+
+
+def hw_band(hz):
+    for idx, edge in enumerate(HW_BAND_EDGES):
+        if hz < edge:
+            return idx
+    return len(HW_BAND_EDGES)
+
+
+def valid_subranges(start_hz, stop_hz):
+    if start_hz > stop_hz:
+        raise ValueError("start frequency must not exceed stop frequency")
+    ranges = [(max(start_hz, wire.FREQ_MIN), min(stop_hz, wire.FREQ_MAX))]
+    for gap_lo, gap_hi in wire.GAPS:
+        nxt = []
+        for a, b in ranges:
+            if b < gap_lo or a > gap_hi:
+                nxt.append((a, b))
+            else:
+                if a < gap_lo:
+                    nxt.append((a, gap_lo - 1))
+                if b > gap_hi:
+                    nxt.append((gap_hi + 1, b))
+        ranges = nxt
+    return [(a, b) for a, b in ranges if a <= b]
+
+
+def split_profile_ranges(start_hz, stop_hz, profile):
+    """Split [start_hz, stop_hz] into (sub_start, sub_stop, concrete_profile) segments."""
+    if profile != "auto":
+        return [(a, b, profile) for a, b in valid_subranges(start_hz, stop_hz)]
+    s_lo, s_hi = SEL8_SHIFT_RANGE
+    segments = []
+    for a, b in valid_subranges(start_hz, stop_hz):
+        if b < s_lo or a > s_hi:
+            segments.append((a, b, "raw12"))
+            continue
+        if a < s_lo:
+            segments.append((a, s_lo - 1, "raw12"))
+        segments.append((max(a, s_lo), min(b, s_hi), "raw14"))
+        if b > s_hi:
+            segments.append((s_hi + 1, b, "raw12"))
+    return segments
+
+
+def grid_quantum(fs, nfft):
+    """Return exact integer-Hz stride (quantum_hz, quantum_bins) matching the FFT bin grid."""
+    df = Fraction(int(round(fs)), nfft)
+    return df.numerator, df.denominator
+
+
+def _lo_allowed(hz, profile=None):
+    if not wire.FREQ_MIN <= hz <= wire.FREQ_MAX:
+        return False
+    if any(lo <= hz <= hi for lo, hi in wire.GAPS):
+        return False
+    if profile in ("raw12", "fir4") and SEL8_SHIFT_RANGE[0] <= hz <= SEL8_SHIFT_RANGE[1]:
+        return False
+    return True
+
+
+def _prev_prime(n):
+    k = max(2, int(n))
+    while k > 2:
+        if all(k % d for d in range(2, int(math.isqrt(k)) + 1)):
+            return k
+        k -= 1
+    return 2
+
+
+def plan_centers(start_hz, stop_hz, fs, nfft, passband_hz, dc_mask_hz=DC_MASK_HZ, profile=None):
+    """Plan LO centers snapped to exact FFT-grid quanta so every target frequency gets >=2 LOs."""
+    quantum_hz, _ = grid_quantum(fs, nfft)
+    max_step = passband_hz - dc_mask_hz - quantum_hz
+    if max_step <= quantum_hz:
+        raise ValueError("passband too narrow for dual-LO overlap")
+    # Prime multiple of quantum_hz avoids commensurability with 0.25/1/5/6 MHz grids.
+    step_q = _prev_prime(int(max_step * 0.94) // quantum_hz)
+    step_hz = step_q * quantum_hz
+    half_q = _prev_prime(max(2, step_q // 2))
+    half_hz = half_q * quantum_hz
+
+    forbidden = list(wire.GAPS)
+    if profile in ("raw12", "fir4"):
+        forbidden.append(SEL8_SHIFT_RANGE)
+
+    centers = set()
+    for a, b in valid_subranges(start_hz, stop_hz):
+        seg_lo = wire.FREQ_MIN
+        seg_hi = wire.FREQ_MAX
+        for g_lo, g_hi in forbidden:
+            if b < g_lo:
+                seg_hi = min(seg_hi, g_lo - 1)
+            elif a > g_hi:
+                seg_lo = max(seg_lo, g_hi + 1)
+
+        first_q = math.ceil(max(seg_lo, a - step_hz) / quantum_hz)
+        last_q = math.floor(min(seg_hi, b + step_hz) / quantum_hz)
+        c = first_q * quantum_hz
+        seg_centers = []
+        while c <= last_q * quantum_hz:
+            if _lo_allowed(c, profile):
+                seg_centers.append(c)
+            c += step_hz
+        if last_q * quantum_hz >= first_q * quantum_hz:
+            end_c = last_q * quantum_hz
+            if _lo_allowed(end_c, profile) and (not seg_centers or end_c - seg_centers[-1] >= quantum_hz):
+                seg_centers.append(end_c)
+
+        # Guarantee >=2 DC-free LO observations at every sample point including tight edges.
+        probes = sorted({a, b, (a + b) // 2, *range(a, b + 1, max(quantum_hz, half_hz // 2))})
+        for f in probes:
+            cov = [lo for lo in seg_centers if dc_mask_hz <= abs(f - lo) <= passband_hz]
+            if len(cov) < 2:
+                deltas = (
+                    half_hz,
+                    -half_hz,
+                    step_hz - half_hz,
+                    -(step_hz - half_hz),
+                    2 * quantum_hz,
+                    -2 * quantum_hz,
+                )
+                for delta in deltas:
+                    cand = round((f + delta) / quantum_hz) * quantum_hz
+                    if (
+                        seg_lo <= cand <= seg_hi
+                        and _lo_allowed(cand, profile)
+                        and dc_mask_hz <= abs(f - cand) <= passband_hz
+                        and all(abs(cand - lo) >= 250_000 for lo in cov)
+                    ):
+                        seg_centers.append(cand)
+                        cov.append(cand)
+                        if len(cov) >= 2:
+                            break
+        centers.update(seg_centers)
+
+    ordered = sorted(centers)
+    if len(ordered) < 2:
+        raise ValueError("unable to schedule at least two distinct LO centers")
+    return ordered
+
+
+def if_scale(nfft, fs, profile):
+    freq = np.fft.fftshift(np.fft.fftfreq(nfft, 1.0 / fs))
+    win = np.hanning(nfft).astype(np.float32)
+    base = 1.0 / (fs * float(np.sum(win.astype(np.float64) ** 2)))
+    f_ref, db_ref = specan.IF_RESPONSE[iq.PROFILES[profile].selector]
+    scale = base * (10.0 ** (-np.interp(freq / 1e6, f_ref, db_ref) / 10.0))
+    return freq, win, scale.astype(np.float64)
+
+
+def welch_stats(z, nfft, win, scale):
+    """50%-overlapping Welch PSD and per-bin temporal power CV (std/mean)."""
+    n = len(z)
+    if n < nfft:
+        raise ValueError(f"capture too short ({n} < {nfft} samples)")
+    step = nfft // 2
+    n_frames = (n - nfft) // step + 1
+    item = z.strides[0]
+    frames = np.lib.stride_tricks.as_strided(z, shape=(n_frames, nfft), strides=(step * item, item))
+    centered = (frames - frames.mean(axis=1, keepdims=True)) * win[None, :]
+    pwr = np.abs(np.fft.fft(centered, axis=1)) ** 2
+    pwr = np.fft.fftshift(pwr, axes=1) * scale[None, :]
+    mean = pwr.mean(axis=0)
+    if n_frames > 1:
+        cv = pwr.std(axis=0) / np.maximum(mean, 1e-30)
+    else:
+        cv = np.ones_like(mean)
+    return mean, cv
+
+
+def _merge_runs(indices, max_gap):
+    if len(indices) == 0:
+        return []
+    splits = np.flatnonzero(np.diff(indices) > max_gap) + 1
+    return [(int(g[0]), int(g[-1])) for g in np.split(indices, splits)]
+
+
+def _classify_bw(bw_hz):
+    if bw_hz >= 4_000_000:
+        return "wideband"
+    if bw_hz >= 80_000:
+        return "fm/mid"
+    return "narrow"
+
+
+def _is_clock_grid(freq_hz, tol_hz=3_000.0):
+    # Digital clock/bus birdies sit on exact 0.25 MHz / 1 MHz / 12 MHz crystal multiples.
+    nearest = round(freq_hz / 250_000.0) * 250_000.0
+    return abs(freq_hz - nearest) <= tol_hz
+
+
+def _estimate_capture_floor(db_valid, band_ref):
+    # 2nd percentile lands inside 430 kHz (5.4%) guard bands even between packed 6 MHz TV channels.
+    q02 = float(np.percentile(db_valid, 2))
+    ref = min(q02, band_ref)
+    quiet = db_valid[db_valid <= ref + 3.5]
+    return float(np.median(quiet)) if len(quiet) >= 32 else ref + 1.4
+
+
+def filter_rf_harmonics(detections):
+    """Reject in-band 2x..5x RF harmonics of stronger surviving detections."""
+    by_snr = sorted(detections, key=lambda d: -d.snr_db)
+    kept = []
+    rejected = []
+    for cand in by_snr:
+        harm_match = None
+        for fund in kept:
+            if fund.snr_db < cand.snr_db + 8.0:
+                continue
+            for mult in (2, 3, 4, 5):
+                tol = max(25_000.0, 0.5 * cand.bw_hz + mult * 0.25 * fund.bw_hz)
+                if (
+                    abs(cand.freq_hz - mult * fund.freq_hz) <= tol
+                    and cand.bw_hz <= (mult + 2.0) * max(fund.bw_hz, 8_000.0)
+                    and fund.bw_hz >= 0.2 * cand.bw_hz / mult
+                ):
+                    harm_match = (mult, fund.freq_hz)
+                    break
+            if harm_match:
+                break
+        if harm_match:
+            mult, f_fund = harm_match
+            rejected.append(
+                Rejected(
+                    freq_hz=cand.freq_hz,
+                    bw_hz=cand.bw_hz,
+                    snr_db=cand.snr_db,
+                    reason="rf_harmonic",
+                    detail=f"{mult}x of {f_fund / 1e6:.3f} MHz",
+                )
+            )
+        else:
+            kept.append(cand)
+    kept.sort(key=lambda d: d.freq_hz)
+    return kept, rejected
+
+
+def _coalesce_detections(detections, max_gap_hz):
+    """Merge fragmented modulated detections (e.g. LTE 45 kHz CRS / OFDM fades) into channels."""
+    if len(detections) <= 1 or max_gap_hz <= 0:
+        return detections
+    ordered = sorted(detections, key=lambda d: d.freq_hz)
+    merged = [ordered[0]]
+    for cur in ordered[1:]:
+        prev = merged[-1]
+        prev_hi = prev.freq_hz + 0.5 * prev.bw_hz
+        cur_lo = cur.freq_hz - 0.5 * cur.bw_hz
+        # Allow slightly wider fade bridging (150 kHz) only between already-wideband (>=150 kHz) blocks.
+        gap_limit = max(max_gap_hz, 150_000.0) if (prev.bw_hz >= 150_000.0 or cur.bw_hz >= 150_000.0) else max_gap_hz
+        if cur_lo - prev_hi <= gap_limit and prev.kind != "cw" and cur.kind != "cw":
+            lo = min(prev.freq_hz - 0.5 * prev.bw_hz, cur_lo)
+            hi = max(prev_hi, cur.freq_hz + 0.5 * cur.bw_hz)
+            bw = hi - lo
+            w_p = max(10.0 ** (prev.snr_db / 10.0) - 1.0, 1e-6) * max(prev.bw_hz, 1.0)
+            w_c = max(10.0 ** (cur.snr_db / 10.0) - 1.0, 1e-6) * max(cur.bw_hz, 1.0)
+            strong = prev if prev.snr_db >= cur.snr_db else cur
+            merged[-1] = Detection(
+                freq_hz=(prev.freq_hz * w_p + cur.freq_hz * w_c) / (w_p + w_c),
+                peak_hz=strong.peak_hz,
+                bw_hz=bw,
+                snr_db=max(prev.snr_db, cur.snr_db),
+                avg_snr_db=round((prev.avg_snr_db * prev.bw_hz + cur.avg_snr_db * cur.bw_hz) / max(prev.bw_hz + cur.bw_hz, 1.0), 1),
+                dbfs=max(prev.dbfs, cur.dbfs),
+                t_cv=strong.t_cv,
+                conc3=min(prev.conc3, cur.conc3),
+                kind=_classify_bw(bw),
+            )
+        else:
+            merged.append(cur)
+    return merged
+
+
+def analyze_captures(
+    captures,
+    start_hz,
+    stop_hz,
+    fs,
+    nfft,
+    passband_hz,
+    *,
+    dc_mask_hz=DC_MASK_HZ,
+    threshold_db=6.0,
+    merge_gap_hz=60_000.0,
+    keep_cw=False,
+    bank_rate_hz=0.0,
+):
+    """Aggregate Dual-LO captures and mechanically reject noise, LO ghosts, CW spurs and harmonics."""
+    if not captures:
+        raise ValueError("no captures to analyze")
+    quantum_hz, quantum_bins = grid_quantum(fs, nfft)
+    df = fs / nfft
+    offsets = np.fft.fftshift(np.fft.fftfreq(nfft, 1.0 / fs))
+    valid_off = (np.abs(offsets) >= dc_mask_hz) & (np.abs(offsets) <= passband_hz)
+    valid_idx = np.flatnonzero(valid_off)
+    if len(valid_idx) == 0:
+        raise ValueError("no valid FFT bins inside passband")
+
+    origin_q = math.floor(start_hz / quantum_hz)
+    origin_hz = origin_q * quantum_hz
+    n_grid = math.ceil((stop_hz - origin_hz) / df) + 1
+    freqs = origin_hz + np.arange(n_grid, dtype=np.float64) * df
+
+    # Step 1: Per-capture AGC-safe thermal floor normalization using 2nd-percentile guard floor.
+    q02_by_band = {}
+    cap_db = []
+    for cap in captures:
+        db = specan.dbfs(cap.psd)
+        cap_db.append(db)
+        q02_by_band.setdefault(hw_band(cap.lo_hz), []).append(float(np.percentile(db[valid_idx], 2)))
+
+    # 75th percentile tracks the un-attenuated thermal floor: AGC pull-downs sit below it
+    # (and use their own lower q02), while 100%-occupied >8 MHz LTE captures sit above it
+    # and clamp back down to band_ref.
+    band_ref = {b: float(np.percentile(vals, 75)) for b, vals in q02_by_band.items()}
+
+    count = np.zeros(n_grid, dtype=np.int32)
+    snr_min = np.full(n_grid, np.inf, dtype=np.float64)
+    snr_max = np.full(n_grid, -np.inf, dtype=np.float64)
+    lo_at_max = np.zeros(n_grid, dtype=np.int64)
+    cv_at_min = np.ones(n_grid, dtype=np.float64)
+    dbfs_at_min = np.full(n_grid, -200.0, dtype=np.float64)
+
+    half_nfft = nfft // 2
+    for cap, db in zip(captures, cap_db):
+        if (cap.lo_hz - origin_hz) % quantum_hz != 0:
+            raise ValueError(f"LO {cap.lo_hz} Hz is not aligned to grid quantum {quantum_hz} Hz")
+        floor_k = _estimate_capture_floor(db[valid_idx], band_ref[hw_band(cap.lo_hz)])
+        rel = db - floor_k
+
+        lo_bin = ((cap.lo_hz - origin_hz) // quantum_hz) * quantum_bins
+        g_idx = lo_bin + (valid_idx - half_nfft)
+        in_rng = (g_idx >= 0) & (g_idx < n_grid)
+        gi = g_idx[in_rng]
+        vi = valid_idx[in_rng]
+
+        r = rel[vi]
+        count[gi] += 1
+        lt = r < snr_min[gi]
+        if np.any(lt):
+            gi_lt = gi[lt]
+            vi_lt = vi[lt]
+            snr_min[gi_lt] = r[lt]
+            cv_at_min[gi_lt] = cap.t_cv[vi_lt]
+            dbfs_at_min[gi_lt] = db[vi_lt]
+        gt = r > snr_max[gi]
+        if np.any(gt):
+            gi_gt = gi[gt]
+            snr_max[gi_gt] = r[gt]
+            lo_at_max[gi_gt] = cap.lo_hz
+
+    dual = (count >= 2) & (freqs >= start_hz) & (freqs <= stop_hz)
+    for b in range(len(HW_BAND_EDGES) + 1):
+        lo_e = 0 if b == 0 else HW_BAND_EDGES[b - 1]
+        hi_e = HW_BAND_EDGES[b] if b < len(HW_BAND_EDGES) else wire.FREQ_MAX + 1
+        m_b = dual & (freqs >= lo_e) & (freqs < hi_e)
+        if np.any(m_b):
+            vals = snr_min[m_b]
+            cut = float(np.percentile(vals, 15))
+            quiet_vals = vals[vals <= cut + 2.5]
+            bias = float(np.median(quiet_vals)) if len(quiet_vals) >= 16 else 0.0
+            if abs(bias) < 4.0:
+                snr_min[m_b] -= bias
+                snr_max[m_b] -= bias
+
+    fine_gap_bins = max(1, int(round(15_000.0 / df)))
+    rejected = []
+
+    # Step 2: Detect LO-unstable artifacts (killed by Dual-LO min envelope).
+    ghost_mask = dual & (snr_max >= threshold_db + 2.0) & (snr_min < threshold_db - 1.0)
+    raw_ghosts = []
+    for i0, i1 in _merge_runs(np.flatnonzero(ghost_mask), fine_gap_bins):
+        seg = snr_max[i0 : i1 + 1]
+        pk_rel = int(np.argmax(seg))
+        pk = i0 + pk_rel
+        bw = (i1 - i0 + 1) * df
+        raw_ghosts.append((float(freqs[pk]), float(bw), float(seg[pk_rel]), int(lo_at_max[pk])))
+
+    # Step 3: Extract fine Dual-LO-verified candidates and filter unmodulated CW/clock spurs first.
+    stable_mask = dual & (snr_min >= threshold_db)
+    candidates = []
+    strong_clock_spurs = []
+    half_20k = max(4, int(round(20_000.0 / df)))
+    for i0, i1 in _merge_runs(np.flatnonzero(stable_mask), fine_gap_bins):
+        seg_snr = snr_min[i0 : i1 + 1]
+        pk_rel = int(np.argmax(seg_snr))
+        pk = i0 + pk_rel
+        pk_snr = float(seg_snr[pk_rel])
+
+        cut10 = max(threshold_db, pk_snr - 10.0)
+        hi10 = np.flatnonzero(seg_snr >= cut10)
+        bw_10 = float((hi10[-1] - hi10[0] + 1) * df) if len(hi10) else float(df)
+        avg_snr = float(seg_snr[hi10].mean()) if len(hi10) else pk_snr
+
+        ex_lin = np.maximum(10.0 ** (seg_snr / 10.0) - 1.0, 0.0)
+        tot_ex = float(ex_lin.sum())
+        f_seg = freqs[i0 : i1 + 1]
+        f_cent = float((f_seg * ex_lin).sum() / tot_ex) if tot_ex > 0 else float(freqs[pk])
+
+        # 3-bin concentration over >3.8 dB pedestal bins within +-20 kHz (avoids AWGN contamination).
+        w0 = max(0, pk - half_20k)
+        w1 = min(n_grid, pk + half_20k + 1)
+        win_snr = snr_min[w0:w1]
+        win_valid = dual[w0:w1] & (win_snr >= 3.8)
+        win_ex = np.where(win_valid, np.maximum(10.0 ** (win_snr / 10.0) - 1.0, 0.0), 0.0)
+        c0 = max(0, pk - 1 - w0)
+        c1 = min(len(win_ex), pk + 2 - w0)
+        conc3 = float(win_ex[c0:c1].sum() / max(float(win_ex.sum()), 1e-12))
+
+        rho = 10.0 ** (pk_snr / 10.0)
+        cv_cw = math.sqrt(2.0 * rho + 1.0) / (rho + 1.0)
+        t_cv = float(cv_at_min[pk])
+
+        on_clock_grid = _is_clock_grid(float(freqs[pk]))
+        is_clock_spur = (
+            on_clock_grid
+            and bw_10 <= 3.5 * df
+            and conc3 >= 0.70
+            and t_cv <= max(0.55, 1.85 * cv_cw)
+        )
+        is_cw_spur = (
+            (bw_10 <= 3.5 * df and conc3 >= 0.65 and t_cv <= max(0.35, 1.45 * cv_cw))
+            or (bw_10 <= 2.2 * df and conc3 >= 0.85 and t_cv <= max(0.50, 1.75 * cv_cw))
+        )
+        if is_clock_spur:
+            if pk_snr >= 15.0:
+                strong_clock_spurs.append((float(freqs[pk]), pk_snr))
+            rejected.append(
+                Rejected(
+                    freq_hz=float(freqs[pk]),
+                    bw_hz=bw_10,
+                    snr_db=round(pk_snr, 1),
+                    reason="clock_spur",
+                    detail=f"conc3={conc3:.2f}, cv={t_cv:.2f}",
+                )
+            )
+            continue
+        if is_cw_spur and not keep_cw:
+            rejected.append(
+                Rejected(
+                    freq_hz=float(freqs[pk]),
+                    bw_hz=bw_10,
+                    snr_db=round(pk_snr, 1),
+                    reason="cw_spur",
+                    detail=f"conc3={conc3:.2f}, cv={t_cv:.2f}",
+                )
+            )
+            continue
+
+        candidates.append(
+            Detection(
+                freq_hz=f_cent,
+                peak_hz=float(freqs[pk]),
+                bw_hz=bw_10,
+                snr_db=round(pk_snr, 1),
+                avg_snr_db=round(avg_snr, 1),
+                dbfs=round(float(dbfs_at_min[pk]), 1),
+                t_cv=round(t_cv, 3),
+                conc3=round(conc3, 3),
+                kind="cw" if is_cw_spur else _classify_bw(bw_10),
+            )
+        )
+
+    # Step 3b: Reject DMA-bank modulation sidebands of strong on-chip clock spurs (f_clk +- f_bank).
+    if bank_rate_hz > 0.0 and strong_clock_spurs:
+        after_sb = []
+        for cand in candidates:
+            sb_match = None
+            if cand.bw_hz <= 12_000.0:
+                for f_clk, snr_clk in strong_clock_spurs:
+                    if snr_clk >= cand.snr_db + 8.0 and abs(abs(cand.freq_hz - f_clk) - bank_rate_hz) <= 5_000.0:
+                        sb_match = f_clk
+                        break
+            if sb_match is not None:
+                rejected.append(
+                    Rejected(
+                        freq_hz=cand.freq_hz,
+                        bw_hz=cand.bw_hz,
+                        snr_db=cand.snr_db,
+                        reason="spur_sideband",
+                        detail=f"DMA sideband of {sb_match / 1e6:.3f} MHz (+-{bank_rate_hz / 1e3:.1f} kHz)",
+                    )
+                )
+            else:
+                after_sb.append(cand)
+        candidates = after_sb
+
+    # Step 3c: Coalesce surviving modulated fragments belonging to the same wideband/OFDM channel.
+    candidates = _coalesce_detections(candidates, merge_gap_hz)
+
+    # Step 4: In-band true RF harmonic check (2x..5x of a stronger surviving real signal).
+    kept, harm_rej = filter_rf_harmonics(candidates)
+    rejected.extend(harm_rej)
+
+    # Step 5: Diagnose LO-unstable ghosts against surviving signals.
+    for f_g, bw_g, snr_g, lo_g in raw_ghosts:
+        reason = "lo_ghost"
+        detail = f"LO={lo_g / 1e6:.3f} MHz"
+        mirror = 2 * lo_g - f_g
+        harm3_inv = 4 * lo_g - f_g
+        harm3_pos = f_g + 2 * lo_g
+        harm5_inv = 6 * lo_g - f_g
+        for s in kept:
+            tol = max(30_000.0, 0.5 * (bw_g + s.bw_hz))
+            if abs(mirror - s.freq_hz) <= tol:
+                reason = "iq_image"
+                detail = f"mirror of {s.freq_hz / 1e6:.3f} MHz @ LO={lo_g / 1e6:.3f}"
+                break
+            if abs(harm3_inv - s.freq_hz) <= tol or abs(harm3_pos - s.freq_hz) <= tol:
+                reason = "lo_harmonic_3x"
+                detail = f"3x LO alias of {s.freq_hz / 1e6:.3f} MHz @ LO={lo_g / 1e6:.3f}"
+                break
+            if abs(harm5_inv - s.freq_hz) <= tol:
+                reason = "lo_harmonic_5x"
+                detail = f"5x LO alias of {s.freq_hz / 1e6:.3f} MHz @ LO={lo_g / 1e6:.3f}"
+                break
+        else:
+            if f_g < iq.BAND3_START and harm3_inv >= iq.BAND3_START:
+                detail = f"LO={lo_g / 1e6:.3f} (3x->{harm3_inv / 1e6:.3f} MHz)"
+        rejected.append(
+            Rejected(
+                freq_hz=f_g,
+                bw_hz=bw_g,
+                snr_db=round(snr_g, 1),
+                reason=reason,
+                detail=detail,
+            )
+        )
+
+    rejected.sort(key=lambda r: r.freq_hz)
+    return kept, rejected
+
+
+def _open_receiver(endpoint, retries=5):
+    for attempt in range(retries):
+        sock = wire.connect(endpoint)
+        reader = sock.makefile("rb")
+        greeting = wire.record(reader)
+        if greeting["event"] == "ready":
+            return sock, reader
+        reader.close()
+        sock.close()
+        if greeting["event"] != "busy" or attempt + 1 == retries:
+            raise RuntimeError(f"receiver not ready: {greeting}")
+        time.sleep(0.25)
+    raise RuntimeError("receiver busy")
+
+
+def _capture_centers(endpoint, centers, profile, banks, nfft, win, scale):
+    p = iq.PROFILES[profile]
+    dec = iq.IQDecimator(1)
+    results = []
+    skipped = []
+    sock, reader = _open_receiver(endpoint)
+    try:
+        for idx, hz in enumerate(centers, 1):
+            for attempt in range(3):
+                req = dict(
+                    op="stream",
+                    id=idx * 10 + attempt,
+                    profile=profile,
+                    decim=p.decim or 2,
+                    shift=4,
+                    banks=banks,
+                    hz=int(hz),
+                )
+                buf = bytearray()
+                fmt = iq.wire_format(profile, 4)
+                unlocked = False
+                transient_error = None
+                try:
+                    sock.sendall(wire.line(req))
+                    for msg in iter(lambda: wire.record(reader), None):
+                        ev = msg["event"]
+                        if ev == "start":
+                            fmt = msg["format"]
+                            buf.clear()
+                        elif ev == "data":
+                            buf.extend(dec.complex_float(msg["data"], fmt))
+                        elif ev == "skip":
+                            unlocked = True
+                            skipped.append((hz, msg.get("reason", "skip")))
+                        elif ev == "terminal":
+                            pass
+                        elif ev == "end":
+                            break
+                        elif ev == "error":
+                            reason = str(msg.get("reason", msg))
+                            if "overrun" in reason and attempt < 2:
+                                transient_error = reason
+                                break
+                            raise RuntimeError(f"receiver error at {hz / 1e6:.3f} MHz: {reason}")
+                        elif ev == "busy":
+                            transient_error = "busy"
+                            break
+                except EOFError as exc:
+                    if attempt < 2:
+                        transient_error = str(exc)
+                    else:
+                        raise
+                if transient_error is not None:
+                    reader.close()
+                    sock.close()
+                    time.sleep(0.25)
+                    sock, reader = _open_receiver(endpoint)
+                    continue
+                if not unlocked and buf:
+                    z = np.frombuffer(bytes(buf), dtype=np.complex64)
+                    if len(z) >= nfft:
+                        psd, cv = welch_stats(z, nfft, win, scale)
+                        results.append(Capture(lo_hz=int(hz), psd=psd, t_cv=cv))
+                break
+    finally:
+        reader.close()
+        sock.close()
+    return results, skipped
+
+
+def _probe_subharmonics(endpoint, detections, covered_ranges, profile, dwell_s, banks_override, nfft, threshold_db, keep_cw):
+    """Dual-LO verify f/2 and f/3 outside the scanned range to catch LNA/TX harmonics cleanly."""
+    # Group needed out-of-band subharmonic intervals [f_sub - span, f_sub + span].
+    probe_targets = []
+    for idx, det in enumerate(detections):
+        for mult in (2, 3):
+            f_sub = det.freq_hz / mult
+            if any(a <= f_sub <= b for a, b in covered_ranges):
+                continue
+            if not _lo_allowed(round(f_sub)):
+                continue
+            span = max(80_000.0, 0.75 * det.bw_hz / mult)
+            probe_targets.append((idx, mult, f_sub, span))
+    if not probe_targets:
+        return detections, []
+
+    # Merge nearby probe targets into compact sub-band dual-LO scans.
+    probe_targets.sort(key=lambda t: t[2])
+    windows = []
+    for _, _, f_sub, span in probe_targets:
+        lo_f = max(wire.FREQ_MIN, int(f_sub - span))
+        hi_f = min(wire.FREQ_MAX, int(f_sub + span))
+        if windows and lo_f <= windows[-1][1] + 2_000_000 and hw_band(lo_f) == hw_band(windows[-1][0]):
+            windows[-1] = (windows[-1][0], max(windows[-1][1], hi_f))
+        else:
+            windows.append((lo_f, hi_f))
+
+    # Run Dual-LO real-signal detection on each compact sub-harmonic window.
+    probed_funds = []
+    for w_lo, w_hi in windows:
+        for seg_lo, seg_hi, seg_prof in split_profile_ranges(w_lo, w_hi, profile):
+            p = iq.PROFILES[seg_prof]
+            fs = float(p.rate(p.decim or 2))
+            banks = banks_override if banks_override is not None else max(1, math.ceil(dwell_s * fs * (p.decim or 2) / p.words))
+            pb = PROFILE_PASSBAND_HZ[seg_prof]
+            centers = plan_centers(seg_lo, seg_hi, fs, nfft, pb, profile=seg_prof)
+            _, win, scale = if_scale(nfft, fs, seg_prof)
+            caps, _ = _capture_centers(endpoint, centers, seg_prof, banks, nfft, win, scale)
+            if caps:
+                sub_dets, _ = analyze_captures(
+                    caps,
+                    seg_lo,
+                    seg_hi,
+                    fs,
+                    nfft,
+                    pb,
+                    threshold_db=threshold_db,
+                    keep_cw=keep_cw,
+                    bank_rate_hz=fs * (p.decim or 2) / p.words,
+                )
+                probed_funds.extend(sub_dets)
+
+    if not probed_funds:
+        return detections, []
+
+    kept = []
+    extra_rejected = []
+    for det in detections:
+        match = None
+        for fund in probed_funds:
+            if fund.snr_db < det.snr_db + 10.0:
+                continue
+            for mult in (2, 3):
+                tol = max(25_000.0, 0.5 * det.bw_hz + mult * 0.25 * fund.bw_hz)
+                if (
+                    abs(det.freq_hz - mult * fund.freq_hz) <= tol
+                    and det.bw_hz <= (mult + 2.0) * max(fund.bw_hz, 8_000.0)
+                    and fund.bw_hz >= 0.2 * det.bw_hz / mult
+                ):
+                    match = (mult, fund)
+                    break
+            if match:
+                break
+        if match:
+            mult, fund = match
+            extra_rejected.append(
+                Rejected(
+                    freq_hz=det.freq_hz,
+                    bw_hz=det.bw_hz,
+                    snr_db=det.snr_db,
+                    reason="rf_harmonic",
+                    detail=f"{mult}x of {fund.freq_hz / 1e6:.3f} MHz (+{fund.snr_db:.1f} dB verified)",
+                )
+            )
+        else:
+            kept.append(det)
+    return kept, extra_rejected
+
+
+def scan_band(
+    endpoint,
+    start_hz,
+    stop_hz,
+    *,
+    profile="auto",
+    dwell_s=0.025,
+    banks=None,
+    nfft=16384,
+    threshold_db=6.0,
+    keep_cw=False,
+    probe_subharmonics=True,
+):
+    if profile != "auto" and profile not in PROFILE_PASSBAND_HZ:
+        raise ValueError(f"unsupported profile: {profile}")
+    segments = split_profile_ranges(start_hz, stop_hz, profile)
+    if not segments:
+        raise ValueError("requested frequency range lies entirely inside VCO gap")
+
+    t0 = time.monotonic()
+    all_dets = []
+    all_rej = []
+    all_skipped = []
+    total_steps = 0
+    used_profiles = []
+    for seg_lo, seg_hi, seg_prof in segments:
+        p = iq.PROFILES[seg_prof]
+        fs = float(p.rate(p.decim or 2))
+        seg_banks = banks if banks is not None else max(1, math.ceil(dwell_s * fs * (p.decim or 2) / p.words))
+        p.validate(seg_banks, p.decim or 2, 4)
+        min_banks = math.ceil(nfft * (p.decim or 2) / p.words)
+        if seg_banks < min_banks:
+            raise ValueError(f"banks={seg_banks} too small for nfft={nfft} (minimum {min_banks})")
+
+        pb = PROFILE_PASSBAND_HZ[seg_prof]
+        centers = plan_centers(seg_lo, seg_hi, fs, nfft, pb, profile=seg_prof)
+        _, win, scale = if_scale(nfft, fs, seg_prof)
+        caps, skipped = _capture_centers(endpoint, centers, seg_prof, seg_banks, nfft, win, scale)
+        dets, rej = analyze_captures(
+            caps,
+            seg_lo,
+            seg_hi,
+            fs,
+            nfft,
+            pb,
+            threshold_db=threshold_db,
+            keep_cw=keep_cw,
+            bank_rate_hz=fs * (p.decim or 2) / p.words,
+        )
+        all_dets.extend(dets)
+        all_rej.extend(rej)
+        all_skipped.extend(skipped)
+        total_steps += len(centers)
+        if seg_prof not in used_profiles:
+            used_profiles.append(seg_prof)
+
+    # Cross-segment in-band RF harmonic check (e.g. FM 80.2 MHz vs 160.4 MHz across split segments).
+    all_dets, cross_harm = filter_rf_harmonics(all_dets)
+    all_rej.extend(cross_harm)
+
+    if probe_subharmonics and all_dets:
+        covered = [(a, b) for a, b, _ in segments]
+        all_dets, extra = _probe_subharmonics(
+            endpoint, all_dets, covered, profile, dwell_s, banks, nfft, threshold_db, keep_cw
+        )
+        all_rej.extend(extra)
+
+    all_dets.sort(key=lambda d: d.freq_hz)
+    all_rej.sort(key=lambda r: r.freq_hz)
+    elapsed = round(time.monotonic() - t0, 2)
+    return {
+        "start_hz": start_hz,
+        "stop_hz": stop_hz,
+        "profile": "+".join(used_profiles),
+        "nfft": nfft,
+        "dwell_s": dwell_s,
+        "threshold_db": threshold_db,
+        "lo_steps": total_steps,
+        "skipped": all_skipped,
+        "elapsed_s": elapsed,
+        "signals": [asdict(d) for d in all_dets],
+        "rejected": [asdict(r) for r in all_rej],
+    }
+
+
+def _format_bw(bw_hz):
+    if bw_hz >= 1_000_000:
+        return f"{bw_hz / 1e6:6.2f} MHz"
+    return f"{bw_hz / 1e3:6.1f} kHz"
+
+
+def print_report(result, show_rejected=False):
+    sigs = result["signals"]
+    rej = result["rejected"]
+    print(
+        f"Scan {result['start_hz'] / 1e6:.3f}–{result['stop_hz'] / 1e6:.3f} MHz "
+        f"({result['profile']}, {result['lo_steps']} dual-LO steps, {result['elapsed_s']:.2f}s)"
+    )
+    if sigs:
+        print(f"{'Freq (MHz)':>11} {'SNR':>7} {'Avg':>7} {'dBFS':>7} {'BW (-10dB)':>11} {'t_CV':>6}  Kind")
+        for s in sigs:
+            print(
+                f"{s['freq_hz'] / 1e6:11.4f} {s['snr_db']:+6.1f}d {s['avg_snr_db']:+6.1f}d "
+                f"{s['dbfs']:7.1f} {_format_bw(s['bw_hz']):>11} {s['t_cv']:6.2f}  {s['kind']}"
+            )
+    else:
+        print("  (no real signals detected above threshold)")
+
+    counts = {}
+    for r in rej:
+        counts[r["reason"]] = counts.get(r["reason"], 0) + 1
+    summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "none"
+    print(f"Detected: {len(sigs)} real | Filtered: {len(rej)} ({summary})")
+
+    if show_rejected and rej:
+        print("\nRejected artifacts:")
+        print(f"{'Freq (MHz)':>11} {'SNR':>7} {'BW':>11}  {'Reason':<16} Detail")
+        for r in rej:
+            print(
+                f"{r['freq_hz'] / 1e6:11.4f} {r['snr_db']:+6.1f}d {_format_bw(r['bw_hz']):>11}  "
+                f"{r['reason']:<16} {r['detail']}"
+            )
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("start", help="start frequency (e.g. 76M, 128M, 435000000)")
+    ap.add_argument("stop", help="stop frequency (e.g. 108M, 138M, 960M)")
+    ap.add_argument("--receiver", default="127.0.0.1:1235", help="native I/Q host:port or unix socket")
+    ap.add_argument("--profile", choices=("auto", *PROFILE_PASSBAND_HZ), default="auto")
+    ap.add_argument("--banks", type=int, default=None, help="DMA banks per LO step (overrides --dwell)")
+    ap.add_argument("--dwell", type=float, default=None, help="capture duration per LO step in seconds (default: 0.025)")
+    ap.add_argument("--fft", type=int, choices=(4096, 8192, 16384, 32768), default=16384)
+    ap.add_argument("--threshold", type=float, default=6.0, help="detection SNR threshold in dB")
+    ap.add_argument("--keep-cw", action="store_true", help="keep unmodulated non-clock-grid CW signals")
+    ap.add_argument("--no-subharmonic-probe", action="store_true", help="skip out-of-band f/2, f/3 harmonic check")
+    ap.add_argument("--show-rejected", action="store_true", help="print filtered ghosts, spurs and harmonics")
+    ap.add_argument("--json", dest="json_path", help="write JSON report to file ('-' for stdout)")
+    args = ap.parse_args(argv)
+
+    start_hz = parse_freq(args.start)
+    stop_hz = parse_freq(args.stop)
+    if args.banks is not None and args.dwell is not None:
+        ap.error("specify either --banks or --dwell, not both")
+    dwell_s = 0.025 if args.dwell is None else args.dwell
+    if dwell_s <= 0:
+        ap.error("--dwell must be positive")
+
+    result = scan_band(
+        args.receiver,
+        start_hz,
+        stop_hz,
+        profile=args.profile,
+        dwell_s=dwell_s,
+        banks=args.banks,
+        nfft=args.fft,
+        threshold_db=args.threshold,
+        keep_cw=args.keep_cw,
+        probe_subharmonics=not args.no_subharmonic_probe,
+    )
+    if args.json_path == "-":
+        print(json.dumps(result, indent=2))
+    else:
+        print_report(result, show_rejected=args.show_rejected)
+        if args.json_path:
+            Path(args.json_path).write_text(json.dumps(result, indent=2) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
