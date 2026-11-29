@@ -671,7 +671,61 @@ def verify_scanner():
     cleaned_live = scanner.clean_live_psd(p_live, cv_live, f_live)
     assert cleaned_live[n_live // 2] < -78.0 and cleaned_live[spur_k] < -78.0
     assert float(cleaned_live[m_mod].max()) > -62.0
-    print("dual-LO scanner planning, spur/ghost/image/harmonic filtering passed")
+
+    # Entropy scan mode: detects weak repeating bursts & 1-LO bursts while rejecting AGC jumps,
+    # constant CW spurs, drifting SSC clocks, fixed-IF artifacts, and IQ images.
+    rng = np.random.default_rng(7)
+    nfft_e = 4096
+    pb_e = scanner.PROFILE_PASSBAND_HZ["raw12"]
+    centers_e = scanner.plan_centers(126_000_000, 134_000_000, fs, nfft_e, pb_e, profile="raw12")
+    offsets_e = np.fft.fftshift(np.fft.fftfreq(nfft_e, 1.0 / fs))
+    k_slices = 180
+    ent_caps = []
+    b1_injected = False
+    for lo in centers_e:
+        # Gamma(16, 1) models 16-averaged Welch slices of complex AWGN.
+        pwr = rng.gamma(16.0, 1.0 / 16.0, size=(k_slices, nfft_e)) * 1e-8
+        rf = lo + offsets_e
+        # Constant +20 dB PC clock spur at 128.0 MHz -> high H_t, must NOT trigger
+        m_cw = np.abs(rf - 128_000_000.0) <= 2_000.0
+        pwr[:, m_cw] += 100.0 * 1e-8
+        # Drifting SSC clock at 127.0 MHz sweeping +-10 kHz with constant total channel power
+        for t in range(k_slices):
+            f_ssc = 127_000_000.0 + 10_000.0 * float(np.sin(2.0 * np.pi * t / 45.0))
+            b_ssc = int(np.argmin(np.abs(rf - f_ssc)))
+            if abs(rf[b_ssc] - f_ssc) < 3_000.0:
+                pwr[t, b_ssc] += 40.0 * 1e-8
+        # Fixed baseband IF internal artifact at +1.5 MHz across all LOs
+        b_if = int(np.argmin(np.abs(offsets_e - 1_500_000.0)))
+        pwr[10:25, b_if] += 50.0 * 1e-8
+        # Real weak repeating burst at 129.725 MHz (8% duty, mean SNR ~ +1.5 dB!)
+        m_real = np.abs(rf - 129_725_000.0) <= 4_500.0
+        pwr[20:35, m_real] += 12.0 * 1e-8
+        # Single-LO genuine burst at 131.450 MHz (active during one covering LO only) + IQ image of 129.725
+        if not b1_injected and scanner.DC_MASK_HZ <= abs(131_450_000 - lo) <= pb_e:
+            b1_injected = True
+            m_b1 = np.abs(rf - 131_450_000.0) <= 6_000.0
+            pwr[100:120, m_b1] += 25.0 * 1e-8
+            m_img = np.abs(rf - (2 * lo - 129_725_000.0)) <= 4_500.0
+            pwr[20:35, m_img] += 15.0 * 1e-8
+            # High-duty (80%) modulated ghost appearing at 1 LO only -> rejected as lo_ghost_1lo
+            m_gh1 = np.abs(rf - 132_350_000.0) <= 4_500.0
+            pwr[:145, m_gh1] += (10.0 + 8.0 * np.sin(np.linspace(0, 20, 145))[:, None]) * 1e-8
+        # Hardware RF LNA AGC jump (-10 dB across entire spectrum during slices 40..90)
+        pwr[40:90, :] *= 0.1
+        ent_caps.append(scanner.compute_entropy_capture(lo, pwr, fs, pb_e, 0.011))
+
+    e_dets, e_rej = scanner.analyze_entropy_captures(ent_caps, 126_000_000, 134_000_000, fs, nfft_e, pb_e)
+    assert len(e_dets) == 2, (e_dets, e_rej)
+    assert abs(e_dets[0].freq_hz - 129_725_000.0) < 3_000.0 and e_dets[0].lo_hits >= 2
+    assert abs(e_dets[1].freq_hz - 131_450_000.0) < 3_000.0 and e_dets[1].lo_hits == 1 and e_dets[1].kind == "burst_1lo"
+    e_reasons = {r.reason for r in e_rej}
+    assert {"clock_spur_drift", "iq_image", "lo_ghost_1lo"} <= e_reasons, e_rej
+    e_strict, _ = scanner.analyze_entropy_captures(
+        ent_caps, 126_000_000, 134_000_000, fs, nfft_e, pb_e, include_single_lo=False
+    )
+    assert len(e_strict) == 1 and abs(e_strict[0].freq_hz - 129_725_000.0) < 3_000.0, e_strict
+    print("dual-LO scanner planning, spur/ghost/image/harmonic/entropy filtering passed")
 
 
 def verify_demodulator():

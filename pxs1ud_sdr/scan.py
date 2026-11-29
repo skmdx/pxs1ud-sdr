@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 import re
+import sys
 import time
 
 import numpy as np
@@ -66,6 +67,38 @@ class GridAnalysis:
     dual: np.ndarray
     detections: list[Detection]
     rejected: list[Rejected]
+
+
+@dataclass(frozen=True)
+class EntropyCapture:
+    lo_hz: int
+    slices: int
+    dt_slice: float
+    h_t: np.ndarray
+    z_t: np.ndarray
+    chan_z_t: np.ndarray
+    mean_psd: np.ndarray
+    mean_snr: np.ndarray
+    peak_snr: np.ndarray
+    duty: np.ndarray
+
+
+@dataclass(frozen=True)
+class EntropyDetection:
+    freq_hz: float
+    peak_hz: float
+    bw_hz: float
+    z_t: float
+    z_t_max: float
+    h_t: float
+    chan_z_t: float
+    mean_snr_db: float
+    peak_snr_db: float
+    duty_pct: float
+    dbfs: float
+    lo_hits: int
+    lo_cov: int
+    kind: str
 
 
 def parse_freq(text):
@@ -985,6 +1018,509 @@ def scan_band(
     }
 
 
+def compute_entropy_capture(lo_hz, slices_pwr, fs, passband_hz, dt_slice, *, dc_mask_hz=DC_MASK_HZ):
+    """Compute AGC-normalized temporal entropy and channel-power entropy from a (K, nfft) STFT matrix."""
+    pwr = np.asarray(slices_pwr, dtype=np.float64)
+    if pwr.ndim != 2 or pwr.shape[0] < 8:
+        raise ValueError(f"entropy capture needs at least 8 time slices (got shape {pwr.shape})")
+    n_slices, nfft = pwr.shape
+    offsets = np.fft.fftshift(np.fft.fftfreq(nfft, 1.0 / fs))
+    usable = (np.abs(offsets) >= dc_mask_hz) & (np.abs(offsets) <= passband_hz)
+    if not np.any(usable):
+        raise ValueError("no usable bins inside passband")
+
+    # Divide every time slice by its own in-band median floor so hardware AGC jumps cancel out.
+    frame_med = np.median(pwr[:, usable], axis=1, keepdims=True)
+    pn = pwr / np.maximum(frame_med, 1e-30)
+
+    log_k = math.log(n_slices)
+    pt = pn / np.maximum(pn.sum(axis=0, keepdims=True), 1e-30)
+    h_t = -(pt * np.log(np.maximum(pt, 1e-30))).sum(axis=0) / log_k
+    ht_med = float(np.median(h_t[usable]))
+    ht_mad = float(np.median(np.abs(h_t[usable] - ht_med))) * 1.4826
+    z_t = (ht_med - h_t) / max(ht_mad, 1e-6)
+
+    # Channel-summed (~30 kHz) temporal entropy distinguishes real bursts/modulation from drifting SSC clocks.
+    df = fs / nfft
+    ch_w = max(3, int(round(30_000.0 / df)) | 1)
+    pad = ch_w // 2
+    padded = np.pad(pn, ((0, 0), (pad, pad)), mode="edge")
+    cs = np.concatenate((np.zeros((n_slices, 1), dtype=np.float64), np.cumsum(padded, axis=1)), axis=1)
+    p_ch = cs[:, ch_w:] - cs[:, :-ch_w]
+    pc = p_ch / np.maximum(p_ch.sum(axis=0, keepdims=True), 1e-30)
+    hc = -(pc * np.log(np.maximum(pc, 1e-30))).sum(axis=0) / log_k
+    hc_med = float(np.median(hc[usable]))
+    hc_mad = float(np.median(np.abs(hc[usable] - hc_med))) * 1.4826
+    chan_z_t = (hc_med - hc) / max(hc_mad, 1e-6)
+
+    mean_psd = pwr.mean(axis=0)
+    floor_lin = float(np.median(mean_psd[usable]))
+    mean_snr = 10.0 * np.log10(np.maximum(mean_psd / max(floor_lin, 1e-30), 1e-12))
+    peak_snr = 10.0 * np.log10(np.maximum(pn.max(axis=0), 1e-12))
+    duty = (pn > 10.0 ** (4.5 / 10.0)).mean(axis=0)
+    return EntropyCapture(
+        lo_hz=int(lo_hz),
+        slices=n_slices,
+        dt_slice=float(dt_slice),
+        h_t=h_t,
+        z_t=z_t,
+        chan_z_t=chan_z_t,
+        mean_psd=mean_psd,
+        mean_snr=mean_snr,
+        peak_snr=peak_snr,
+        duty=duty,
+    )
+
+
+def analyze_entropy_captures(
+    captures,
+    start_hz,
+    stop_hz,
+    fs,
+    nfft,
+    passband_hz,
+    *,
+    dc_mask_hz=DC_MASK_HZ,
+    z_threshold=5.0,
+    merge_gap_hz=25_000.0,
+    include_single_lo=True,
+):
+    """Fuse multi-LO temporal-entropy captures onto an exact FFT grid and reject fixed-IF/drifting spurs."""
+    if not captures:
+        raise ValueError("no entropy captures to analyze")
+    quantum_hz, quantum_bins = grid_quantum(fs, nfft)
+    df = fs / nfft
+    offsets = np.fft.fftshift(np.fft.fftfreq(nfft, 1.0 / fs))
+    valid_off = (np.abs(offsets) >= dc_mask_hz) & (np.abs(offsets) <= passband_hz)
+    valid_idx = np.flatnonzero(valid_off)
+    if len(valid_idx) == 0:
+        raise ValueError("no valid FFT bins inside passband")
+
+    # Mask baseband IF offsets that repeatedly trigger across >=45% of LOs (internal receiver artifacts).
+    if len(captures) >= 4:
+        if_hits = np.zeros(nfft, dtype=np.int32)
+        for cap in captures:
+            if_hits += (cap.z_t >= z_threshold).astype(np.int32)
+        bad_if = if_hits >= max(3, math.ceil(0.45 * len(captures)))
+        valid_idx = valid_idx[~bad_if[valid_idx]]
+        if len(valid_idx) == 0:
+            return [], []
+
+    origin_q = math.floor(start_hz / quantum_hz)
+    origin_hz = origin_q * quantum_hz
+    n_grid = math.ceil((stop_hz - origin_hz) / df) + 1
+    freqs = origin_hz + np.arange(n_grid, dtype=np.float64) * df
+    in_band = (freqs >= start_hz) & (freqs <= stop_hz)
+
+    cov_count = np.zeros(n_grid, dtype=np.int32)
+    hit_count = np.zeros(n_grid, dtype=np.int32)
+    zt_1st = np.full(n_grid, -np.inf, dtype=np.float64)
+    zt_2nd = np.full(n_grid, -np.inf, dtype=np.float64)
+    chan_1st = np.full(n_grid, -np.inf, dtype=np.float64)
+    chan_2nd = np.full(n_grid, -np.inf, dtype=np.float64)
+    snr_1st = np.full(n_grid, -np.inf, dtype=np.float64)
+    snr_2nd = np.full(n_grid, -np.inf, dtype=np.float64)
+    pk_1st = np.full(n_grid, -np.inf, dtype=np.float64)
+    duty_1st = np.zeros(n_grid, dtype=np.float64)
+    lo_1st = np.zeros(n_grid, dtype=np.int64)
+    ht_min = np.full(n_grid, 1.0, dtype=np.float64)
+    pk_max = np.full(n_grid, -np.inf, dtype=np.float64)
+    duty_max = np.zeros(n_grid, dtype=np.float64)
+    dbfs_max = np.full(n_grid, -200.0, dtype=np.float64)
+
+    half_nfft = nfft // 2
+    for cap in captures:
+        if (cap.lo_hz - origin_hz) % quantum_hz != 0:
+            raise ValueError(f"LO {cap.lo_hz} Hz is not aligned to grid quantum {quantum_hz} Hz")
+        lo_bin = ((cap.lo_hz - origin_hz) // quantum_hz) * quantum_bins
+        g_idx = lo_bin + (valid_idx - half_nfft)
+        in_rng = (g_idx >= 0) & (g_idx < n_grid)
+        gi = g_idx[in_rng]
+        vi = valid_idx[in_rng]
+
+        zt = cap.z_t[vi]
+        cz = cap.chan_z_t[vi]
+        ms = cap.mean_snr[vi]
+        ps = cap.peak_snr[vi]
+        du = cap.duty[vi]
+        ht = cap.h_t[vi]
+        db = specan.dbfs(cap.mean_psd[vi])
+
+        cov_count[gi] += 1
+        hit_count[gi] += (zt >= z_threshold).astype(np.int32)
+        ht_min[gi] = np.minimum(ht_min[gi], ht)
+        pk_max[gi] = np.maximum(pk_max[gi], ps)
+        duty_max[gi] = np.maximum(duty_max[gi], du)
+        dbfs_max[gi] = np.maximum(dbfs_max[gi], db)
+
+        # Maintain top-2 distinct-LO observations per RF bin.
+        gt1 = zt > zt_1st[gi]
+        if np.any(gt1):
+            g1 = gi[gt1]
+            zt_2nd[g1] = zt_1st[g1]
+            chan_2nd[g1] = chan_1st[g1]
+            snr_2nd[g1] = snr_1st[g1]
+            zt_1st[g1] = zt[gt1]
+            chan_1st[g1] = cz[gt1]
+            snr_1st[g1] = ms[gt1]
+            pk_1st[g1] = ps[gt1]
+            duty_1st[g1] = du[gt1]
+            lo_1st[g1] = cap.lo_hz
+        gt2 = (~gt1) & (zt > zt_2nd[gi])
+        if np.any(gt2):
+            g2 = gi[gt2]
+            zt_2nd[g2] = zt[gt2]
+            chan_2nd[g2] = cz[gt2]
+            snr_2nd[g2] = ms[gt2]
+
+    gap_bins = max(1, int(round(merge_gap_hz / df)))
+    detections = []
+    rejected = []
+    confirmed_mask = np.zeros(n_grid, dtype=bool)
+
+    # Step 1: Multi-LO confirmed low-temporal-entropy signals (>=2 distinct IF offsets).
+    dual_hit = in_band & (cov_count >= 2) & (zt_2nd >= z_threshold)
+    for i0, i1 in _merge_runs(np.flatnonzero(dual_hit), gap_bins):
+        seg_zt = zt_2nd[i0 : i1 + 1]
+        pk = i0 + int(np.argmax(seg_zt))
+        bw = float((i1 - i0 + 1) * df)
+        weights = np.maximum(seg_zt, 0.0)
+        f_cent = float((freqs[i0 : i1 + 1] * weights).sum() / max(float(weights.sum()), 1e-12))
+        zt2 = float(zt_2nd[pk])
+        zt1 = float(zt_1st[pk])
+        cz2 = float(chan_2nd[pk]) if math.isfinite(chan_2nd[pk]) else float(chan_1st[pk])
+        ms2 = float(snr_2nd[pk]) if math.isfinite(snr_2nd[pk]) else float(snr_1st[pk])
+
+        if _is_clock_grid(float(freqs[pk])) and bw <= 25_000.0 and cz2 < 2.0:
+            pad_m = max(1, int(round(40_000.0 / df)))
+            confirmed_mask[max(0, i0 - pad_m) : min(n_grid, i1 + pad_m + 1)] = True
+            rejected.append(
+                Rejected(
+                    freq_hz=float(freqs[pk]),
+                    bw_hz=bw,
+                    snr_db=round(ms2, 1),
+                    reason="clock_spur_drift",
+                    detail=f"Z_t={zt2:.1f}, chan_Z={cz2:.1f}",
+                )
+            )
+            continue
+
+        pad_m = max(1, int(round(40_000.0 / df)))
+        confirmed_mask[max(0, i0 - pad_m) : min(n_grid, i1 + pad_m + 1)] = True
+        kind = "wide_mod" if bw >= 60_000.0 else ("modulated" if bw >= 8_000.0 else "narrow_mod")
+        detections.append(
+            EntropyDetection(
+                freq_hz=f_cent,
+                peak_hz=float(freqs[pk]),
+                bw_hz=bw,
+                z_t=round(zt2, 1),
+                z_t_max=round(zt1, 1),
+                h_t=round(float(ht_min[pk]), 5),
+                chan_z_t=round(cz2, 1),
+                mean_snr_db=round(ms2, 1),
+                peak_snr_db=round(float(pk_max[pk]), 1),
+                duty_pct=round(float(duty_max[pk]) * 100.0, 1),
+                dbfs=round(float(dbfs_max[pk]), 1),
+                lo_hits=int(max(2, hit_count[pk])),
+                lo_cov=int(cov_count[pk]),
+                kind=kind,
+            )
+        )
+
+    # Step 2: High-confidence single-LO intermittent bursts (strictly gated on channel power + non-ghost).
+    single_thresh = max(12.0, 2.2 * z_threshold)
+    single_hit = in_band & (~confirmed_mask) & (cov_count >= 1) & (zt_1st >= single_thresh)
+    for i0, i1 in _merge_runs(np.flatnonzero(single_hit), gap_bins):
+        seg_zt = zt_1st[i0 : i1 + 1]
+        pk = i0 + int(np.argmax(seg_zt))
+        bw = float((i1 - i0 + 1) * df)
+        zt1 = float(zt_1st[pk])
+        cz1 = float(chan_1st[pk])
+        ms1 = float(snr_1st[pk])
+        ps1 = float(pk_1st[pk])
+        du1 = float(duty_1st[pk])
+        lo1 = int(lo_1st[pk])
+        f_pk = float(freqs[pk])
+
+        # Check whether this 1-LO peak is a mirror/3x-LO alias of a confirmed real signal.
+        alias_reason = None
+        alias_detail = ""
+        if lo1 > 0:
+            mirror = 2 * lo1 - f_pk
+            harm3_inv = 4 * lo1 - f_pk
+            harm3_pos = f_pk + 2 * lo1
+            for s in detections:
+                tol = max(35_000.0, 0.5 * (bw + s.bw_hz))
+                if abs(mirror - s.freq_hz) <= tol:
+                    alias_reason = "iq_image"
+                    alias_detail = f"mirror of {s.freq_hz / 1e6:.3f} MHz @ LO={lo1 / 1e6:.3f}"
+                    break
+                if abs(harm3_inv - s.freq_hz) <= tol or abs(harm3_pos - s.freq_hz) <= tol:
+                    alias_reason = "lo_harmonic_3x"
+                    alias_detail = f"3x LO alias of {s.freq_hz / 1e6:.3f} MHz @ LO={lo1 / 1e6:.3f}"
+                    break
+        if alias_reason is not None:
+            rejected.append(
+                Rejected(freq_hz=f_pk, bw_hz=bw, snr_db=round(ps1, 1), reason=alias_reason, detail=alias_detail)
+            )
+            continue
+
+        # A genuine 1-LO intermittent burst must actually be intermittent (low duty, high peak-to-mean),
+        # have real channel-power variation (rejecting drifting SSC clocks), and not be a high-duty LO ghost.
+        is_lo_ghost_1lo = du1 > 0.55 or (ps1 - ms1) < 4.5
+        if (
+            cz1 < 4.5
+            or ps1 < 4.5
+            or is_lo_ghost_1lo
+            or (_is_clock_grid(f_pk) and cz1 < 10.0)
+            or not include_single_lo
+        ):
+            reason = (
+                "drifting_spur"
+                if cz1 < 4.5
+                else (
+                    "lo_ghost_1lo"
+                    if is_lo_ghost_1lo
+                    else ("clock_spur_drift" if _is_clock_grid(f_pk) else "single_lo_burst")
+                )
+            )
+            rejected.append(
+                Rejected(
+                    freq_hz=f_pk,
+                    bw_hz=bw,
+                    snr_db=round(ps1, 1),
+                    reason=reason,
+                    detail=f"Z_t={zt1:.1f}, chan_Z={cz1:.1f}, duty={du1 * 100:.0f}%, LO={lo1 / 1e6:.3f}",
+                )
+            )
+            continue
+
+        weights = np.maximum(seg_zt, 0.0)
+        f_cent = float((freqs[i0 : i1 + 1] * weights).sum() / max(float(weights.sum()), 1e-12))
+        detections.append(
+            EntropyDetection(
+                freq_hz=f_cent,
+                peak_hz=f_pk,
+                bw_hz=bw,
+                z_t=round(zt1, 1),
+                z_t_max=round(zt1, 1),
+                h_t=round(float(ht_min[pk]), 5),
+                chan_z_t=round(cz1, 1),
+                mean_snr_db=round(ms1, 1),
+                peak_snr_db=round(ps1, 1),
+                duty_pct=round(du1 * 100.0, 1),
+                dbfs=round(float(dbfs_max[pk]), 1),
+                lo_hits=1,
+                lo_cov=int(cov_count[pk]),
+                kind="burst_1lo",
+            )
+        )
+
+    detections.sort(key=lambda d: d.freq_hz)
+    rejected.sort(key=lambda r: r.freq_hz)
+    return detections, rejected
+
+
+def _capture_entropy_centers(
+    endpoint,
+    centers,
+    profile,
+    dwell_s,
+    nfft,
+    win,
+    scale,
+    passband_hz,
+    *,
+    progress=False,
+    step_offset=0,
+    total_steps=0,
+):
+    p = iq.PROFILES[profile]
+    fs = float(p.rate(p.decim or 2))
+    avg_m = max(4, round(0.011 * fs / nfft))
+    slice_n = avg_m * nfft
+    dt_slice = slice_n / fs
+    dec = iq.IQDecimator(1)
+    results = []
+    skipped = []
+    tot = total_steps or len(centers)
+
+    for idx, hz in enumerate(centers, 1):
+        if progress:
+            print(
+                f"[{step_offset + idx}/{tot}] {hz / 1e6:.3f} MHz ({profile}, {dwell_s:.1f}s)...",
+                file=sys.stderr,
+                flush=True,
+            )
+        for attempt in range(3):
+            sock, reader = _open_receiver(endpoint, retries=12)
+            slices = []
+            buf = np.empty(0, dtype=np.complex64)
+            fmt = iq.wire_format(profile, 4)
+            t_start = None
+            unlocked = False
+            transient = None
+            try:
+                req = dict(
+                    op="stream",
+                    id=(step_offset + idx) * 10 + attempt,
+                    profile=profile,
+                    decim=p.decim or 2,
+                    shift=4,
+                    hz=int(hz),
+                )
+                sock.sendall(wire.line(req))
+                for msg in iter(lambda: wire.record(reader), None):
+                    ev = msg["event"]
+                    if ev == "start":
+                        fmt = msg["format"]
+                        t_start = time.monotonic()
+                    elif ev == "data":
+                        chunk = np.frombuffer(dec.complex_float(msg["data"], fmt), dtype=np.complex64)
+                        if len(buf):
+                            chunk = np.concatenate((buf, chunk))
+                        n_sl = len(chunk) // slice_n
+                        if n_sl:
+                            mat = chunk[: n_sl * slice_n].reshape(n_sl, avg_m, nfft)
+                            spec = np.fft.fftshift(np.fft.fft(mat * win, axis=-1), axes=-1)
+                            pwr = (spec.real * spec.real + spec.imag * spec.imag).mean(axis=1) * scale
+                            slices.append(pwr.astype(np.float32))
+                            buf = chunk[n_sl * slice_n :]
+                        else:
+                            buf = chunk
+                        if (
+                            t_start is not None
+                            and (time.monotonic() - t_start) >= dwell_s
+                            and sum(s.shape[0] for s in slices) >= 8
+                        ):
+                            break
+                    elif ev == "skip":
+                        unlocked = True
+                        skipped.append((hz, msg.get("reason", "skip")))
+                        break
+                    elif ev == "error":
+                        reason = str(msg.get("reason", msg))
+                        low = reason.lower()
+                        if any(k in low for k in ("rf lock", "unlock", "frequency mismatch", "out of range")):
+                            unlocked = True
+                            skipped.append((hz, reason))
+                            break
+                        if "overrun" in low and attempt < 2:
+                            transient = reason
+                            break
+                        raise RuntimeError(f"receiver error at {hz / 1e6:.3f} MHz: {reason}")
+                    elif ev == "busy":
+                        transient = "busy"
+                        break
+                    elif ev == "end":
+                        break
+            except EOFError as exc:
+                if attempt < 2:
+                    transient = str(exc)
+                else:
+                    raise
+            finally:
+                reader.close()
+                sock.close()
+
+            if transient is not None:
+                time.sleep(0.25)
+                continue
+            if not unlocked and slices:
+                pwr_mat = np.vstack(slices)
+                if pwr_mat.shape[0] >= 8:
+                    results.append(compute_entropy_capture(hz, pwr_mat, fs, passband_hz, dt_slice))
+            break
+    return results, skipped
+
+
+def scan_entropy_band(
+    endpoint,
+    start_hz,
+    stop_hz,
+    *,
+    profile="auto",
+    dwell_s=3.0,
+    nfft=8192,
+    z_threshold=5.0,
+    include_single_lo=True,
+    progress=False,
+):
+    """Multi-second STFT temporal-entropy scan across overlapping LO/IF offsets."""
+    if profile != "auto" and profile not in PROFILE_PASSBAND_HZ:
+        raise ValueError(f"unsupported profile: {profile}")
+    segments = split_profile_ranges(start_hz, stop_hz, profile)
+    if not segments:
+        raise ValueError("requested frequency range lies entirely inside VCO gap")
+
+    planned = []
+    total_steps = 0
+    for seg_lo, seg_hi, seg_prof in segments:
+        p = iq.PROFILES[seg_prof]
+        fs = float(p.rate(p.decim or 2))
+        pb = PROFILE_PASSBAND_HZ[seg_prof]
+        centers = plan_centers(seg_lo, seg_hi, fs, nfft, pb, profile=seg_prof)
+        planned.append((seg_lo, seg_hi, seg_prof, fs, pb, centers))
+        total_steps += len(centers)
+
+    t0 = time.monotonic()
+    all_dets = []
+    all_rej = []
+    all_skipped = []
+    used_profiles = []
+    done_steps = 0
+    for seg_lo, seg_hi, seg_prof, fs, pb, centers in planned:
+        _, win, scale = if_scale(nfft, fs, seg_prof)
+        caps, skipped = _capture_entropy_centers(
+            endpoint,
+            centers,
+            seg_prof,
+            dwell_s,
+            nfft,
+            win,
+            scale,
+            pb,
+            progress=progress,
+            step_offset=done_steps,
+            total_steps=total_steps,
+        )
+        done_steps += len(centers)
+        if caps:
+            dets, rej = analyze_entropy_captures(
+                caps,
+                seg_lo,
+                seg_hi,
+                fs,
+                nfft,
+                pb,
+                z_threshold=z_threshold,
+                include_single_lo=include_single_lo,
+            )
+            all_dets.extend(dets)
+            all_rej.extend(rej)
+        all_skipped.extend(skipped)
+        if seg_prof not in used_profiles:
+            used_profiles.append(seg_prof)
+
+    all_dets.sort(key=lambda d: d.freq_hz)
+    all_rej.sort(key=lambda r: r.freq_hz)
+    elapsed = round(time.monotonic() - t0, 2)
+    return {
+        "mode": "entropy",
+        "start_hz": start_hz,
+        "stop_hz": stop_hz,
+        "profile": "+".join(used_profiles),
+        "nfft": nfft,
+        "dwell_s": dwell_s,
+        "z_threshold": z_threshold,
+        "lo_steps": total_steps,
+        "skipped": all_skipped,
+        "elapsed_s": elapsed,
+        "signals": [asdict(d) for d in all_dets],
+        "rejected": [asdict(r) for r in all_rej],
+    }
+
+
 def _format_bw(bw_hz):
     if bw_hz >= 1_000_000:
         return f"{bw_hz / 1e6:6.2f} MHz"
@@ -1024,19 +1560,83 @@ def print_report(result, show_rejected=False):
             )
 
 
+def print_entropy_report(result, show_rejected=False):
+    sigs = result["signals"]
+    rej = result["rejected"]
+    print(
+        f"Entropy scan {result['start_hz'] / 1e6:.3f}–{result['stop_hz'] / 1e6:.3f} MHz "
+        f"({result['profile']}, {result['lo_steps']} dual-LO steps × {result['dwell_s']:.1f}s, "
+        f"FFT={result['nfft']}, Z>={result['z_threshold']:.1f}σ, {result['elapsed_s']:.1f}s)"
+    )
+    if sigs:
+        print(
+            f"{'Freq (MHz)':>11} {'Z_t':>7} {'H_t':>7} {'MeanSNR':>8} {'PeakSNR':>8} "
+            f"{'Duty':>6} {'BW':>10} {'LOs':>5}  Kind"
+        )
+        for s in sigs:
+            print(
+                f"{s['freq_hz'] / 1e6:11.4f} {s['z_t']:6.1f}σ {s['h_t']:7.4f} "
+                f"{s['mean_snr_db']:+7.1f}d {s['peak_snr_db']:+7.1f}d "
+                f"{s['duty_pct']:5.1f}% {_format_bw(s['bw_hz']):>10} "
+                f"{s['lo_hits']:>2}/{s['lo_cov']:<2} {s['kind']}"
+            )
+    else:
+        print("  (no low-entropy signals detected above threshold)")
+
+    counts = {}
+    for r in rej:
+        counts[r["reason"]] = counts.get(r["reason"], 0) + 1
+    summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "none"
+    skip_note = f" | Skipped LOs: {len(result['skipped'])}" if result.get("skipped") else ""
+    print(f"Detected: {len(sigs)} real | Filtered: {len(rej)} ({summary}){skip_note}")
+
+    if show_rejected and rej:
+        print("\nRejected artifacts:")
+        print(f"{'Freq (MHz)':>11} {'SNR':>7} {'BW':>11}  {'Reason':<18} Detail")
+        for r in rej:
+            print(
+                f"{r['freq_hz'] / 1e6:11.4f} {r['snr_db']:+6.1f}d {_format_bw(r['bw_hz']):>11}  "
+                f"{r['reason']:<18} {r['detail']}"
+            )
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("start", help="start frequency (e.g. 76M, 128M, 435000000)")
     ap.add_argument("stop", help="stop frequency (e.g. 108M, 138M, 960M)")
     ap.add_argument("--receiver", default="127.0.0.1:1235", help="native I/Q host:port or unix socket")
     ap.add_argument("--profile", choices=("auto", *PROFILE_PASSBAND_HZ), default="auto")
+    ap.add_argument("--entropy", action="store_true", help="multi-second STFT temporal-entropy scan mode")
     ap.add_argument("--banks", type=int, default=None, help="DMA banks per LO step (overrides --dwell)")
-    ap.add_argument("--dwell", type=float, default=None, help="capture duration per LO step in seconds (default: 0.025)")
-    ap.add_argument("--fft", type=int, choices=(4096, 8192, 16384, 32768), default=16384)
+    ap.add_argument(
+        "--dwell",
+        type=float,
+        default=None,
+        help="capture duration per LO step in seconds (default: 0.025, or 3.0 with --entropy)",
+    )
+    ap.add_argument(
+        "--fft",
+        type=int,
+        choices=(4096, 8192, 16384, 32768),
+        default=None,
+        help="FFT size (default: 16384, or 8192 with --entropy)",
+    )
     ap.add_argument("--threshold", type=float, default=6.0, help="detection SNR threshold in dB")
+    ap.add_argument(
+        "--z-threshold",
+        type=float,
+        default=5.0,
+        help="temporal-entropy drop threshold in sigma (for --entropy, default: 5.0)",
+    )
+    ap.add_argument(
+        "--no-single-lo-bursts",
+        action="store_true",
+        help="require >=2 LO/IF hits in --entropy mode (ignore 1-LO intermittent bursts)",
+    )
     ap.add_argument("--keep-cw", action="store_true", help="keep unmodulated non-clock-grid CW signals")
     ap.add_argument("--no-subharmonic-probe", action="store_true", help="skip out-of-band f/2, f/3 harmonic check")
     ap.add_argument("--show-rejected", action="store_true", help="print filtered ghosts, spurs and harmonics")
+    ap.add_argument("--quiet", action="store_true", help="suppress stderr progress output in --entropy mode")
     ap.add_argument("--json", dest="json_path", help="write JSON report to file ('-' for stdout)")
     args = ap.parse_args(argv)
 
@@ -1044,26 +1644,50 @@ def main(argv=None):
     stop_hz = parse_freq(args.stop)
     if args.banks is not None and args.dwell is not None:
         ap.error("specify either --banks or --dwell, not both")
-    dwell_s = 0.025 if args.dwell is None else args.dwell
-    if dwell_s <= 0:
-        ap.error("--dwell must be positive")
+    if args.entropy and args.banks is not None:
+        ap.error("--banks cannot be combined with --entropy (use --dwell)")
 
-    result = scan_band(
-        args.receiver,
-        start_hz,
-        stop_hz,
-        profile=args.profile,
-        dwell_s=dwell_s,
-        banks=args.banks,
-        nfft=args.fft,
-        threshold_db=args.threshold,
-        keep_cw=args.keep_cw,
-        probe_subharmonics=not args.no_subharmonic_probe,
-    )
+    if args.entropy:
+        dwell_s = 3.0 if args.dwell is None else args.dwell
+        if dwell_s < 0.2:
+            ap.error("--dwell with --entropy must be at least 0.2s")
+        nfft = 8192 if args.fft is None else args.fft
+        result = scan_entropy_band(
+            args.receiver,
+            start_hz,
+            stop_hz,
+            profile=args.profile,
+            dwell_s=dwell_s,
+            nfft=nfft,
+            z_threshold=args.z_threshold,
+            include_single_lo=not args.no_single_lo_bursts,
+            progress=(not args.quiet) and args.json_path != "-",
+        )
+    else:
+        dwell_s = 0.025 if args.dwell is None else args.dwell
+        if dwell_s <= 0:
+            ap.error("--dwell must be positive")
+        nfft = 16384 if args.fft is None else args.fft
+        result = scan_band(
+            args.receiver,
+            start_hz,
+            stop_hz,
+            profile=args.profile,
+            dwell_s=dwell_s,
+            banks=args.banks,
+            nfft=nfft,
+            threshold_db=args.threshold,
+            keep_cw=args.keep_cw,
+            probe_subharmonics=not args.no_subharmonic_probe,
+        )
+
     if args.json_path == "-":
         print(json.dumps(result, indent=2))
     else:
-        print_report(result, show_rejected=args.show_rejected)
+        if args.entropy:
+            print_entropy_report(result, show_rejected=args.show_rejected)
+        else:
+            print_report(result, show_rejected=args.show_rejected)
         if args.json_path:
             Path(args.json_path).write_text(json.dumps(result, indent=2) + "\n")
     return 0
