@@ -1,58 +1,196 @@
 <!doctype html>
 <!-- SPDX-License-Identifier: Apache-2.0 OR MIT -->
-<html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>PX-S1UD · スペクトラムアナライザ</title>
 <style>
-:root{color-scheme:dark;--bg:#11171c;--panel:#192128;--line:#35424b;--ink:#e7eef0;--muted:#a1b2bb;--live:#82e3b3;--max:#e7b576;--min:#92bbef;--demod:#60d5f5}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px "IBM Plex Sans",system-ui,sans-serif}
-main{max-width:1560px;margin:auto;padding:24px clamp(14px,3vw,46px)}
-header,.bar,.legend,.fields,.buttons,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
-header{justify-content:space-between;margin-bottom:20px}h1{font-size:clamp(21px,2.5vw,33px);letter-spacing:-.045em;font-weight:620;margin:0}h1 small{font:500 13px ui-monospace,monospace;color:var(--muted);letter-spacing:.02em;margin-left:.65em}
-output,.reading{font-family:"IBM Plex Mono",ui-monospace,monospace;font-variant-numeric:tabular-nums}#status{font-size:13px;color:var(--live);max-width:70ch}.bar{justify-content:space-between;border-block:1px solid var(--line);padding:11px 0}
-button,select,input{background:#202b33;border:1px solid #495962;color:var(--ink);padding:7px 9px;border-radius:4px;font:inherit}
-button{cursor:pointer}button:hover,button:focus-visible,input:focus,select:focus{border-color:var(--live)}button[aria-pressed=true],#start{background:var(--live);border-color:var(--live);color:#11241b}
+:root{color-scheme:dark;--bg:#11171c;--panel:#192128;--line:#2d3a43;--ink:#e7eef0;--muted:#93a6b0;--live:#82e3b3;--max:#e7b576;--min:#92bbef;--demod:#60d5f5}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.35 "IBM Plex Sans",system-ui,sans-serif;-webkit-text-size-adjust:100%}
+main{max-width:1440px;margin:auto;padding:10px clamp(8px,2vw,24px) calc(12px + env(safe-area-inset-bottom,0px));display:grid;gap:7px}
+button,select,input{background:#202b33;border:1px solid #44545d;color:var(--ink);padding:5px 8px;border-radius:5px;font:inherit;min-height:32px;touch-action:manipulation}
+button{cursor:pointer;white-space:nowrap}
+button:hover,button:focus-visible,input:focus,select:focus{border-color:var(--live);outline:none}
+button[aria-pressed=true],#start{background:var(--live);border-color:var(--live);color:#0f2219;font-weight:600}
 #audioToggle[aria-pressed=true]{background:var(--demod);border-color:var(--demod);color:#0b1f27}
-.fields{padding:11px 0;align-items:end}.fields label{display:grid;gap:4px;font-size:12px;color:var(--muted)}.fields input,.fields select{font:14px ui-monospace,monospace;color:var(--ink)}
-.audio-bar{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:10px 14px;margin:6px 0}
-input[type=number]{width:8em}input.short{width:5.5em}input[type=checkbox],input[type=range]{accent-color:var(--live)}#audioBar input[type=range]{width:92px;padding:0;accent-color:var(--demod)}[hidden]{display:none!important}
-.graph{background:var(--panel);border:1px solid var(--line);border-radius:6px;margin:10px 0;overflow:hidden}
-.graph h2{font-size:15px;margin:0;font-weight:550}.graph .row{justify-content:space-between;padding:10px 16px;border-bottom:1px solid var(--line)}
-.legend{font-size:12px;color:var(--muted)}.legend label:first-child{color:var(--live)}.legend label:nth-child(2){color:var(--max)}.legend label:nth-child(3){color:var(--min)}
-canvas{width:100%;display:block}#spectrum{height:clamp(240px,37vh,460px);cursor:crosshair}#waterfall{height:clamp(120px,18vh,210px)}
-.reading{font-size:13px;color:var(--muted)}.bottom{background:var(--panel);padding:10px 16px;border-radius:5px;justify-content:space-between}.hint{font-size:12px;color:var(--muted)}.buttons{gap:6px}.presets{display:flex;gap:5px;flex-wrap:wrap}.presets button{font-size:12px}
-.detections{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:10px 14px;margin:10px 0}.detections-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px;font-size:13px;color:var(--muted)}.det-list{display:flex;flex-wrap:wrap;gap:6px;max-height:150px;overflow:auto}.det-pill{font:12px ui-monospace,monospace;padding:5px 8px;background:#1f2c35;border:1px solid #3c5160;border-radius:4px;color:var(--ink)}.det-pill:hover{border-color:var(--demod);color:var(--demod)}
-@media(max-width:700px){main{padding:14px}.fields,.bar{gap:8px}header{gap:6px}.graph .row{padding:8px}.fields input{max-width:100%}}
+input[type=checkbox],input[type=range]{accent-color:var(--live);min-height:auto}
+input[type=checkbox]{width:15px;height:15px;margin:0;vertical-align:middle}
+[hidden]{display:none!important}
+output,.reading{font-family:"IBM Plex Mono",ui-monospace,monospace;font-variant-numeric:tabular-nums}
+.topbar{display:flex;align-items:center;gap:6px 10px;flex-wrap:wrap;padding-bottom:6px;border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:baseline;gap:6px}
+h1{font-size:17px;letter-spacing:-.03em;font-weight:650;margin:0;white-space:nowrap}
+h1 small{font:500 11px ui-monospace,monospace;color:var(--muted)}
+#status{font-size:12px;color:var(--live);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 180px;min-width:0}
+.seg{display:inline-flex;gap:4px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:7px 10px}
+.tune-panel{display:grid;gap:6px}
+.tune-row,.fields,.row{display:flex;align-items:center;gap:6px 8px;flex-wrap:wrap}
+.tune-row label,.fields label{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);white-space:nowrap}
+.tune-row input,.fields input,.fields select{font:13px ui-monospace,monospace;color:var(--ink)}
+.chk{cursor:pointer;user-select:none}
+input[type=number]{width:7.2em}
+input.short{width:4.6em}
+.presets{display:flex;gap:4px;flex-wrap:wrap}
+.presets button{font-size:12px;padding:4px 8px;min-height:28px;background:#1d2830}
+.audio-bar{display:flex;align-items:center;gap:6px 10px;flex-wrap:wrap}
+.audio-main,.audio-sliders{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.audio-sliders{flex:1 1 280px}
+.audio-bar label{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);white-space:nowrap}
+.audio-bar input,.audio-bar select{font:13px ui-monospace,monospace;color:var(--ink)}
+.slider-wrap{display:inline-flex;align-items:center;gap:5px;flex:1 1 110px;min-width:105px}
+.slider-wrap input[type=range]{flex:1;min-width:52px;padding:0;accent-color:var(--demod)}
+.slider-wrap output{font-size:11px;color:var(--ink);min-width:3.2em;text-align:left}
+#audioMeter{font-size:12px;color:var(--demod);margin-left:auto;white-space:nowrap}
+.graph{background:var(--panel);border:1px solid var(--line);border-radius:6px;overflow:hidden}
+.graph-head{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;padding:6px 10px;border-bottom:1px solid var(--line)}
+.legend{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
+.legend label{display:inline-flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap}
+.legend .l-live{color:var(--live)}.legend .l-max{color:var(--max)}.legend .l-min{color:var(--min)}.legend .l-clean{color:var(--demod)}
+.graph-acts{display:inline-flex;gap:4px}
+.graph-acts button{font-size:12px;padding:3px 7px;min-height:27px}
+canvas{width:100%;display:block;touch-action:manipulation}
+#spectrum{height:clamp(220px,36vh,440px);cursor:crosshair}
+#waterfall{height:clamp(100px,16vh,190px);border-top:1px solid var(--line)}
+.detections{padding:7px 10px}
+.detections-head{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;font-size:12px;color:var(--muted)}
+.det-list{display:flex;flex-wrap:wrap;gap:5px;max-height:130px;overflow:auto}
+.det-pill{font:12px ui-monospace,monospace;padding:4px 7px;min-height:28px;background:#1f2c35;border:1px solid #3c5160;border-radius:4px;color:var(--ink)}
+.det-pill:hover{border-color:var(--demod);color:var(--demod)}
+.bottom{display:flex;align-items:center;justify-content:space-between;gap:6px 10px;flex-wrap:wrap;font-size:12px}
+#markers{font-size:12px;color:var(--ink);overflow-x:auto;white-space:nowrap;max-width:100%}
+.hint{font-size:11px;color:var(--muted)}
+details.adv{background:var(--panel);border:1px solid var(--line);border-radius:6px}
+details.adv summary{cursor:pointer;padding:7px 10px;font-size:12px;font-weight:600;color:var(--muted);list-style:none;display:flex;align-items:center;gap:8px;user-select:none}
+details.adv summary::-webkit-details-marker{display:none}
+details.adv summary::before{content:"▸";color:var(--live);font-size:11px;transition:transform .12s}
+details.adv[open] summary::before{transform:rotate(90deg)}
+#advMeta{font-weight:400;font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.adv-body{padding:6px 10px 9px;border-top:1px solid var(--line);display:flex;align-items:center;gap:7px 10px;flex-wrap:wrap}
+.adv-body label{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);white-space:nowrap}
+.adv-body input,.adv-body select{font:13px ui-monospace,monospace;color:var(--ink)}
+@media(max-width:700px){
+  main{padding:6px 6px calc(10px + env(safe-area-inset-bottom,0px));gap:5px}
+  .topbar{gap:5px;padding-bottom:5px}
+  .brand{margin-right:auto}
+  h1{font-size:15px}
+  h1 small{display:none}
+  #status{order:10;flex:1 0 100%;max-width:none;font-size:11px}
+  button{padding:5px 8px;min-height:32px;font-size:13px}
+  input,select{font-size:16px!important;padding:4px 6px;min-height:32px}
+  input[type=number]{-moz-appearance:textfield;appearance:textfield}
+  input[type=number]::-webkit-inner-spin-button,input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
+  .card{padding:6px 8px}
+  .tune-row{flex-wrap:nowrap;gap:4px}
+  .tune-row label{gap:3px;font-size:11px}
+  #hz{width:6.4em;flex:1 1 auto;min-width:5.4em}
+  #increment{width:3.6em}
+  .presets{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;padding-bottom:1px;gap:4px}
+  .presets::-webkit-scrollbar{display:none}
+  .presets button{flex:0 0 auto;min-height:30px;padding:4px 9px;font-size:12px}
+  .audio-bar{gap:5px}
+  .audio-main{width:100%;flex-wrap:nowrap;gap:4px}
+  #audioToggle{padding:5px 8px;font-size:12px}
+  #demodMode{width:4.4em;flex:0 0 auto}
+  #demodHz{flex:1 1 auto;min-width:5.2em;width:6.2em}
+  #audioMeter{font-size:11px;flex:0 1 auto;overflow:hidden;text-overflow:ellipsis}
+  .audio-sliders{width:100%;gap:6px}
+  .slider-wrap{min-width:96px}
+  .slider-wrap output{min-width:2.8em}
+  #demodBw{width:3.6em}
+  .graph-head{padding:5px 8px;gap:4px}
+  .legend{gap:6px;font-size:11px}
+  .graph-acts button{padding:3px 6px;font-size:11px;min-height:26px}
+  #spectrum{height:clamp(185px,31vh,270px)}
+  #waterfall{height:clamp(84px,14vh,130px)}
+  .bottom{padding:5px 8px;gap:4px}
+  #markers{font-size:11px}
+  .hint{font-size:10.5px}
+  details.adv summary{padding:6px 8px}
+  .adv-body{padding:6px 8px 8px;gap:6px}
+}
 </style>
-<main><header><h1>スペクトラムアナライザ <small>PX-S1UD</small></h1><output id="status" role="status">待機中</output></header>
-<div class="bar"><div class="buttons"><button id="liveMode" aria-pressed="true">リアルタイム</button><button id="sweepMode" aria-pressed="false">広帯域スイープ</button></div>
-<div class="buttons"><button id="start">測定開始</button><button id="stop">停止</button></div></div>
-<div id="liveFields" class="fields"><label>中心周波数 (MHz)<input id="hz" type="number" min="32.05" max="1255.5" step="any" value="81.2"></label>
-<label>ステップ幅 (MHz)<input id="increment" class="short" type="number" min=".001" step="any" value="1"></label>
-<div class="buttons"><button id="down">−</button><button id="up">＋</button></div><div class="presets" id="stations"></div></div>
-<section id="audioBar" class="fields audio-bar">
-<button id="audioToggle" aria-pressed="false">音声 OFF</button>
-<label>復調モード<select id="demodMode"><option value="wfm">WFM (FM放送)</option><option value="nfm">NFM (業務・アマチュア)</option><option value="am">AM (航空無線)</option><option value="usb">USB</option><option value="lsb">LSB</option></select></label>
-<label>復調周波数 (MHz)<input id="demodHz" type="number" min="32.05" max="1255.5" step="any" value="80.2"></label>
-<label>帯域幅 (kHz)<input id="demodBw" class="short" type="number" min="0.8" max="240" step="any" value="180"></label>
-<label>スケルチ <output id="squelchVal">OFF</output><input id="squelch" type="range" min="-120" max="-20" step="1" value="-120"></label>
-<label>音量 <output id="volumeVal">70%</output><input id="volume" type="range" min="0" max="100" step="1" value="70"></label>
-<output id="audioMeter" class="reading">待機</output>
+<main>
+<header class="topbar">
+  <div class="brand"><h1>PX-S1UD <small>SDR</small></h1></div>
+  <output id="status" role="status">待機中</output>
+  <div class="seg"><button id="liveMode" aria-pressed="true">Live</button><button id="sweepMode" aria-pressed="false">スイープ</button></div>
+  <div class="seg"><button id="start">開始</button><button id="stop">停止</button></div>
+</header>
+
+<section id="liveFields" class="card tune-panel">
+  <div class="tune-row">
+    <label>中心<input id="hz" type="number" inputmode="decimal" min="32.05" max="1255.5" step="any" value="81.2"></label>
+    <div class="seg"><button id="down" aria-label="周波数を下げる">−</button><button id="up" aria-label="周波数を上げる">＋</button></div>
+    <label>幅<input id="increment" class="short" type="number" inputmode="decimal" min=".001" step="any" value="1"></label>
+  </div>
+  <div class="presets" id="stations"></div>
 </section>
-<section id="sweepFields" hidden><div class="fields">
-<label>開始 (MHz)<input type="number" id="lo" value="76" step="any"></label><label>終了 (MHz)<input type="number" id="hi" value="108" step="any"></label>
-<label id="stepWrap">ステップ (MHz)<input class="short" type="number" id="step" value="4" step="any"></label><label id="banksWrap">バンク数 / 点<input class="short" type="number" id="banks" value="64" min="1" max="512"></label><label>繰り返し<input type="checkbox" id="repeat"></label></div>
-<div class="presets" id="presets"></div></section>
-<div class="fields"><label>プロファイル / 帯域幅<select id="profile"><option value="raw12" selected>raw12 · 12 Msps</option><option value="raw14">raw14 · 14.8 Msps</option><option value="full12">full12 · 12 bit / 12 Msps</option><option value="fir4">fir4 · 6 Msps</option><option>stride</option><optgroup id="subspans" label="狭帯域 FIR"></optgroup></select></label>
-<label>間引き<select id="decim" disabled><option>1</option><option selected>2</option><option>3</option><option>4</option></select></label>
-<label>シフト<select id="shift" disabled><option>0</option><option>1</option><option selected>2</option><option>3</option><option>4</option></select></label>
-<label>FFT 点数<select id="fft"><option>1024</option><option>2048</option><option selected>4096</option><option>8192</option><option>16384</option></select></label>
-<label>平均回数<input class="short" id="avg" type="number" value="4" min="1" max="64"></label>
-<label>IF 帯域補正<input type="checkbox" id="corr" checked></label>
-<label title="デュアルLO最小包絡線とCW/高調波除去でノイズ・ゴースト・スプリアスを除外">クリーン表示<input type="checkbox" id="clean" checked></label>
-<label>基準 (dBFS/Hz)<input class="short" id="ref" type="number" value="-60"></label>
-<label>レンジ (dB)<input class="short" id="range" type="number" min="1" max="200" value="80"></label><button id="auto">自動スケール</button><button id="peak">ピーク検索</button></div>
-<section class="graph"><div class="row"><h2>電力スペクトル密度</h2><div class="legend"><label><input type="checkbox" id="showLive" checked> Live</label><label><input type="checkbox" id="showMax"> Max Hold</label><label><input type="checkbox" id="showMin"> Min Hold</label><button id="clear">Hold クリア</button></div></div>
-<canvas id="spectrum" aria-label="周波数スペクトラム"></canvas><div class="row"><h2>ウォーターフォール</h2><span class="hint">上が最新</span></div><canvas id="waterfall"></canvas></section>
-<section id="detectionsBox" class="detections" hidden><div class="detections-head"><strong id="detSummary">検出された実波</strong><span class="hint">クリックでリアルタイム＋音声復調へ移動</span></div><div id="detList" class="det-list"></div></section>
-<div class="row bottom"><output id="markers">A —　 B —</output><label class="hint" id="pickMode" hidden>スイープ波形クリック時 <select id="action"><option value="zoom">リアルタイム表示へ移動</option><option value="mark">マーカを配置</option></select></label><span class="hint" id="gaps">クリック: マーカ配置（音声ON時は復調周波数移動） / Shift+クリック・ダブルクリック: 中心周波数を移動</span></div>
+
+<section id="sweepFields" class="card tune-panel" hidden>
+  <div class="fields">
+    <label>開始<input type="number" inputmode="decimal" id="lo" value="76" step="any"></label>
+    <label>終了<input type="number" inputmode="decimal" id="hi" value="108" step="any"></label>
+    <label id="stepWrap">幅<input class="short" type="number" inputmode="decimal" id="step" value="4" step="any"></label>
+    <label id="banksWrap">バンク<input class="short" type="number" inputmode="numeric" id="banks" value="64" min="1" max="512"></label>
+    <label class="chk"><input type="checkbox" id="repeat">繰返</label>
+  </div>
+  <div class="presets" id="presets"></div>
+</section>
+
+<section id="audioBar" class="card audio-bar">
+  <div class="audio-main">
+    <button id="audioToggle" aria-pressed="false">音声 OFF</button>
+    <select id="demodMode" aria-label="復調モード"><option value="wfm">WFM</option><option value="nfm">NFM</option><option value="am">AM</option><option value="usb">USB</option><option value="lsb">LSB</option></select>
+    <input id="demodHz" type="number" inputmode="decimal" aria-label="復調周波数 (MHz)" min="32.05" max="1255.5" step="any" value="80.2">
+    <output id="audioMeter" class="reading">待機</output>
+  </div>
+  <div class="audio-sliders">
+    <label class="slider-wrap">SQ<input id="squelch" type="range" min="-120" max="-20" step="1" value="-120"><output id="squelchVal">OFF</output></label>
+    <label class="slider-wrap">音量<input id="volume" type="range" min="0" max="100" step="1" value="70"><output id="volumeVal">70%</output></label>
+    <label>帯域<input id="demodBw" class="short" type="number" inputmode="decimal" min="0.8" max="240" step="any" value="180" title="復調帯域幅 (kHz)"></label>
+  </div>
+</section>
+
+<section class="graph">
+  <div class="graph-head">
+    <div class="legend">
+      <label class="l-live"><input type="checkbox" id="showLive" checked>Live</label>
+      <label class="l-max"><input type="checkbox" id="showMax">Max</label>
+      <label class="l-min"><input type="checkbox" id="showMin">Min</label>
+      <label class="l-clean" title="デュアルLO最小包絡線とCW/高調波除去でノイズ・ゴースト・スプリアスを除外"><input type="checkbox" id="clean" checked>クリーン</label>
+    </div>
+    <div class="graph-acts">
+      <button id="auto">自動</button>
+      <button id="peak">ピーク</button>
+      <button id="clear">クリア</button>
+    </div>
+  </div>
+  <canvas id="spectrum" aria-label="周波数スペクトラム"></canvas>
+  <canvas id="waterfall" aria-label="ウォーターフォール"></canvas>
+</section>
+
+<section id="detectionsBox" class="card detections" hidden>
+  <div class="detections-head"><strong id="detSummary">検出された実波</strong><span class="hint">タップで復調へ移動</span></div>
+  <div id="detList" class="det-list"></div>
+</section>
+
+<div class="card bottom">
+  <output id="markers">A —　 B —</output>
+  <label class="hint" id="pickMode" hidden>タップ時 <select id="action"><option value="zoom">Live 移動</option><option value="mark">マーカ</option></select></label>
+  <span class="hint" id="gaps">タップ: マーカ（音声ON時は復調移動） / ダブルタップ: 中心移動</span>
+</div>
+
+<details class="adv" id="advSettings">
+  <summary>詳細設定 <span id="advMeta" class="reading"></span></summary>
+  <div class="adv-body">
+    <label>帯域<select id="profile"><option value="raw12" selected>raw12 · 12M</option><option value="raw14">raw14 · 14.8M</option><option value="full12">full12 · 12bit</option><option value="fir4">fir4 · 6M</option><option>stride</option><optgroup id="subspans" label="狭帯域 FIR"></optgroup></select></label>
+    <label id="decimWrap" hidden>間引き<select id="decim" disabled><option>1</option><option selected>2</option><option>3</option><option>4</option></select></label>
+    <label id="shiftWrap" hidden>シフト<select id="shift" disabled><option>0</option><option>1</option><option selected>2</option><option>3</option><option>4</option></select></label>
+    <label>FFT<select id="fft"><option>1024</option><option>2048</option><option selected>4096</option><option>8192</option><option>16384</option></select></label>
+    <label>平均<input class="short" id="avg" type="number" inputmode="numeric" value="4" min="1" max="64"></label>
+    <label class="chk"><input type="checkbox" id="corr" checked>IF補正</label>
+    <label>基準<input class="short" id="ref" type="number" inputmode="decimal" value="-60"></label>
+    <label>レンジ<input class="short" id="range" type="number" inputmode="numeric" min="1" max="200" value="80"></label>
+  </div>
+</details>
 </main><script src="/analyzer.js"></script></html>

@@ -233,6 +233,7 @@ function mode(value) {
   el('liveMode').setAttribute('aria-pressed', String(!value));
   el('sweepMode').setAttribute('aria-pressed', String(value));
   updateSweepUi();
+  updateAdvMeta();
 }
 
 function renderDetections(info) {
@@ -279,6 +280,16 @@ function jumpToListen(mhz, bwHz) {
   start(true);
 }
 
+function updateAdvMeta() {
+  const sel = el('profile');
+  const prof = sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].textContent : sel.value;
+  el('advMeta').textContent =
+    prof + ' · FFT ' + el('fft').value + ' · 平均 ' + el('avg').value + ' · ' + el('ref').value + '/' + el('range').value + ' dB';
+  const isStride = sel.value === 'stride';
+  el('decim').disabled = el('shift').disabled = !isStride;
+  el('decimWrap').hidden = el('shiftWrap').hidden = !isStride;
+}
+
 function reset() {
   trace = null;
   high = [];
@@ -291,7 +302,7 @@ function reset() {
   el('markers').textContent = 'A —　 B —';
   el('gaps').textContent = sweep
     ? '斜線部は VCO 未ロック区間（自動スキップ）'
-    : 'クリック: マーカ配置（音声ON時は復調周波数移動） / Shift+クリック・ダブルクリック: 中心周波数を移動';
+    : 'タップ: マーカ（音声ON時は復調移動） / ダブルタップ: 中心移動';
   draw();
 }
 
@@ -301,7 +312,7 @@ function message(m) {
   if (m.event === 'audio') {
     playAudio(m.rate, m.pcm);
     el('audioMeter').textContent =
-      'S: ' + m.level_db.toFixed(1) + ' dBFS · ' + (m.open ? 'OPEN' : 'SQUELCH');
+      m.level_db.toFixed(0) + 'dB ' + (m.open ? 'OPEN' : 'SQ');
     return;
   }
   if (m.event === 'detections') {
@@ -449,18 +460,23 @@ async function start(jumping = false) {
   }
 }
 
+function plotMargins(w) {
+  return w < 520 ? { left: 34, right: 8 } : { left: 52, right: 18 };
+}
+
 function draw() {
   const c = el('spectrum'),
     wf = el('waterfall'),
     w = c.clientWidth,
     h = c.clientHeight,
     wh = wf.clientHeight;
-  const left = 52,
-    right = 18,
-    top = 10,
-    bottom = h - 26,
-    pw = w - left - right,
-    ph = bottom - top;
+  if (!w || !h) return;
+  const { left, right } = plotMargins(w),
+    narrow = w < 520,
+    top = 8,
+    bottom = h - 22,
+    pw = Math.max(1, w - left - right),
+    ph = Math.max(1, bottom - top);
   const dpr = devicePixelRatio || 1;
   for (const [cn, ch] of [
     [c, h],
@@ -479,7 +495,8 @@ function draw() {
   let ref = num('ref'),
     range = Math.max(1, num('range'));
   const y = (v) => top + ((ref - v) * ph) / range;
-  g.font = '11px monospace';
+  g.font = (narrow ? '10px' : '11px') + ' monospace';
+  g.textAlign = 'right';
   for (let j = 0; j <= 4; j++) {
     const yy = top + (ph * j) / 4;
     g.strokeStyle = '#33414b';
@@ -488,20 +505,21 @@ function draw() {
     g.lineTo(w - right, yy);
     g.stroke();
     g.fillStyle = '#abbec5';
-    g.fillText((ref - (range * j) / 4).toFixed(0), 7, yy + 5);
+    g.fillText((ref - (range * j) / 4).toFixed(0), left - 4, yy + 4);
   }
   if (!trace) return;
   const n = trace.db.length,
     span = trace.df * (n - 1),
     x = (i) => left + (i * pw) / (n - 1);
-  for (let j = 0; j <= 4; j++) {
-    let px = left + (pw * j) / 4;
+  const ticks = narrow ? 2 : 4;
+  for (let j = 0; j <= ticks; j++) {
+    const px = left + (pw * j) / ticks;
     g.fillStyle = '#abbec5';
-    g.textAlign = 'center';
+    g.textAlign = j === 0 ? 'left' : j === ticks ? 'right' : 'center';
     g.fillText(
-      ((trace.lo + (j * span) / 4) / 1e6).toFixed(span > 100e6 ? 1 : 3),
-      Math.min(w - 36, px),
-      h - 7,
+      ((trace.lo + (j * span) / ticks) / 1e6).toFixed(span > 100e6 ? 1 : 3),
+      px,
+      h - 6,
     );
   }
   g.textAlign = 'left';
@@ -605,7 +623,9 @@ function draw() {
 }
 
 function graphPoint(e) {
-  const i = Math.round(((e.offsetX - 52) / (el('spectrum').clientWidth - 70)) * (trace.db.length - 1));
+  const w = el('spectrum').clientWidth,
+    { left, right } = plotMargins(w);
+  const i = Math.round(((e.offsetX - left) / Math.max(1, w - left - right)) * (trace.db.length - 1));
   return i >= 0 && i < trace.db.length ? i : -1;
 }
 el('spectrum').ondblclick = (e) => {
@@ -646,6 +666,7 @@ el('auto').onclick = () => {
   const top = 5 * Math.ceil((Math.max(...levels) + 3) / 5);
   el('ref').value = top;
   el('range').value = Math.max(20, top - 5 * Math.floor(Math.min(...levels) / 5));
+  updateAdvMeta();
   draw();
 };
 el('spectrum').onclick = (e) => {
@@ -697,7 +718,7 @@ el('demodHz').onchange = syncDemod;
 el('demodBw').onchange = syncDemod;
 el('squelch').oninput = () => {
   const v = num('squelch');
-  el('squelchVal').textContent = v <= -120 ? 'OFF' : v + ' dBFS';
+  el('squelchVal').textContent = v <= -120 ? 'OFF' : v + 'dB';
   scheduleDemodSync();
 };
 el('volume').oninput = () => {
@@ -721,12 +742,17 @@ el('clean').onchange = () => {
   updateSweepUi();
   if (running) start();
 };
-for (const id of ['ref', 'range', 'showLive', 'showMax', 'showMin']) el(id).oninput = draw;
+for (const id of ['ref', 'range', 'showLive', 'showMax', 'showMin'])
+  el(id).oninput = () => {
+    updateAdvMeta();
+    draw();
+  };
 for (const id of ['hz', 'profile', 'decim', 'shift', 'fft', 'avg', 'corr', 'lo', 'hi', 'step', 'banks'])
   el(id).onchange = () => {
-    el('decim').disabled = el('shift').disabled = el('profile').value !== 'stride';
+    updateAdvMeta();
     if (running) start();
   };
 window.addEventListener('resize', draw);
 updateSweepUi();
+updateAdvMeta();
 draw();
