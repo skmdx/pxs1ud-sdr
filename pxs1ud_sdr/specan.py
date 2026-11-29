@@ -332,7 +332,7 @@ def _clean_sweep(endpoint, options):
 
 
 def _resolve_measure_plan(options):
-    """Parse stream/sweep options, switching sel=8 profiles to raw14 in the 83.5-96.5 MHz clock-shift band."""
+    """Parse stream/sweep options, switching sel=8 profiles to raw14 in stock k*90 MHz clock-shift bands."""
     factor = 1
     subspan = options.get("subspan", 0)
     if subspan:
@@ -348,12 +348,12 @@ def _resolve_measure_plan(options):
     if n not in (1024, 2048, 4096, 8192, 16384) or type(avg) is not int or not 1 <= avg <= 64:
         raise ValueError("invalid FFT size or averaging")
 
-    # Stock sel=8 (180 MHz) spur-avoidance silently shifts SYSclk to ~204 MHz (13.6 Msps) in 84-96 MHz,
-    # causing raw12 DCCM overruns and +13.3% frequency scale error. raw14 (sel=11) explicitly locks 222 MHz.
-    s_lo, s_hi = scan.SEL8_SHIFT_RANGE
+    # Stock sel=8 (180 MHz) spur-avoidance silently shifts SYSclk away from 180 MHz around every k*90 MHz
+    # (204 MHz @ 90M, 192 MHz @ 180M, 188 MHz @ 270M, 186 MHz @ 360/450M, 184 MHz @ 540..990M, 182 MHz @ 1080/1170M),
+    # causing raw12 DCCM overruns and frequency scale error. raw14 (sel=11) explicitly locks 222 MHz.
     tuned_lo = wire.corrected(plan.start, plan.ppm)
     tuned_hi = wire.corrected(plan.stop, plan.ppm)
-    hits_shift = iq.PROFILES[plan.profile].selector == 8 and tuned_lo <= s_hi and tuned_hi >= s_lo
+    hits_shift = iq.PROFILES[plan.profile].selector == 8 and scan.in_sel8_shift(tuned_lo, tuned_hi)
     if hits_shift:
         raw14 = iq.PROFILES["raw14"]
         patched = dict(options, profile="raw14", decim=raw14.decim, shift=4)

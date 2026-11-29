@@ -24,8 +24,13 @@ PROFILE_PASSBAND_HZ = {
 DC_MASK_HZ = 60_000
 # Hardware band edges on SMS2270 (Band 0 <84M, Band 1 84..150M, Band 2 150..356M, Band 3 >=356M).
 HW_BAND_EDGES = (84_000_000, 150_000_000, iq.BAND3_START)
-# Stock sel=8 (raw12/fir4) spur-avoidance shifts SYSclk away from 180 MHz in 84..96 MHz (180/2=90 MHz).
-SEL8_SHIFT_RANGE = (83_500_000, 96_500_000)
+# Stock sel=8 (raw12/fir4) spur-avoidance silently shifts SYSclk away from 180 MHz around every k*90 MHz:
+# 204 MHz @ 90M, 192 MHz @ 180M, 188 MHz @ 270M, 186 MHz @ 360/450M, 184 MHz @ 540..990M, 182 MHz @ 1080/1170M.
+SEL8_SHIFT_RANGES = (
+    (83_500_000, 96_500_000),
+    *((k * 90_000_000 - 5_500_000, k * 90_000_000 + 5_500_000) for k in range(2, 14)),
+)
+SEL8_SHIFT_RANGE = SEL8_SHIFT_RANGES[0]
 FREQ_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kKmMgG]?)(?:[hH][zZ])?\s*$")
 FREQ_UNITS = {"": 1, "k": 1_000, "m": 1_000_000, "g": 1_000_000_000}
 
@@ -138,21 +143,35 @@ def valid_subranges(start_hz, stop_hz):
     return [(a, b) for a, b in ranges if a <= b]
 
 
+def in_sel8_shift(lo_hz, hi_hz=None):
+    """Return True if [lo_hz, hi_hz] overlaps any stock sel=8 spur-avoidance clock-shift zone."""
+    end = lo_hz if hi_hz is None else hi_hz
+    return any(lo_hz <= s_hi and end >= s_lo for s_lo, s_hi in SEL8_SHIFT_RANGES)
+
+
 def split_profile_ranges(start_hz, stop_hz, profile):
     """Split [start_hz, stop_hz] into (sub_start, sub_stop, concrete_profile) segments."""
     if profile != "auto":
         return [(a, b, profile) for a, b in valid_subranges(start_hz, stop_hz)]
-    s_lo, s_hi = SEL8_SHIFT_RANGE
     segments = []
     for a, b in valid_subranges(start_hz, stop_hz):
-        if b < s_lo or a > s_hi:
-            segments.append((a, b, "raw12"))
-            continue
-        if a < s_lo:
-            segments.append((a, s_lo - 1, "raw12"))
-        segments.append((max(a, s_lo), min(b, s_hi), "raw14"))
-        if b > s_hi:
-            segments.append((s_hi + 1, b, "raw12"))
+        cur = a
+        for s_lo, s_hi in SEL8_SHIFT_RANGES:
+            if s_hi < cur:
+                continue
+            if s_lo > b:
+                break
+            if cur < s_lo:
+                segments.append((cur, s_lo - 1, "raw12"))
+            ov_lo = max(cur, s_lo)
+            ov_hi = min(b, s_hi)
+            if ov_lo <= ov_hi:
+                segments.append((ov_lo, ov_hi, "raw14"))
+            cur = ov_hi + 1
+            if cur > b:
+                break
+        if cur <= b:
+            segments.append((cur, b, "raw12"))
     return segments
 
 
@@ -167,7 +186,7 @@ def _lo_allowed(hz, profile=None):
         return False
     if any(lo <= hz <= hi for lo, hi in wire.GAPS):
         return False
-    if profile in ("raw12", "fir4") and SEL8_SHIFT_RANGE[0] <= hz <= SEL8_SHIFT_RANGE[1]:
+    if profile in ("raw12", "fir4") and in_sel8_shift(hz):
         return False
     return True
 
@@ -195,7 +214,7 @@ def plan_centers(start_hz, stop_hz, fs, nfft, passband_hz, dc_mask_hz=DC_MASK_HZ
 
     forbidden = list(wire.GAPS)
     if profile in ("raw12", "fir4"):
-        forbidden.append(SEL8_SHIFT_RANGE)
+        forbidden.extend(SEL8_SHIFT_RANGES)
 
     centers = set()
     for a, b in valid_subranges(start_hz, stop_hz):
@@ -1449,7 +1468,10 @@ def scan_entropy_band(
     """Multi-second STFT temporal-entropy scan across overlapping LO/IF offsets."""
     if profile != "auto" and profile not in PROFILE_PASSBAND_HZ:
         raise ValueError(f"unsupported profile: {profile}")
-    segments = split_profile_ranges(start_hz, stop_hz, profile)
+    # Continuous multi-second streaming defaults to raw14: explicit 222 MHz clock (immune to all
+    # sel=8 k*90 MHz clock shifts), 13-bank DCCM ring (no continuous overruns), and 25% wider passband.
+    eff_profile = "raw14" if profile == "auto" else profile
+    segments = split_profile_ranges(start_hz, stop_hz, eff_profile)
     if not segments:
         raise ValueError("requested frequency range lies entirely inside VCO gap")
 

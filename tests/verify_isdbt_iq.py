@@ -565,13 +565,18 @@ def verify_scanner():
         else:
             raise AssertionError(f"accepted invalid frequency {bad!r}")
 
-    # Auto profile splitting skips the 314..356 MHz VCO gap and uses raw14 for 83.5..96.5 MHz.
+    # Auto profile splitting skips the 314..356 MHz VCO gap and uses raw14 for every k*90 MHz clock-shift zone.
     segs = scanner.split_profile_ranges(76_000_000, 380_000_000, "auto")
     assert [(a, b, p) for a, b, p in segs] == [
         (76_000_000, 83_499_999, "raw12"),
         (83_500_000, 96_500_000, "raw14"),
-        (96_500_001, 313_999_999, "raw12"),
-        (356_000_000, 380_000_000, "raw12"),
+        (96_500_001, 174_499_999, "raw12"),
+        (174_500_000, 185_500_000, "raw14"),
+        (185_500_001, 264_499_999, "raw12"),
+        (264_500_000, 275_500_000, "raw14"),
+        (275_500_001, 313_999_999, "raw12"),
+        (356_000_000, 365_500_000, "raw14"),
+        (365_500_001, 380_000_000, "raw12"),
     ]
 
     # Dual-LO planning guarantees >=2 DC-free observations per frequency and exact grid alignment.
@@ -790,15 +795,24 @@ def verify_demodulator():
     p_rej = float(np.mean(np.frombuffer(pcm_rej, "<i2")[1024:].astype(np.float64) ** 2))
     assert 10.0 * np.log10(max(p_pass, 1e-12) / max(p_rej, 1e-12)) > 25.0
 
-    # specan automatically upgrades sel=8 profiles to raw14 inside the 83.5-96.5 MHz clock-shift zone.
-    _, plan_nhk, fac_nhk, _, _ = analyzer._resolve_measure_plan(dict(op="stream", profile="raw12", hz=89_100_000))
-    assert plan_nhk.profile == "raw14" and plan_nhk.decim == 1 and fac_nhk == 1
+    # specan automatically upgrades sel=8 profiles to raw14 in every stock k*90 MHz clock-shift zone.
+    for hz_shift in (89_100_000, 178_640_625, 270_000_000, 360_000_000, 450_000_000, 720_000_000, 1_080_000_000):
+        _, pl_s, fac_s, _, _ = analyzer._resolve_measure_plan(dict(op="stream", profile="raw12", hz=hz_shift))
+        assert pl_s.profile == "raw14" and pl_s.decim == 1 and fac_s == 1, (hz_shift, pl_s)
     _, plan_sub, fac_sub, _, _ = analyzer._resolve_measure_plan(dict(op="stream", profile="raw12", subspan=2_400_000, hz=89_100_000))
     assert plan_sub.profile == "raw14" and fac_sub == 6
     _, plan_ok, fac_ok, _, _ = analyzer._resolve_measure_plan(dict(op="stream", profile="raw12", hz=81_200_000))
     assert plan_ok.profile == "raw12" and fac_ok == 1
     _, plan_sw, _, _, _ = analyzer._resolve_measure_plan(dict(op="sweep", profile="raw12", start_hz=76_000_000, stop_hz=108_000_000, step_hz=4_000_000, banks=32, fft=4096))
     assert plan_sw.profile == "raw14" and plan_sw.banks >= 27
+    # Full-band auto split never schedules any raw12 LO inside any stock sel=8 clock-shift zone.
+    full_segs = scanner.split_profile_ranges(wire.FREQ_MIN, wire.FREQ_MAX, "auto")
+    assert len(full_segs) > 20
+    for seg_lo, seg_hi, seg_prof in full_segs:
+        p_seg = iq.PROFILES[seg_prof]
+        cs = scanner.plan_centers(seg_lo, seg_hi, float(p_seg.rate(p_seg.decim)), 8192, scanner.PROFILE_PASSBAND_HZ[seg_prof], profile=seg_prof)
+        if seg_prof == "raw12":
+            assert all(not scanner.in_sel8_shift(lo) for lo in cs), (seg_lo, seg_hi, cs)
     print("audio demodulator (WFM/NFM/AM/USB/LSB, squelch, fractional resample) passed")
 
 
