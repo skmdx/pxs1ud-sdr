@@ -625,14 +625,18 @@ def _capture_centers(endpoint, centers, profile, banks, nfft, win, scale):
     try:
         for idx, hz in enumerate(centers, 1):
             for attempt in range(3):
+                # Use op="sweep" so rtl_tcp natively converts TuneUnlocked into an
+                # inline "skip" event instead of aborting the session on edge VCO locks.
                 req = dict(
-                    op="stream",
+                    op="sweep",
                     id=idx * 10 + attempt,
                     profile=profile,
                     decim=p.decim or 2,
                     shift=4,
                     banks=banks,
-                    hz=int(hz),
+                    start_hz=int(hz),
+                    stop_hz=int(hz),
+                    step_hz=1_000_000,
                 )
                 buf = bytearray()
                 fmt = iq.wire_format(profile, 4)
