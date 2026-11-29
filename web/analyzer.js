@@ -67,17 +67,26 @@ function setCenter(mhz) {
   if (running) start();
 }
 
-for (const [label, mhz, dmode] of [
-  ['FM802', 80.2, 'wfm'],
-  ['NHK-FM', 88.1, 'wfm'],
-  ['Air', 128.6, 'am'],
-  ['2m', 145.0, 'nfm'],
-  ['399', 399.1, 'nfm'],
-  ['70cm', 433.0, 'nfm'],
-  ['Band 28', 788.0, 'nfm'],
+for (const [label, mhz, dmode, desc] of [
+  ['FM802', 80.2, 'wfm', 'FM802'],
+  ['NHK-FM', 88.1, 'wfm', 'NHK-FM 大阪'],
+  ['伊丹 ATIS', 128.6, 'am', '伊丹空港 ATIS'],
+  ['関空 ATIS', 127.85, 'am', '関西空港 ATIS'],
+  ['伊丹 TWR', 118.1, 'am', '大阪(伊丹)タワー'],
+  ['関空 TWR', 118.2, 'am', '関西タワー'],
+  ['神戸 TWR', 118.5, 'am', '神戸タワー'],
+  ['関西 DEP', 119.5, 'am', '関西デパーチャー (伊丹出発)'],
+  ['関西 APP', 120.45, 'am', '関西アプローチ (伊丹到着)'],
+  ['関西 APP2', 124.7, 'am', '関西アプローチ (補助)'],
+  ['神戸 ACC', 123.9, 'am', '神戸コントロール N44 (阪神)'],
+  ['神戸 ACC北', 133.55, 'am', '神戸コントロール N47 (近畿北部)'],
+  ['緊急 121.5', 121.5, 'am', '航空緊急周波数'],
+  ['2m', 145.0, 'nfm', 'アマチュア無線 2m'],
+  ['70cm', 433.0, 'nfm', 'アマチュア無線 70cm'],
 ]) {
   const b = document.createElement('button');
   b.textContent = label;
+  b.title = desc + ' · ' + mhz.toFixed(3) + ' MHz ' + dmode.toUpperCase();
   b.onclick = () => {
     applyDemodMode(dmode);
     el('demodHz').value = mhz.toFixed(4);
