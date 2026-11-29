@@ -1340,6 +1340,24 @@ def analyze_entropy_captures(
     return detections, rejected
 
 
+class _ReceiverSession:
+    """Single persistent native I/Q connection kept alive across LO steps and band segments."""
+
+    def __init__(self, endpoint, retries=40):
+        self.endpoint = endpoint
+        self.retries = retries
+        self.sock, self.reader = _open_receiver(endpoint, retries=retries)
+
+    def reopen(self):
+        self.close()
+        time.sleep(0.25)
+        self.sock, self.reader = _open_receiver(self.endpoint, retries=self.retries)
+
+    def close(self):
+        self.reader.close()
+        self.sock.close()
+
+
 def _capture_entropy_centers(
     endpoint,
     centers,
@@ -1350,6 +1368,7 @@ def _capture_entropy_centers(
     scale,
     passband_hz,
     *,
+    session=None,
     progress=False,
     step_offset=0,
     total_steps=0,
@@ -1364,92 +1383,114 @@ def _capture_entropy_centers(
     skipped = []
     tot = total_steps or len(centers)
 
-    for idx, hz in enumerate(centers, 1):
-        if progress:
-            print(
-                f"[{step_offset + idx}/{tot}] {hz / 1e6:.3f} MHz ({profile}, {dwell_s:.1f}s)...",
-                file=sys.stderr,
-                flush=True,
-            )
-        for attempt in range(3):
-            sock, reader = _open_receiver(endpoint, retries=12)
-            slices = []
-            buf = np.empty(0, dtype=np.complex64)
-            fmt = iq.wire_format(profile, 4)
-            t_start = None
-            unlocked = False
-            transient = None
-            try:
-                req = dict(
-                    op="stream",
-                    id=(step_offset + idx) * 10 + attempt,
-                    profile=profile,
-                    decim=p.decim or 2,
-                    shift=4,
-                    hz=int(hz),
-                )
-                sock.sendall(wire.line(req))
-                for msg in iter(lambda: wire.record(reader), None):
-                    ev = msg["event"]
-                    if ev == "start":
-                        fmt = msg["format"]
-                        t_start = time.monotonic()
-                    elif ev == "data":
-                        chunk = np.frombuffer(dec.complex_float(msg["data"], fmt), dtype=np.complex64)
-                        if len(buf):
-                            chunk = np.concatenate((buf, chunk))
-                        n_sl = len(chunk) // slice_n
-                        if n_sl:
-                            mat = chunk[: n_sl * slice_n].reshape(n_sl, avg_m, nfft)
-                            spec = np.fft.fftshift(np.fft.fft(mat * win, axis=-1), axes=-1)
-                            pwr = (spec.real * spec.real + spec.imag * spec.imag).mean(axis=1) * scale
-                            slices.append(pwr.astype(np.float32))
-                            buf = chunk[n_sl * slice_n :]
-                        else:
-                            buf = chunk
-                        if (
-                            t_start is not None
-                            and (time.monotonic() - t_start) >= dwell_s
-                            and sum(s.shape[0] for s in slices) >= 8
-                        ):
-                            break
-                    elif ev == "skip":
-                        unlocked = True
-                        skipped.append((hz, msg.get("reason", "skip")))
-                        break
-                    elif ev == "error":
-                        reason = str(msg.get("reason", msg))
-                        low = reason.lower()
-                        if any(k in low for k in ("rf lock", "unlock", "frequency mismatch", "out of range")):
-                            unlocked = True
-                            skipped.append((hz, reason))
-                            break
-                        if "overrun" in low and attempt < 2:
-                            transient = reason
-                            break
-                        raise RuntimeError(f"receiver error at {hz / 1e6:.3f} MHz: {reason}")
-                    elif ev == "busy":
-                        transient = "busy"
-                        break
-                    elif ev == "end":
-                        break
-            except EOFError as exc:
-                if attempt < 2:
-                    transient = str(exc)
-                else:
-                    raise
-            finally:
-                reader.close()
-                sock.close()
+    owned = session is None
+    if session is None:
+        session = _ReceiverSession(endpoint, retries=40)
 
-            if transient is not None:
-                time.sleep(0.25)
-                continue
-            if not unlocked and slices:
-                pwr_mat = np.vstack(slices)
-                if pwr_mat.shape[0] >= 8:
-                    results.append(compute_entropy_capture(hz, pwr_mat, fs, passband_hz, dt_slice))
-            break
+    try:
+        for idx, hz in enumerate(centers, 1):
+            if progress:
+                print(
+                    f"[{step_offset + idx}/{tot}] {hz / 1e6:.3f} MHz ({profile}, {dwell_s:.1f}s)...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            for attempt in range(3):
+                req_id = (step_offset + idx) * 10 + attempt
+                slices = []
+                n_total_slices = 0
+                buf = np.empty(0, dtype=np.complex64)
+                fmt = iq.wire_format(profile, 4)
+                t_start = None
+                stopped = False
+                unlocked = False
+                transient = None
+                reconnect = False
+                try:
+                    req = dict(
+                        op="stream",
+                        id=req_id,
+                        profile=profile,
+                        decim=p.decim or 2,
+                        shift=4,
+                        hz=int(hz),
+                    )
+                    session.sock.sendall(wire.line(req))
+                    for msg in iter(lambda: wire.record(session.reader), None):
+                        ev = msg["event"]
+                        if ev == "busy":
+                            transient = "busy"
+                            reconnect = True
+                            break
+                        if msg.get("id") != req_id:
+                            continue
+                        if ev == "start":
+                            fmt = msg["format"]
+                            t_start = time.monotonic()
+                        elif ev == "data":
+                            if stopped:
+                                continue
+                            chunk = np.frombuffer(dec.complex_float(msg["data"], fmt), dtype=np.complex64)
+                            if len(buf):
+                                chunk = np.concatenate((buf, chunk))
+                            n_sl = len(chunk) // slice_n
+                            if n_sl:
+                                mat = chunk[: n_sl * slice_n].reshape(n_sl, avg_m, nfft)
+                                spec = np.fft.fftshift(np.fft.fft(mat * win, axis=-1), axes=-1)
+                                pwr = (spec.real * spec.real + spec.imag * spec.imag).mean(axis=1) * scale
+                                slices.append(pwr.astype(np.float32))
+                                n_total_slices += n_sl
+                                buf = chunk[n_sl * slice_n :]
+                            else:
+                                buf = chunk
+                            if (
+                                t_start is not None
+                                and (time.monotonic() - t_start) >= dwell_s
+                                and n_total_slices >= 8
+                            ):
+                                # Cleanly stop on the same persistent session so no other client can grab the lock.
+                                session.sock.sendall(wire.line(dict(op="stop")))
+                                stopped = True
+                        elif ev == "skip":
+                            unlocked = True
+                            skipped.append((hz, msg.get("reason", "skip")))
+                            break
+                        elif ev == "error":
+                            reason = str(msg.get("reason", msg))
+                            low = reason.lower()
+                            if any(k in low for k in ("rf lock", "unlock", "frequency mismatch", "out of range")):
+                                unlocked = True
+                                skipped.append((hz, reason))
+                                break
+                            if "overrun" in low and attempt < 2:
+                                transient = reason
+                                break
+                            raise RuntimeError(f"receiver error at {hz / 1e6:.3f} MHz: {reason}")
+                        elif ev == "end":
+                            break
+                    else:
+                        raise EOFError("receiver closed connection mid-stream")
+                except (EOFError, OSError) as exc:
+                    if attempt < 2:
+                        transient = str(exc)
+                        reconnect = True
+                    else:
+                        raise
+
+                if transient is not None:
+                    if reconnect:
+                        session.reopen()
+                    else:
+                        time.sleep(0.25)
+                    continue
+                if not unlocked and slices:
+                    pwr_mat = np.vstack(slices)
+                    if pwr_mat.shape[0] >= 8:
+                        results.append(compute_entropy_capture(hz, pwr_mat, fs, passband_hz, dt_slice))
+                break
+    finally:
+        if owned:
+            session.close()
     return results, skipped
 
 
@@ -1491,38 +1532,44 @@ def scan_entropy_band(
     all_skipped = []
     used_profiles = []
     done_steps = 0
-    for seg_lo, seg_hi, seg_prof, fs, pb, centers in planned:
-        _, win, scale = if_scale(nfft, fs, seg_prof)
-        caps, skipped = _capture_entropy_centers(
-            endpoint,
-            centers,
-            seg_prof,
-            dwell_s,
-            nfft,
-            win,
-            scale,
-            pb,
-            progress=progress,
-            step_offset=done_steps,
-            total_steps=total_steps,
-        )
-        done_steps += len(centers)
-        if caps:
-            dets, rej = analyze_entropy_captures(
-                caps,
-                seg_lo,
-                seg_hi,
-                fs,
+    # Hold one persistent session across all segments so background clients cannot preempt mid-scan.
+    session = _ReceiverSession(endpoint, retries=40)
+    try:
+        for seg_lo, seg_hi, seg_prof, fs, pb, centers in planned:
+            _, win, scale = if_scale(nfft, fs, seg_prof)
+            caps, skipped = _capture_entropy_centers(
+                endpoint,
+                centers,
+                seg_prof,
+                dwell_s,
                 nfft,
+                win,
+                scale,
                 pb,
-                z_threshold=z_threshold,
-                include_single_lo=include_single_lo,
+                session=session,
+                progress=progress,
+                step_offset=done_steps,
+                total_steps=total_steps,
             )
-            all_dets.extend(dets)
-            all_rej.extend(rej)
-        all_skipped.extend(skipped)
-        if seg_prof not in used_profiles:
-            used_profiles.append(seg_prof)
+            done_steps += len(centers)
+            if caps:
+                dets, rej = analyze_entropy_captures(
+                    caps,
+                    seg_lo,
+                    seg_hi,
+                    fs,
+                    nfft,
+                    pb,
+                    z_threshold=z_threshold,
+                    include_single_lo=include_single_lo,
+                )
+                all_dets.extend(dets)
+                all_rej.extend(rej)
+            all_skipped.extend(skipped)
+            if seg_prof not in used_profiles:
+                used_profiles.append(seg_prof)
+    finally:
+        session.close()
 
     all_dets.sort(key=lambda d: d.freq_hz)
     all_rej.sort(key=lambda r: r.freq_hz)
