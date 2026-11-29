@@ -730,6 +730,108 @@ def verify_scanner():
         ent_caps, 126_000_000, 134_000_000, fs, nfft_e, pb_e, include_single_lo=False
     )
     assert len(e_strict) == 1 and abs(e_strict[0].freq_hz - 129_725_000.0) < 3_000.0, e_strict
+
+    # High-occupancy (~92% packed 6 MHz TV OFDM with +-2 dB fading + AGC jump):
+    # 3rd-percentile slice normalization keeps guard bands quiet (zero false notch hits)
+    # while a genuine burst inside a guard band still triggers cleanly.
+    tv_centers = scanner.plan_centers(472_000_000, 484_000_000, fs, nfft_e, pb_e, profile="raw12")
+    tv_caps = []
+    for lo in tv_centers:
+        pwr = rng.gamma(16.0, 1.0 / 16.0, size=(k_slices, nfft_e)) * 1e-8
+        rf = lo + offsets_e
+        tv_fading = 100.0 * (10.0 ** (0.2 * np.sin(np.linspace(0, 6, k_slices))[:, None]))
+        for ch_c in (467_143_000.0, 473_143_000.0, 479_143_000.0, 485_143_000.0, 491_143_000.0):
+            m_tv = np.abs(rf - ch_c) <= 2_785_000.0
+            if np.any(m_tv):
+                pwr[:, m_tv] += tv_fading * rng.gamma(16.0, 1.0 / 16.0, size=(k_slices, int(m_tv.sum()))) * 1e-8
+        # Genuine narrow burst in the 476.143 MHz guard band between ch13 and ch14
+        m_gb_burst = np.abs(rf - 476_143_000.0) <= 5_000.0
+        pwr[60:78, m_gb_burst] += 18.0 * 1e-8
+        pwr[40:90, :] *= 0.1  # -10 dB AGC jump
+        tv_caps.append(scanner.compute_entropy_capture(lo, pwr, fs, pb_e, 0.011))
+    tv_dets, _ = scanner.analyze_entropy_captures(tv_caps, 472_000_000, 484_000_000, fs, nfft_e, pb_e)
+    assert len(tv_dets) == 1 and abs(tv_dets[0].freq_hz - 476_143_000.0) < 5_000.0 and tv_dets[0].peak_snr_db > 8.0, tv_dets
+    # Direct negative-SNR guard-band notch gate in Step 1:
+    notch_caps = []
+    for cap in tv_caps:
+        z_mod = np.zeros_like(cap.z_t)
+        pk_mod = np.full_like(cap.peak_snr, -3.0)
+        rf = cap.lo_hz + offsets_e
+        m_notch = np.abs(rf - 482_143_000.0) <= 3_000.0
+        z_mod[m_notch] = 14.0
+        notch_caps.append(
+            scanner.EntropyCapture(
+                lo_hz=cap.lo_hz, slices=cap.slices, dt_slice=cap.dt_slice,
+                h_t=cap.h_t, z_t=z_mod, chan_z_t=z_mod, mean_psd=cap.mean_psd,
+                mean_snr=pk_mod, peak_snr=pk_mod, duty=np.zeros_like(cap.duty),
+            )
+        )
+    n_dets, n_rej = scanner.analyze_entropy_captures(notch_caps, 472_000_000, 484_000_000, fs, nfft_e, pb_e)
+    assert not n_dets and any(r.reason == "guard_band_notch" for r in n_rej), (n_dets, n_rej)
+
+    # Post-scan entropy artifact filter & wideband coalescing:
+    def mk_ed(f_mhz, bw_khz, z=25.0, pk=11.0, hits=2, kind="narrow_mod"):
+        return scanner.EntropyDetection(
+            freq_hz=f_mhz * 1e6, peak_hz=f_mhz * 1e6, bw_hz=bw_khz * 1e3,
+            z_t=z, z_t_max=z, h_t=0.95, chan_z_t=z * 0.6,
+            mean_snr_db=pk - 4.0, peak_snr_db=pk, duty_pct=15.0,
+            dbfs=-70.0, lo_hits=hits, lo_cov=max(2, hits), kind=kind,
+        )
+
+    art_in = [
+        # Real FM + nearby 1-LO burst -> MUST stay separate and survive
+        mk_ed(79.929, 5.4, z=90.0, hits=1, kind="burst_1lo"),
+        mk_ed(80.202, 211.0, z=220.0, pk=20.0, kind="wide_mod"),
+        # raw14 Band-1 PLL1/2 comb (96.5 + n*6.4076 MHz, +-128.2 / +-256.4 kHz) -> receiver_clock
+        mk_ed(96.372, 5.4), mk_ed(96.501, 9.0), mk_ed(96.628, 5.4), mk_ed(96.756, 1.8),
+        mk_ed(109.315, 5.4), mk_ed(115.723, 20.0), mk_ed(115.852, 19.0),
+        # Real Airband / ACARS -> survive
+        mk_ed(122.695, 3.6, z=95.0, hits=1, kind="burst_1lo"),
+        mk_ed(131.451, 7.2, z=300.0, hits=1, kind="burst_1lo"),
+        # On-chip 222 MHz SYSclk + symmetric/ripple sidebands (including 10x128 kHz) -> receiver_clock
+        mk_ed(221.743, 40.0), mk_ed(221.878, 35.0), mk_ed(221.999, 30.0),
+        mk_ed(222.123, 35.0), mk_ed(222.258, 40.0), mk_ed(222.639, 10.0), mk_ed(223.256, 1.8),
+        # Distinct narrowband UHF channels (453 MHz) -> MUST stay separate, NOT coalesced
+        mk_ed(453.446, 3.6), mk_ed(453.497, 7.2), mk_ed(453.647, 7.2), mk_ed(453.747, 5.4),
+        # Unrelated signal 400 kHz below SSC comb -> survive
+        mk_ed(497.500, 5.4, z=40.0),
+        # Periodic 31.3 kHz PC SSC comb (499.5..499.94 MHz) + broadened 499.976 turnaround -> ssc_comb
+        *(mk_ed(499.500 + i * 0.0313, 3.6) for i in range(15)),
+        mk_ed(499.976, 27.0, z=105.0, pk=23.0, kind="modulated"),
+        # Host PC 30 MHz crystal harmonics (+42 ppm) -> clock_harmonic
+        mk_ed(570.024, 3.6), mk_ed(600.025, 3.6), mk_ed(630.027, 5.4), mk_ed(720.031, 5.4),
+        # 4x222 = 888 MHz spurs ON TOP of real LTE Band 19 -> spurs rejected, LTE Band 19 coalesced!
+        mk_ed(887.743, 1.8), mk_ed(888.009, 1.8), mk_ed(888.254, 15.0),
+        mk_ed(888.342, 65.0, kind="wide_mod"), mk_ed(888.432, 60.0, kind="modulated"),
+        mk_ed(888.534, 49.0, kind="modulated"), mk_ed(888.723, 22.0, kind="modulated"),
+        # Real 920 MHz Wi-SUN -> survive
+        mk_ed(926.918, 105.0, z=150.0, kind="wide_mod"),
+        # LTE Band 8 45 kHz CRS pilot cluster (wider 5..14 kHz BW) -> NOT ssc_comb, coalesced to 1 wide_mod
+        mk_ed(945.587, 5.4), mk_ed(945.633, 7.2), mk_ed(945.678, 3.6), mk_ed(945.718, 14.5, kind="modulated"),
+        mk_ed(945.767, 9.0, kind="modulated"), mk_ed(945.813, 7.2), mk_ed(945.855, 7.2),
+        mk_ed(945.901, 5.4), mk_ed(945.945, 10.8, kind="modulated"), mk_ed(945.991, 7.2),
+        # LTE Band 8 fragments (~45..70 kHz irregular spacing, wider BW) -> NOT ssc_comb, coalesced to 1 wide_mod
+        mk_ed(958.520, 14.0, kind="modulated"), mk_ed(958.565, 16.0, kind="modulated"),
+        mk_ed(958.625, 18.0, kind="modulated"), mk_ed(958.695, 15.0, kind="modulated"),
+        mk_ed(958.770, 62.0, kind="wide_mod"), mk_ed(958.880, 90.0, kind="wide_mod"),
+        # Real ADS-B -> survive
+        mk_ed(1090.009, 12.6, z=17.0, hits=1, kind="burst_1lo"),
+    ]
+    art_kept, art_rej = scanner.filter_entropy_artifacts(art_in)
+    art_reasons = {r.reason for r in art_rej}
+    assert {"receiver_clock", "ssc_comb", "clock_harmonic"} <= art_reasons, art_reasons
+    kept_mhz = [round(d.freq_hz / 1e6, 3) for d in art_kept]
+    # All real signals preserved: 79.929, 80.202, 122.695, 131.451, 4x453M, 497.5, LTE B19 (~888.53), 926.918, LTE B8 (945.8, 958.7), 1090.009
+    assert len(art_kept) == 14, (len(art_kept), kept_mhz)
+    assert any(abs(d.freq_hz - 80.202e6) < 2e3 for d in art_kept), kept_mhz
+    assert any(abs(d.freq_hz - 131.451e6) < 2e3 for d in art_kept), kept_mhz
+    assert sum(1 for d in art_kept if 453.4e6 <= d.freq_hz <= 453.8e6) == 4, kept_mhz
+    assert any(abs(d.freq_hz - 497.500e6) < 2e3 for d in art_kept), kept_mhz
+    assert sum(1 for d in art_kept if 888.0e6 <= d.freq_hz <= 889.0e6 and d.kind == "wide_mod") == 1, kept_mhz
+    assert any(abs(d.freq_hz - 926.918e6) < 2e3 for d in art_kept), kept_mhz
+    assert sum(1 for d in art_kept if 945.5e6 <= d.freq_hz <= 946.1e6 and d.kind == "wide_mod") == 1, kept_mhz
+    assert sum(1 for d in art_kept if 958.4e6 <= d.freq_hz <= 959.2e6 and d.kind == "wide_mod") == 1, kept_mhz
+    assert any(abs(d.freq_hz - 1090.009e6) < 2e3 for d in art_kept), kept_mhz
     print("dual-LO scanner planning, spur/ghost/image/harmonic/entropy filtering passed")
 
 
