@@ -331,11 +331,8 @@ def _clean_sweep(endpoint, options):
     yield dict(event="end", clean=True)
 
 
-def measure(endpoint, options):
-    if options.get("op") == "sweep" and options.get("clean"):
-        yield from _clean_sweep(endpoint, options)
-        return
-
+def _resolve_measure_plan(options):
+    """Parse stream/sweep options, switching sel=8 profiles to raw14 in the 83.5-96.5 MHz clock-shift band."""
     factor = 1
     subspan = options.get("subspan", 0)
     if subspan:
@@ -350,6 +347,34 @@ def measure(endpoint, options):
     avg = options.get("average", 4)
     if n not in (1024, 2048, 4096, 8192, 16384) or type(avg) is not int or not 1 <= avg <= 64:
         raise ValueError("invalid FFT size or averaging")
+
+    # Stock sel=8 (180 MHz) spur-avoidance silently shifts SYSclk to ~204 MHz (13.6 Msps) in 84-96 MHz,
+    # causing raw12 DCCM overruns and +13.3% frequency scale error. raw14 (sel=11) explicitly locks 222 MHz.
+    s_lo, s_hi = scan.SEL8_SHIFT_RANGE
+    tuned_lo = wire.corrected(plan.start, plan.ppm)
+    tuned_hi = wire.corrected(plan.stop, plan.ppm)
+    hits_shift = iq.PROFILES[plan.profile].selector == 8 and tuned_lo <= s_hi and tuned_hi >= s_lo
+    if hits_shift:
+        raw14 = iq.PROFILES["raw14"]
+        patched = dict(options, profile="raw14", decim=raw14.decim, shift=4)
+        if plan.op == "sweep":
+            min_banks = math.ceil(n / raw14.words)
+            patched["banks"] = max(plan.banks, min_banks)
+        elif subspan:
+            factor = min(6, max(1, round(float(raw14.rate(raw14.decim)) / subspan)))
+        else:
+            factor = 1
+        options = patched
+        plan = wire.Plan.parse(options)
+    return options, plan, factor, n, avg
+
+
+def measure(endpoint, options):
+    if options.get("op") == "sweep" and options.get("clean"):
+        yield from _clean_sweep(endpoint, options)
+        return
+
+    options, plan, factor, n, avg = _resolve_measure_plan(options)
     clean_live = bool(options.get("clean", False))
     p = iq.PROFILES[plan.profile]
     fs = float(p.rate(plan.decim)) / factor

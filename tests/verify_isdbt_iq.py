@@ -735,6 +735,16 @@ def verify_demodulator():
     p_pass = float(np.mean(np.frombuffer(pcm_pass, "<i2")[1024:].astype(np.float64) ** 2))
     p_rej = float(np.mean(np.frombuffer(pcm_rej, "<i2")[1024:].astype(np.float64) ** 2))
     assert 10.0 * np.log10(max(p_pass, 1e-12) / max(p_rej, 1e-12)) > 25.0
+
+    # specan automatically upgrades sel=8 profiles to raw14 inside the 83.5-96.5 MHz clock-shift zone.
+    _, plan_nhk, fac_nhk, _, _ = analyzer._resolve_measure_plan(dict(op="stream", profile="raw12", hz=89_100_000))
+    assert plan_nhk.profile == "raw14" and plan_nhk.decim == 1 and fac_nhk == 1
+    _, plan_sub, fac_sub, _, _ = analyzer._resolve_measure_plan(dict(op="stream", profile="raw12", subspan=2_400_000, hz=89_100_000))
+    assert plan_sub.profile == "raw14" and fac_sub == 6
+    _, plan_ok, fac_ok, _, _ = analyzer._resolve_measure_plan(dict(op="stream", profile="raw12", hz=81_200_000))
+    assert plan_ok.profile == "raw12" and fac_ok == 1
+    _, plan_sw, _, _, _ = analyzer._resolve_measure_plan(dict(op="sweep", profile="raw12", start_hz=76_000_000, stop_hz=108_000_000, step_hz=4_000_000, banks=32, fft=4096))
+    assert plan_sw.profile == "raw14" and plan_sw.banks >= 27
     print("audio demodulator (WFM/NFM/AM/USB/LSB, squelch, fractional resample) passed")
 
 
