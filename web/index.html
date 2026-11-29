@@ -3,42 +3,56 @@
 <html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>PX-S1UD · スペクトラムアナライザ</title>
 <style>
-:root{color-scheme:dark;--bg:#11171c;--panel:#192128;--line:#35424b;--ink:#e7eef0;--muted:#a1b2bb;--live:#82e3b3;--max:#e7b576;--min:#92bbef}
+:root{color-scheme:dark;--bg:#11171c;--panel:#192128;--line:#35424b;--ink:#e7eef0;--muted:#a1b2bb;--live:#82e3b3;--max:#e7b576;--min:#92bbef;--demod:#60d5f5}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px "IBM Plex Sans",system-ui,sans-serif}
 main{max-width:1560px;margin:auto;padding:24px clamp(14px,3vw,46px)}
 header,.bar,.legend,.fields,.buttons,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 header{justify-content:space-between;margin-bottom:20px}h1{font-size:clamp(21px,2.5vw,33px);letter-spacing:-.045em;font-weight:620;margin:0}h1 small{font:500 13px ui-monospace,monospace;color:var(--muted);letter-spacing:.02em;margin-left:.65em}
-output,.reading{font-family:"IBM Plex Mono",ui-monospace,monospace;font-variant-numeric:tabular-nums}#status{font-size:13px;color:var(--live);max-width:65ch}.bar{justify-content:space-between;border-block:1px solid var(--line);padding:11px 0}
+output,.reading{font-family:"IBM Plex Mono",ui-monospace,monospace;font-variant-numeric:tabular-nums}#status{font-size:13px;color:var(--live);max-width:70ch}.bar{justify-content:space-between;border-block:1px solid var(--line);padding:11px 0}
 button,select,input{background:#202b33;border:1px solid #495962;color:var(--ink);padding:7px 9px;border-radius:4px;font:inherit}
 button{cursor:pointer}button:hover,button:focus-visible,input:focus,select:focus{border-color:var(--live)}button[aria-pressed=true],#start{background:var(--live);border-color:var(--live);color:#11241b}
-.fields{padding:13px 0;align-items:end}.fields label{display:grid;gap:4px;font-size:12px;color:var(--muted)}.fields input,.fields select{font:14px ui-monospace,monospace;color:var(--ink)}
-input[type=number]{width:8em}input.short{width:5.5em}input[type=checkbox]{accent-color:var(--live)}[hidden]{display:none!important}
+#audioToggle[aria-pressed=true]{background:var(--demod);border-color:var(--demod);color:#0b1f27}
+.fields{padding:11px 0;align-items:end}.fields label{display:grid;gap:4px;font-size:12px;color:var(--muted)}.fields input,.fields select{font:14px ui-monospace,monospace;color:var(--ink)}
+.audio-bar{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:10px 14px;margin:6px 0}
+input[type=number]{width:8em}input.short{width:5.5em}input[type=checkbox],input[type=range]{accent-color:var(--live)}#audioBar input[type=range]{width:92px;padding:0;accent-color:var(--demod)}[hidden]{display:none!important}
 .graph{background:var(--panel);border:1px solid var(--line);border-radius:6px;margin:10px 0;overflow:hidden}
 .graph h2{font-size:15px;margin:0;font-weight:550}.graph .row{justify-content:space-between;padding:10px 16px;border-bottom:1px solid var(--line)}
 .legend{font-size:12px;color:var(--muted)}.legend label:first-child{color:var(--live)}.legend label:nth-child(2){color:var(--max)}.legend label:nth-child(3){color:var(--min)}
 canvas{width:100%;display:block}#spectrum{height:clamp(240px,37vh,460px);cursor:crosshair}#waterfall{height:clamp(120px,18vh,210px)}
 .reading{font-size:13px;color:var(--muted)}.bottom{background:var(--panel);padding:10px 16px;border-radius:5px;justify-content:space-between}.hint{font-size:12px;color:var(--muted)}.buttons{gap:6px}.presets{display:flex;gap:5px;flex-wrap:wrap}.presets button{font-size:12px}
+.detections{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:10px 14px;margin:10px 0}.detections-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px;font-size:13px;color:var(--muted)}.det-list{display:flex;flex-wrap:wrap;gap:6px;max-height:150px;overflow:auto}.det-pill{font:12px ui-monospace,monospace;padding:5px 8px;background:#1f2c35;border:1px solid #3c5160;border-radius:4px;color:var(--ink)}.det-pill:hover{border-color:var(--demod);color:var(--demod)}
 @media(max-width:700px){main{padding:14px}.fields,.bar{gap:8px}header{gap:6px}.graph .row{padding:8px}.fields input{max-width:100%}}
 </style>
 <main><header><h1>スペクトラムアナライザ <small>PX-S1UD</small></h1><output id="status" role="status">待機中</output></header>
 <div class="bar"><div class="buttons"><button id="liveMode" aria-pressed="true">リアルタイム</button><button id="sweepMode" aria-pressed="false">広帯域スイープ</button></div>
 <div class="buttons"><button id="start">測定開始</button><button id="stop">停止</button></div></div>
-<div id="liveFields" class="fields"><label>中心周波数 (MHz)<input id="hz" type="number" min="32.05" max="1255.5" step="any" value="435"></label>
+<div id="liveFields" class="fields"><label>中心周波数 (MHz)<input id="hz" type="number" min="32.05" max="1255.5" step="any" value="81.2"></label>
 <label>ステップ幅 (MHz)<input id="increment" class="short" type="number" min=".001" step="any" value="1"></label>
 <div class="buttons"><button id="down">−</button><button id="up">＋</button></div><div class="presets" id="stations"></div></div>
+<section id="audioBar" class="fields audio-bar">
+<button id="audioToggle" aria-pressed="false">音声 OFF</button>
+<label>復調モード<select id="demodMode"><option value="wfm">WFM (FM放送)</option><option value="nfm">NFM (業務・アマチュア)</option><option value="am">AM (航空無線)</option><option value="usb">USB</option><option value="lsb">LSB</option></select></label>
+<label>復調周波数 (MHz)<input id="demodHz" type="number" min="32.05" max="1255.5" step="any" value="80.2"></label>
+<label>帯域幅 (kHz)<input id="demodBw" class="short" type="number" min="0.8" max="240" step="any" value="180"></label>
+<label>スケルチ <output id="squelchVal">OFF</output><input id="squelch" type="range" min="-120" max="-20" step="1" value="-120"></label>
+<label>音量 <output id="volumeVal">70%</output><input id="volume" type="range" min="0" max="100" step="1" value="70"></label>
+<output id="audioMeter" class="reading">待機</output>
+</section>
 <section id="sweepFields" hidden><div class="fields">
-<label>開始 (MHz)<input type="number" id="lo" value="400" step="any"></label><label>終了 (MHz)<input type="number" id="hi" value="450" step="any"></label>
-<label>ステップ (MHz)<input class="short" type="number" id="step" value="4" step="any"></label><label>バンク数 / 点<input class="short" type="number" id="banks" value="64" min="1" max="512"></label><label>繰り返し<input type="checkbox" id="repeat"></label></div>
+<label>開始 (MHz)<input type="number" id="lo" value="76" step="any"></label><label>終了 (MHz)<input type="number" id="hi" value="108" step="any"></label>
+<label id="stepWrap">ステップ (MHz)<input class="short" type="number" id="step" value="4" step="any"></label><label id="banksWrap">バンク数 / 点<input class="short" type="number" id="banks" value="64" min="1" max="512"></label><label>繰り返し<input type="checkbox" id="repeat"></label></div>
 <div class="presets" id="presets"></div></section>
-<div class="fields"><label>プロファイル / 帯域幅<select id="profile"><option value="full12">full12 · 12 bit / 12 Msps</option><option value="raw14">raw14 · 14.8 Msps</option><option value="raw12">raw12 · 12 Msps</option><option value="fir4">fir4 · 6 Msps</option><option>stride</option><optgroup id="subspans" label="狭帯域 FIR"></optgroup></select></label>
+<div class="fields"><label>プロファイル / 帯域幅<select id="profile"><option value="raw12" selected>raw12 · 12 Msps</option><option value="raw14">raw14 · 14.8 Msps</option><option value="full12">full12 · 12 bit / 12 Msps</option><option value="fir4">fir4 · 6 Msps</option><option>stride</option><optgroup id="subspans" label="狭帯域 FIR"></optgroup></select></label>
 <label>間引き<select id="decim" disabled><option>1</option><option selected>2</option><option>3</option><option>4</option></select></label>
 <label>シフト<select id="shift" disabled><option>0</option><option>1</option><option selected>2</option><option>3</option><option>4</option></select></label>
-<label>FFT 点数<select id="fft"><option>1024</option><option>2048</option><option selected>4096</option><option>8192</option></select></label>
+<label>FFT 点数<select id="fft"><option>1024</option><option>2048</option><option selected>4096</option><option>8192</option><option>16384</option></select></label>
 <label>平均回数<input class="short" id="avg" type="number" value="4" min="1" max="64"></label>
-<label>IF 帯域補正<input type="checkbox" id="corr"></label>
+<label>IF 帯域補正<input type="checkbox" id="corr" checked></label>
+<label title="デュアルLO最小包絡線とCW/高調波除去でノイズ・ゴースト・スプリアスを除外">クリーン表示<input type="checkbox" id="clean" checked></label>
 <label>基準 (dBFS/Hz)<input class="short" id="ref" type="number" value="-60"></label>
 <label>レンジ (dB)<input class="short" id="range" type="number" min="1" max="200" value="80"></label><button id="auto">自動スケール</button><button id="peak">ピーク検索</button></div>
 <section class="graph"><div class="row"><h2>電力スペクトル密度</h2><div class="legend"><label><input type="checkbox" id="showLive" checked> Live</label><label><input type="checkbox" id="showMax"> Max Hold</label><label><input type="checkbox" id="showMin"> Min Hold</label><button id="clear">Hold クリア</button></div></div>
 <canvas id="spectrum" aria-label="周波数スペクトラム"></canvas><div class="row"><h2>ウォーターフォール</h2><span class="hint">上が最新</span></div><canvas id="waterfall"></canvas></section>
-<div class="row bottom"><output id="markers">A —　 B —</output><label class="hint" id="pickMode" hidden>スイープ波形クリック時 <select id="action"><option value="zoom">リアルタイム表示へ移動</option><option value="mark">マーカを配置</option></select></label><span class="hint" id="gaps">クリック: マーカ配置 / Shift+クリック・ダブルクリック: 中心周波数を移動</span></div>
+<section id="detectionsBox" class="detections" hidden><div class="detections-head"><strong id="detSummary">検出された実波</strong><span class="hint">クリックでリアルタイム＋音声復調へ移動</span></div><div id="detList" class="det-list"></div></section>
+<div class="row bottom"><output id="markers">A —　 B —</output><label class="hint" id="pickMode" hidden>スイープ波形クリック時 <select id="action"><option value="zoom">リアルタイム表示へ移動</option><option value="mark">マーカを配置</option></select></label><span class="hint" id="gaps">クリック: マーカ配置（音声ON時は復調周波数移動） / Shift+クリック・ダブルクリック: 中心周波数を移動</span></div>
 </main><script src="/analyzer.js"></script></html>

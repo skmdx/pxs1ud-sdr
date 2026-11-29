@@ -58,6 +58,16 @@ class Rejected:
     detail: str = ""
 
 
+@dataclass(frozen=True)
+class GridAnalysis:
+    freqs: np.ndarray
+    clean_dbfs: np.ndarray
+    floor_dbfs: np.ndarray
+    dual: np.ndarray
+    detections: list[Detection]
+    rejected: list[Rejected]
+
+
 def parse_freq(text):
     m = FREQ_RE.match(text)
     if not m:
@@ -341,7 +351,68 @@ def _coalesce_detections(detections, max_gap_hz):
     return merged
 
 
-def analyze_captures(
+def suppress_rejected_bins(freqs, clean_dbfs, floor_dbfs, rejected, pad_hz=2_500.0):
+    """Replace bins belonging to rejected RF-fixed artifacts with the local noise floor."""
+    out = clean_dbfs.copy()
+    for rej in rejected:
+        if rej.reason not in ("clock_spur", "cw_spur", "spur_sideband", "rf_harmonic"):
+            continue
+        half = 0.5 * rej.bw_hz + pad_hz
+        m = np.abs(freqs - rej.freq_hz) <= half
+        if np.any(m):
+            out[m] = floor_dbfs[m]
+    return out
+
+
+def clean_live_psd(psd, t_cv, freqs, *, threshold_db=6.0):
+    """Suppress center DC spike and unmodulated CW/clock spurs on a single live PSD frame."""
+    n = len(psd)
+    db = specan.dbfs(psd).astype(np.float64, copy=True)
+    # Remove baseband DC leak (+-2 bins around center) by bridging neighboring bins.
+    mid = n // 2
+    if 3 <= mid < n - 3:
+        lo_v = float(np.median(db[mid - 5 : mid - 2]))
+        hi_v = float(np.median(db[mid + 3 : mid + 6]))
+        db[mid - 2 : mid + 3] = np.linspace(lo_v, hi_v, 5)
+
+    df = float(freqs[1] - freqs[0]) if n > 1 else 1.0
+    q02 = float(np.percentile(db, 2))
+    quiet = db[db <= q02 + 3.5]
+    floor = float(np.median(quiet)) if len(quiet) >= 32 else q02 + 1.4
+    snr = db - floor
+    half_20k = max(4, int(round(20_000.0 / max(df, 1.0))))
+    for i0, i1 in _merge_runs(np.flatnonzero(snr >= threshold_db), max(1, int(round(8_000.0 / max(df, 1.0))))):
+        seg = snr[i0 : i1 + 1]
+        pk = i0 + int(np.argmax(seg))
+        pk_snr = float(snr[pk])
+        cut10 = max(threshold_db, pk_snr - 10.0)
+        hi10 = np.flatnonzero(seg >= cut10)
+        bw_10 = float((hi10[-1] - hi10[0] + 1) * df) if len(hi10) else df
+        if bw_10 > 3.5 * df:
+            continue
+        w0, w1 = max(0, pk - half_20k), min(n, pk + half_20k + 1)
+        ws = snr[w0:w1]
+        wex = np.where(ws >= 3.8, np.maximum(10.0 ** (ws / 10.0) - 1.0, 0.0), 0.0)
+        c0, c1 = max(0, pk - 1 - w0), min(len(wex), pk + 2 - w0)
+        conc3 = float(wex[c0:c1].sum() / max(float(wex.sum()), 1e-12))
+        rho = 10.0 ** (pk_snr / 10.0)
+        cv_cw = math.sqrt(2.0 * rho + 1.0) / (rho + 1.0)
+        cv_pk = float(t_cv[pk])
+        on_grid = _is_clock_grid(float(freqs[pk]))
+        is_spur = (
+            (on_grid and conc3 >= 0.70 and cv_pk <= max(0.55, 1.85 * cv_cw))
+            or (conc3 >= 0.70 and cv_pk <= max(0.35, 1.45 * cv_cw))
+        )
+        if is_spur:
+            s0, s1 = max(0, i0 - 1), min(n, i1 + 2)
+            # Bridge cleanly across the suppressed spur using immediate neighbors.
+            left_v = float(db[max(0, s0 - 1)])
+            right_v = float(db[min(n - 1, s1)])
+            db[s0:s1] = np.linspace(left_v, right_v, s1 - s0)
+    return db
+
+
+def analyze_grid(
     captures,
     start_hz,
     stop_hz,
@@ -355,7 +426,7 @@ def analyze_captures(
     keep_cw=False,
     bank_rate_hz=0.0,
 ):
-    """Aggregate Dual-LO captures and mechanically reject noise, LO ghosts, CW spurs and harmonics."""
+    """Aggregate Dual-LO captures, returning both cleaned spectrum grid and detections."""
     if not captures:
         raise ValueError("no captures to analyze")
     quantum_hz, quantum_bins = grid_quantum(fs, nfft)
@@ -598,7 +669,57 @@ def analyze_captures(
         )
 
     rejected.sort(key=lambda r: r.freq_hz)
-    return kept, rejected
+
+    # Build smooth AGC-leveled clean spectrum in dBFS/Hz with RF-fixed spurs/harmonics flattened.
+    floor_dbfs = np.full(n_grid, np.nan, dtype=np.float64)
+    for b in range(len(HW_BAND_EDGES) + 1):
+        lo_e = 0 if b == 0 else HW_BAND_EDGES[b - 1]
+        hi_e = HW_BAND_EDGES[b] if b < len(HW_BAND_EDGES) else wire.FREQ_MAX + 1
+        m_b = dual & (freqs >= lo_e) & (freqs < hi_e)
+        if np.any(m_b) and b in band_ref:
+            floor_dbfs[m_b] = band_ref[b] + 1.4
+    clean_dbfs = np.where(dual, floor_dbfs + snr_min, np.nan)
+    clean_dbfs = suppress_rejected_bins(freqs, clean_dbfs, floor_dbfs, rejected)
+
+    return GridAnalysis(
+        freqs=freqs,
+        clean_dbfs=clean_dbfs,
+        floor_dbfs=floor_dbfs,
+        dual=dual,
+        detections=kept,
+        rejected=rejected,
+    )
+
+
+def analyze_captures(
+    captures,
+    start_hz,
+    stop_hz,
+    fs,
+    nfft,
+    passband_hz,
+    *,
+    dc_mask_hz=DC_MASK_HZ,
+    threshold_db=6.0,
+    merge_gap_hz=60_000.0,
+    keep_cw=False,
+    bank_rate_hz=0.0,
+):
+    """Aggregate Dual-LO captures and mechanically reject noise, LO ghosts, CW spurs and harmonics."""
+    res = analyze_grid(
+        captures,
+        start_hz,
+        stop_hz,
+        fs,
+        nfft,
+        passband_hz,
+        dc_mask_hz=dc_mask_hz,
+        threshold_db=threshold_db,
+        merge_gap_hz=merge_gap_hz,
+        keep_cw=keep_cw,
+        bank_rate_hz=bank_rate_hz,
+    )
+    return res.detections, res.rejected
 
 
 def _open_receiver(endpoint, retries=5):

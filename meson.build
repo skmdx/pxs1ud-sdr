@@ -145,6 +145,7 @@ if specan_enabled
   subdir('web')
   build_deps += web_assets
   py_sources += [
+    'pxs1ud_sdr/demod.py',
     'pxs1ud_sdr/scan.py',
     'pxs1ud_sdr/specan.py',
   ]

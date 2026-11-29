@@ -1,16 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
-"""Serve the local PX-S1UD spectrum analyzer using NumPy and the native receiver."""
+"""Serve the local PX-S1UD spectrum analyzer with clean Dual-LO sweep and live audio demodulation."""
 
 import argparse
+import base64
 from collections import deque
 from contextlib import ExitStack
+from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import threading
 import time
 
 import numpy as np
-from . import data_path, iq, wire
+from . import data_path, demod, iq, scan, wire
 
 
 # Measured input-tap gain relative to the central passband, interpolated in dB.
@@ -81,6 +84,25 @@ IF_RESPONSE = {
     ),
 }
 
+_SESSIONS_LOCK = threading.Lock()
+_SESSIONS = {}
+
+
+class _DemodSession:
+    def __init__(self, config):
+        self._lock = threading.Lock()
+        self._config = config
+        self._version = 0
+
+    def update(self, config):
+        with self._lock:
+            self._config = config
+            self._version += 1
+
+    def snapshot(self):
+        with self._lock:
+            return self._config, self._version
+
 
 class Spectrum:
     def __init__(self, n, fs, profile, correct):
@@ -115,11 +137,205 @@ class Stitch:
         return [round(float(y), 2) if count else None for y, count in zip(dbfs(v), self.weight)]
 
 
+class PeakBinGrid:
+    """Project fine cleaned spectra onto display pixels using max-dB so narrow signals stay crisp."""
+
+    def __init__(self, start, end, bins):
+        self.edges = np.linspace(start, end, bins + 1)
+        self.bins = bins
+        self.lo = (self.edges[0] + self.edges[1]) / 2.0
+        self.df = self.edges[1] - self.edges[0]
+        self.values = np.full(bins, -np.inf, dtype=np.float64)
+
+    def add_db(self, freqs, db_vals):
+        valid = np.isfinite(db_vals) & (freqs >= self.edges[0]) & (freqs <= self.edges[-1])
+        if not np.any(valid):
+            return
+        idx = np.searchsorted(self.edges, freqs[valid], side="right") - 1
+        idx = np.clip(idx, 0, self.bins - 1)
+        np.maximum.at(self.values, idx, db_vals[valid])
+
+    def levels(self):
+        return [round(float(v), 2) if math.isfinite(v) else None for v in self.values]
+
+
 def dbfs(power):
     return 10 * np.log10(np.maximum(power, 1e-24))
 
 
+def _clean_sweep(endpoint, options):
+    start_hz = options.get("start_hz")
+    stop_hz = options.get("stop_hz")
+    if type(start_hz) is not int or type(stop_hz) is not int:
+        raise ValueError("expected integer start_hz and stop_hz")
+    if not (wire.FREQ_MIN <= start_hz < stop_hz <= wire.FREQ_MAX):
+        raise ValueError("invalid clean sweep frequency range")
+    profile = options.get("profile", "auto")
+    if profile not in ("auto", *scan.PROFILE_PASSBAND_HZ):
+        profile = "auto"
+    raw_nfft = options.get("fft", 8192)
+    nfft = raw_nfft if raw_nfft in (4096, 8192, 16384) else 8192
+    threshold_db = float(options.get("threshold_db", 6.0))
+    keep_cw = bool(options.get("keep_cw", False))
+    dwell_s = float(options.get("dwell_s", 0.025))
+    if not 0.005 <= dwell_s <= 2.0:
+        raise ValueError("invalid dwell_s")
+
+    segments = scan.split_profile_ranges(start_hz, stop_hz, profile)
+    if not segments:
+        raise ValueError("frequency range lies entirely inside VCO gap")
+
+    bins = min(2048, max(64, int((stop_hz - start_hz) // 1_500)))
+    preview = Stitch(start_hz, stop_hz, bins)
+    yield dict(event="gaps", ranges=wire.GAPS)
+
+    seg_results = []
+    all_dets = []
+    all_rej = []
+    req_id = 0
+    for seg_lo, seg_hi, seg_prof in segments:
+        p = iq.PROFILES[seg_prof]
+        fs = float(p.rate(p.decim or 2))
+        banks = max(
+            math.ceil(nfft * (p.decim or 2) / p.words),
+            math.ceil(dwell_s * fs * (p.decim or 2) / p.words),
+        )
+        pb = scan.PROFILE_PASSBAND_HZ[seg_prof]
+        centers = scan.plan_centers(seg_lo, seg_hi, fs, nfft, pb, profile=seg_prof)
+        offsets, win, scale = scan.if_scale(nfft, fs, seg_prof)
+        dec = iq.IQDecimator(1)
+        caps = []
+
+        sock, reader = scan._open_receiver(endpoint)
+        try:
+            for hz in centers:
+                req_id += 1
+                for attempt in range(3):
+                    req = dict(
+                        op="sweep",
+                        id=req_id * 10 + attempt,
+                        profile=seg_prof,
+                        decim=p.decim or 2,
+                        shift=4,
+                        banks=banks,
+                        start_hz=int(hz),
+                        stop_hz=int(hz),
+                        step_hz=1_000_000,
+                    )
+                    buf = bytearray()
+                    fmt = iq.wire_format(seg_prof, 4)
+                    unlocked = False
+                    transient = None
+                    try:
+                        sock.sendall(wire.line(req))
+                        for msg in iter(lambda: wire.record(reader), None):
+                            ev = msg["event"]
+                            if ev == "start":
+                                fmt = msg["format"]
+                                buf.clear()
+                                yield dict(msg, span_hz=fs, clean=True)
+                            elif ev == "data":
+                                buf.extend(dec.complex_float(msg["data"], fmt))
+                            elif ev == "skip":
+                                unlocked = True
+                                yield msg
+                            elif ev == "terminal":
+                                yield msg
+                            elif ev == "end":
+                                break
+                            elif ev == "error":
+                                reason = str(msg.get("reason", msg))
+                                if "overrun" in reason and attempt < 2:
+                                    transient = reason
+                                    break
+                                raise RuntimeError(reason)
+                            elif ev == "busy":
+                                transient = "busy"
+                                break
+                    except EOFError as exc:
+                        if attempt < 2:
+                            transient = str(exc)
+                        else:
+                            raise
+                    if transient is not None:
+                        reader.close()
+                        sock.close()
+                        time.sleep(0.25)
+                        sock, reader = scan._open_receiver(endpoint)
+                        continue
+                    if not unlocked and buf:
+                        z = np.frombuffer(bytes(buf), dtype=np.complex64)
+                        if len(z) >= nfft:
+                            psd, cv = scan.welch_stats(z, nfft, win, scale)
+                            caps.append(scan.Capture(lo_hz=int(hz), psd=psd, t_cv=cv))
+                            # Incremental preview while sweeping.
+                            preview.add(hz, offsets, psd, fs)
+                            yield dict(
+                                event="spectrum",
+                                lo=(preview.edges[0] + preview.edges[1]) / 2,
+                                df=preview.edges[1] - preview.edges[0],
+                                db=preview.levels(),
+                                hz=hz,
+                                provisional=True,
+                            )
+                    break
+        finally:
+            reader.close()
+            sock.close()
+
+        if caps:
+            grid = scan.analyze_grid(
+                caps,
+                seg_lo,
+                seg_hi,
+                fs,
+                nfft,
+                pb,
+                threshold_db=threshold_db,
+                keep_cw=keep_cw,
+                bank_rate_hz=fs * (p.decim or 2) / p.words,
+            )
+            seg_results.append(grid)
+            all_dets.extend(grid.detections)
+            all_rej.extend(grid.rejected)
+
+    # Cross-segment true RF harmonic check across the full scanned span.
+    all_dets, cross_harm = scan.filter_rf_harmonics(all_dets)
+    all_rej.extend(cross_harm)
+
+    final_grid = PeakBinGrid(start_hz, stop_hz, bins)
+    for grid in seg_results:
+        cleaned = (
+            scan.suppress_rejected_bins(grid.freqs, grid.clean_dbfs, grid.floor_dbfs, cross_harm)
+            if cross_harm
+            else grid.clean_dbfs
+        )
+        final_grid.add_db(grid.freqs, cleaned)
+
+    yield dict(
+        event="spectrum",
+        lo=final_grid.lo,
+        df=final_grid.df,
+        db=final_grid.levels(),
+        clean=True,
+    )
+    rej_counts = {}
+    for r in all_rej:
+        rej_counts[r.reason] = rej_counts.get(r.reason, 0) + 1
+    yield dict(
+        event="detections",
+        signals=[asdict(d) for d in sorted(all_dets, key=lambda d: d.freq_hz)],
+        rejected_total=len(all_rej),
+        rejected_counts=rej_counts,
+    )
+    yield dict(event="end", clean=True)
+
+
 def measure(endpoint, options):
+    if options.get("op") == "sweep" and options.get("clean"):
+        yield from _clean_sweep(endpoint, options)
+        return
+
     factor = 1
     subspan = options.get("subspan", 0)
     if subspan:
@@ -132,8 +348,9 @@ def measure(endpoint, options):
     plan = wire.Plan.parse(options)
     n = options.get("fft", 4096)
     avg = options.get("average", 4)
-    if n not in (1024, 2048, 4096, 8192) or type(avg) is not int or not 1 <= avg <= 64:
+    if n not in (1024, 2048, 4096, 8192, 16384) or type(avg) is not int or not 1 <= avg <= 64:
         raise ValueError("invalid FFT size or averaging")
+    clean_live = bool(options.get("clean", False))
     p = iq.PROFILES[plan.profile]
     fs = float(p.rate(plan.decim)) / factor
     sweep = plan.op == "sweep"
@@ -141,72 +358,158 @@ def measure(endpoint, options):
         plan.start == plan.stop or plan.banks > 512 or plan.banks * p.words // plan.decim < n
     ):
         raise ValueError("sweep needs a span and enough samples for one FFT (maximum 512 banks)")
+
+    session_id = options.get("session")
+    if session_id is not None and (not isinstance(session_id, str) or not 1 <= len(session_id) <= 64):
+        raise ValueError("invalid session id")
+    demod_cfg = (
+        demod.DemodConfig.parse(options["demod"])
+        if (not sweep and "demod" in options and options["demod"] is not None)
+        else demod.DemodConfig(enabled=False)
+    )
+    demod_ctrl = _DemodSession(demod_cfg) if not sweep else None
+
     stitch = (
         Stitch(plan.start, plan.stop, min(2048, max(2, int((plan.stop - plan.start) * n / fs))))
         if sweep
         else None
     )
-    periodogram = Spectrum(n, fs, plan.profile, options.get("if_correction", False))
-    with wire.connect(endpoint) as sock, sock.makefile("rb") as reader:
-        greeting = wire.record(reader)
-        if greeting["event"] == "busy":
-            yield greeting
-            return
-        if greeting["event"] != "ready":
-            raise ValueError("invalid receiver greeting")
-        sock.sendall(wire.line(options))
-        if sweep:
-            yield dict(event="gaps", ranges=wire.GAPS)
-        buf = bytearray()
-        last = 0.0
-        powers = deque(maxlen=avg)
-        converter = iq.IQDecimator(factor)
-        hz, fmt = plan.start, iq.wire_format(plan.profile, plan.shift)
-        for msg in iter(lambda: wire.record(reader), None):
-            e = msg["event"]
-            if e == "start":
-                hz = msg["hz"]
-                fmt = msg["format"]
-                buf.clear()
-                yield dict(msg, span_hz=fs)
-            elif e == "data":
-                # Keep the FIR delay line continuous between displayed FFTs.
-                samples = converter.complex_float(msg["data"], fmt) if factor > 1 else None
-                if sweep or time.monotonic() - last >= 0.09:
-                    buf.extend(
-                        samples if samples is not None else converter.complex_float(msg["data"], fmt)
+    periodogram = Spectrum(n, fs, plan.profile, options.get("if_correction", False) or clean_live)
+
+    if session_id and demod_ctrl is not None:
+        with _SESSIONS_LOCK:
+            _SESSIONS[session_id] = demod_ctrl
+
+    try:
+        with wire.connect(endpoint) as sock, sock.makefile("rb") as reader:
+            greeting = wire.record(reader)
+            if greeting["event"] == "busy":
+                yield greeting
+                return
+            if greeting["event"] != "ready":
+                raise ValueError("invalid receiver greeting")
+            # Send only the native wire fields so receiver protocol stays strict.
+            wire_opts = {
+                k: options[k]
+                for k in ("op", "id", "profile", "decim", "shift", "banks", "ppm", "hz", "start_hz", "stop_hz", "step_hz")
+                if k in options
+            }
+            sock.sendall(wire.line(wire_opts))
+            if sweep:
+                yield dict(event="gaps", ranges=wire.GAPS)
+            buf = bytearray()
+            pcm_buf = bytearray()
+            last = 0.0
+            powers = deque(maxlen=avg)
+            cv_ring = deque(maxlen=max(avg, 8))
+            converter = iq.IQDecimator(factor)
+            hz, fmt = plan.start, iq.wire_format(plan.profile, plan.shift)
+            demodder = None
+            seen_ver = -1
+            last_level = -120.0
+            last_open = False
+            for msg in iter(lambda: wire.record(reader), None):
+                e = msg["event"]
+                if e == "start":
+                    hz = msg["hz"]
+                    fmt = msg["format"]
+                    buf.clear()
+                    pcm_buf.clear()
+                    if demod_ctrl is not None:
+                        cfg, seen_ver = demod_ctrl.snapshot()
+                        demodder = demod.Demodulator(fs, hz, cfg)
+                    yield dict(msg, span_hz=fs)
+                elif e == "data":
+                    audio_on = False
+                    if demod_ctrl is not None and demodder is not None:
+                        cfg, ver = demod_ctrl.snapshot()
+                        if ver != seen_ver:
+                            demodder.reconfigure(cfg, lo_hz=hz)
+                            seen_ver = ver
+                            pcm_buf.clear()
+                        audio_on = cfg.enabled
+                    # Keep the FIR delay line continuous when decimating or demodulating audio.
+                    samples = (
+                        converter.complex_float(msg["data"], fmt)
+                        if (factor > 1 or audio_on)
+                        else None
                     )
-                if not sweep and len(buf) >= n * 8:
-                    powers.append(periodogram.power(np.frombuffer(buf, np.complex64)))
+                    if audio_on and demodder is not None and samples is not None:
+                        pcm, last_level, last_open = demodder.process(np.frombuffer(samples, np.complex64))
+                        if pcm:
+                            pcm_buf.extend(pcm)
+                            if len(pcm_buf) >= 4096:
+                                yield dict(
+                                    event="audio",
+                                    rate=demod.AUDIO_RATE,
+                                    pcm=base64.b64encode(bytes(pcm_buf)).decode("ascii"),
+                                    level_db=last_level,
+                                    open=last_open,
+                                )
+                                pcm_buf.clear()
+                    if sweep or time.monotonic() - last >= 0.09:
+                        buf.extend(
+                            samples if samples is not None else converter.complex_float(msg["data"], fmt)
+                        )
+                    if not sweep and len(buf) >= n * 8:
+                        pwr = periodogram.power(np.frombuffer(buf, np.complex64))
+                        powers.append(pwr)
+                        cv_ring.append(pwr)
+                        mean_p = np.mean(powers, axis=0)
+                        if clean_live:
+                            t_cv = (
+                                np.std(cv_ring, axis=0) / np.maximum(np.mean(cv_ring, axis=0), 1e-30)
+                                if len(cv_ring) >= 3
+                                else np.ones(n, dtype=np.float64)
+                            )
+                            db_out = scan.clean_live_psd(mean_p, t_cv, hz + periodogram.freq)
+                        else:
+                            db_out = dbfs(mean_p)
+                        yield dict(
+                            event="spectrum",
+                            lo=hz + periodogram.freq[0],
+                            df=fs / n,
+                            db=np.round(db_out, 2).tolist(),
+                        )
+                        buf.clear()
+                        last = time.monotonic()
+                elif e == "terminal" and stitch is not None:
+                    power = periodogram.power(np.frombuffer(buf, np.complex64))
+                    stitch.add(hz, periodogram.freq, power, fs)
                     yield dict(
                         event="spectrum",
-                        lo=hz + periodogram.freq[0],
-                        df=fs / n,
-                        db=dbfs(np.mean(powers, axis=0)).round(2).tolist(),
+                        lo=(stitch.edges[0] + stitch.edges[1]) / 2,
+                        df=stitch.edges[1] - stitch.edges[0],
+                        db=stitch.levels(),
+                        hz=hz,
                     )
-                    buf.clear()
-                    last = time.monotonic()
-            elif e == "terminal" and stitch is not None:
-                power = periodogram.power(np.frombuffer(buf, np.complex64))
-                stitch.add(hz, periodogram.freq, power, fs)
-                yield dict(
-                    event="spectrum",
-                    lo=(stitch.edges[0] + stitch.edges[1]) / 2,
-                    df=stitch.edges[1] - stitch.edges[0],
-                    db=stitch.levels(),
-                    hz=hz,
-                )
-                yield msg
-            else:
-                yield msg
-                if e in ("busy", "end", "error"):
-                    return
+                    yield msg
+                else:
+                    yield msg
+                    if e in ("busy", "end", "error"):
+                        return
+    finally:
+        if session_id:
+            with _SESSIONS_LOCK:
+                if _SESSIONS.get(session_id) is demod_ctrl:
+                    _SESSIONS.pop(session_id, None)
 
 
 def handler(endpoint):
     root = data_path("web")
 
     class Analyzer(BaseHTTPRequestHandler):
+        def _read_json(self):
+            if self.headers.get_content_type() != "application/json":
+                raise ValueError("expected application/json")
+            n = int(self.headers.get("Content-Length", 0))
+            if not 0 < n <= wire.MAX_LINE:
+                raise ValueError("invalid request length")
+            obj = json.loads(self.rfile.read(n))
+            if not isinstance(obj, dict):
+                raise ValueError("expected object")
+            return obj
+
         def do_GET(self):
             files = {
                 "/": ("index.html", "text/html"),
@@ -224,16 +527,35 @@ def handler(endpoint):
             self.wfile.write(data)
 
         def do_POST(self):
-            if self.path != "/measure" or self.headers.get_content_type() != "application/json":
+            if self.path == "/demod":
+                try:
+                    body = self._read_json()
+                    sid = body.get("session")
+                    if not isinstance(sid, str) or not sid:
+                        raise ValueError("missing session")
+                    cfg = demod.DemodConfig.parse(body)
+                except ValueError:
+                    self.send_error(400)
+                    return
+                with _SESSIONS_LOCK:
+                    ctrl = _SESSIONS.get(sid)
+                if ctrl is None:
+                    self.send_error(404)
+                    return
+                ctrl.update(cfg)
+                payload = wire.line(dict(ok=True, mode=cfg.mode, freq_hz=cfg.freq_hz, enabled=cfg.enabled))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            if self.path != "/measure":
                 self.send_error(400)
                 return
             try:
-                n = int(self.headers.get("Content-Length", 0))
-                if not 0 < n <= wire.MAX_LINE:
-                    raise ValueError("invalid request length")
-                options = json.loads(self.rfile.read(n))
-                if not isinstance(options, dict):
-                    raise ValueError("expected object")
+                options = self._read_json()
             except ValueError:
                 self.send_error(400)
                 return
@@ -246,7 +568,7 @@ def handler(endpoint):
                     self.wfile.write(wire.line(msg))
             except (BrokenPipeError, ConnectionResetError):
                 pass
-            except (ValueError, TypeError, OSError, EOFError, KeyError) as error:
+            except (ValueError, TypeError, OSError, EOFError, KeyError, RuntimeError) as error:
                 try:
                     self.wfile.write(wire.line(dict(event="error", reason=str(error))))
                 except OSError:

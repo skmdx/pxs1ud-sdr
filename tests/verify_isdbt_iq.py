@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from overlay.arc_overlay import assemble_overlay
-from pxs1ud_sdr import data_path, iq, probe, rtl_tcp, scan as scanner, specan as analyzer, wire
+from pxs1ud_sdr import data_path, demod, iq, probe, rtl_tcp, scan as scanner, specan as analyzer, wire
 
 DMA, MUX, TAP = 0x856000, 0x840280, 0x8403b0
 SAMPLES = 0xe51000
@@ -221,6 +221,7 @@ def host(work, isdbc_exe):
     verify_rtl_protocol()
     verify_spectrum_analyzer(work)
     verify_scanner()
+    verify_demodulator()
     verify_qam(work, isdbc_exe)
     print("host: I/Q formats, frame validation, warm reload and synthetic QAM to TS passed")
 
@@ -646,7 +647,95 @@ def verify_scanner():
     kept, harm = scanner.filter_rf_harmonics([fm, h2, nar, tv])
     assert [round(d.freq_hz / 1e6, 1) for d in kept] == [80.2, 157.7, 473.1]
     assert len(harm) == 1 and harm[0].reason == "rf_harmonic" and abs(harm[0].freq_hz - 160_400_000.0) < 1
+
+    # Grid clean_dbfs flattens DC, LO ghosts and clock/CW spurs while preserving real signals.
+    grid = scanner.analyze_grid(captures, 128_000_000, 138_000_000, fs, nfft, pb, bank_rate_hz=94_872.0)
+    m_real = grid.dual & (np.abs(grid.freqs - 133_500_000.0) <= 50_000.0)
+    m_spur = grid.dual & (np.abs(grid.freqs - 132_000_000.0) <= 2_000.0)
+    m_bg = grid.dual & (np.abs(grid.freqs - 130_000_000.0) <= 100_000.0)
+    bg_med = float(np.median(grid.clean_dbfs[m_bg]))
+    assert float(np.max(grid.clean_dbfs[m_real]) - bg_med) > 20.0
+    assert float(np.max(grid.clean_dbfs[m_spur]) - bg_med) < 2.0
+
+    # Live PSD cleaner suppresses center DC spike and narrow CW spur while keeping modulated signal.
+    n_live = 4096
+    f_live = 132_000_000.0 + np.fft.fftshift(np.fft.fftfreq(n_live, 1.0 / fs))
+    p_live = np.full(n_live, 1e-8, dtype=np.float64)
+    cv_live = np.full(n_live, 0.95, dtype=np.float64)
+    p_live[n_live // 2] = 1e-5  # DC spike (+30 dB)
+    spur_k = int(np.argmin(np.abs(f_live - 133_000_000.0)))
+    p_live[spur_k] = 3e-6  # +25 dB clock spur
+    cv_live[spur_k] = 0.08
+    m_mod = np.abs(f_live - 131_200_000.0) <= 25_000.0
+    p_live[m_mod] = 1e-6  # +20 dB modulated signal
+    cleaned_live = scanner.clean_live_psd(p_live, cv_live, f_live)
+    assert cleaned_live[n_live // 2] < -78.0 and cleaned_live[spur_k] < -78.0
+    assert float(cleaned_live[m_mod].max()) > -62.0
     print("dual-LO scanner planning, spur/ghost/image/harmonic filtering passed")
+
+
+def verify_demodulator():
+    def tone_snr_db(pcm_bytes, target_hz, fs_au=demod.AUDIO_RATE):
+        x = np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float64) / 32768.0
+        x = x[len(x) // 4 :]  # skip initial filter transient
+        win = np.hanning(len(x))
+        sp = np.abs(np.fft.rfft((x - x.mean()) * win)) ** 2
+        fr = np.fft.rfftfreq(len(x), 1.0 / fs_au)
+        pk = float(sp[(fr >= target_hz - 80) & (fr <= target_hz + 80)].max())
+        bg = float(np.median(sp[(fr >= 400) & (fr <= 4000) & (np.abs(fr - target_hz) > 250)]))
+        return 10.0 * np.log10(max(pk, 1e-24) / max(bg, 1e-24))
+
+    # 1. WFM at both integer-decim 12.0 Msps and fractional-resamp 14.8 Msps.
+    for fs_in in (12_000_000.0, 14_800_000.0):
+        n = int(0.08 * fs_in)
+        t = np.arange(n, dtype=np.float64) / fs_in
+        f_off = -1_000_000.0
+        # 1 kHz audio tone with +-50 kHz FM deviation
+        phi = 2.0 * np.pi * f_off * t + (50_000.0 / 1_000.0) * np.sin(2.0 * np.pi * 1_000.0 * t)
+        z = (0.3 * np.exp(1j * phi)).astype(np.complex64)
+        cfg = demod.DemodConfig.parse(dict(enabled=True, mode="wfm", freq_hz=80_200_000))
+        d = demod.Demodulator(fs_in, 81_200_000, cfg)
+        pcm = b"".join(d.process(chunk)[0] for chunk in np.array_split(z, 6))
+        snr = tone_snr_db(pcm, 1_000.0)
+        assert snr > 35.0, (fs_in, snr)
+
+    # 2. NFM (1 kHz tone, +-3 kHz dev @ 6 Msps).
+    fs_in = 6_000_000.0
+    n = int(0.10 * fs_in)
+    t = np.arange(n, dtype=np.float64) / fs_in
+    phi = 2.0 * np.pi * 400_000.0 * t + (3_000.0 / 1_000.0) * np.sin(2.0 * np.pi * 1_000.0 * t)
+    z = (0.2 * np.exp(1j * phi)).astype(np.complex64)
+    cfg = demod.DemodConfig.parse(dict(enabled=True, mode="nfm", freq_hz=433_400_000))
+    d = demod.Demodulator(fs_in, 433_000_000, cfg)
+    pcm, lvl, opened = d.process(z)
+    assert opened and lvl > -30.0 and tone_snr_db(pcm, 1_000.0) > 30.0
+
+    # 3. AM (1 kHz tone, 70% mod depth @ 2.4 Msps) + squelch gate check.
+    fs_in = 2_400_000.0
+    n = int(0.12 * fs_in)
+    t = np.arange(n, dtype=np.float64) / fs_in
+    env = 0.1 * (1.0 + 0.7 * np.sin(2.0 * np.pi * 1_000.0 * t))
+    z = (env * np.exp(2j * np.pi * (-500_000.0) * t)).astype(np.complex64)
+    cfg = demod.DemodConfig.parse(dict(enabled=True, mode="am", freq_hz=128_500_000, squelch_db=-80.0))
+    d = demod.Demodulator(fs_in, 129_000_000, cfg)
+    pcm, lvl, opened = d.process(z)
+    assert opened and tone_snr_db(pcm, 1_000.0) > 30.0
+    # Raise squelch above carrier -> must mute cleanly.
+    d.reconfigure(demod.DemodConfig.parse(dict(enabled=True, mode="am", freq_hz=128_500_000, squelch_db=lvl + 10.0)))
+    pcm_muted, _, opened2 = d.process(z)
+    assert not opened2 and np.max(np.abs(np.frombuffer(pcm_muted, "<i2")[1024:])) == 0
+
+    # 4. USB vs LSB sideband selectivity (+1.2 kHz vs -1.2 kHz).
+    z_usb = (0.1 * np.exp(2j * np.pi * 1_200.0 * t)).astype(np.complex64)
+    z_lsb = (0.1 * np.exp(-2j * np.pi * 1_200.0 * t)).astype(np.complex64)
+    d_usb = demod.Demodulator(fs_in, 145_000_000, demod.DemodConfig.parse(dict(enabled=True, mode="usb", freq_hz=145_000_000)))
+    pcm_pass = d_usb.process(z_usb)[0]
+    d_usb2 = demod.Demodulator(fs_in, 145_000_000, demod.DemodConfig.parse(dict(enabled=True, mode="usb", freq_hz=145_000_000)))
+    pcm_rej = d_usb2.process(z_lsb)[0]
+    p_pass = float(np.mean(np.frombuffer(pcm_pass, "<i2")[1024:].astype(np.float64) ** 2))
+    p_rej = float(np.mean(np.frombuffer(pcm_rej, "<i2")[1024:].astype(np.float64) ** 2))
+    assert 10.0 * np.log10(max(p_pass, 1e-12) / max(p_rej, 1e-12)) > 25.0
+    print("audio demodulator (WFM/NFM/AM/USB/LSB, squelch, fractional resample) passed")
 
 
 def verify_standalone_samples(exe, work, name, samples, expected, multiplex, carrier=True):

@@ -2,8 +2,10 @@
 'use strict';
 const el = (id) => document.getElementById(id),
   num = (id) => Number(el(id).value);
+const DEFAULT_BW_KHZ = { wfm: 180, nfm: 12, am: 10, usb: 2.7, lsb: 2.7 };
 let sweep = false,
   running = null,
+  sessionId = null,
   sweepGaps = [],
   trace = null,
   high = [],
@@ -13,35 +15,75 @@ let sweep = false,
 let historyRows = [],
   generation = 0,
   skipped = 0,
-  acquired = 0;
+  acquired = 0,
+  lastDetections = null;
+let audioEnabled = false,
+  audioCtx = null,
+  gainNode = null,
+  nextAudioTime = 0,
+  activeSources = [],
+  demodSyncTimer = null;
+
 const presets = [
   ['Full', Number(el('hz').min), Number(el('hz').max)],
   ['FM', 76, 108],
   ['Air', 118, 137],
   ['VHF', 136, 222],
-  ['UHF / CATV', 400, 715],
-  ['Band 28', 715, 800],
+  ['UHF', 380, 476],
+  ['TV', 470, 710],
+  ['LTE', 850, 960],
 ];
 for (const rate of [1, 1.2, 1.5, 2, 2.4, 3]) {
   el('subspans').append(new Option(rate.toFixed(1) + ' Msps FIR', String(rate * 1e6)));
 }
+
+function clampFreqMhz(mhz) {
+  return Math.min(Number(el('hz').max), Math.max(Number(el('hz').min), mhz));
+}
+
+function offsetCenterMhz(targetMhz) {
+  // Keep target signal off the center DC spike and avoid the 84-96 MHz sel=8 clock-shift zone when possible.
+  const prof = el('profile').value;
+  const off = prof === 'fir4' || num('profile') ? 0.35 : 1.0;
+  let lo = clampFreqMhz(targetMhz + off);
+  if (Math.abs(lo - targetMhz) < 0.1 || (lo >= 314 && lo < 356)) lo = clampFreqMhz(targetMhz - off);
+  return lo;
+}
+
+function guessMode(mhz, bwHz) {
+  if (mhz >= 76 && mhz <= 108) return 'wfm';
+  if (mhz >= 118 && mhz <= 137) return 'am';
+  if (bwHz && bwHz >= 90000 && mhz < 200) return 'wfm';
+  return 'nfm';
+}
+
+function applyDemodMode(m) {
+  el('demodMode').value = m;
+  el('demodBw').value = DEFAULT_BW_KHZ[m] || 12;
+}
+
 function setCenter(mhz) {
-  const input = el('hz');
-  input.value = Math.min(Number(input.max), Math.max(Number(input.min), mhz)).toFixed(6);
+  el('hz').value = clampFreqMhz(mhz).toFixed(6);
   if (running) start();
 }
-for (const [label, mhz] of [
-  ['FM', 80],
-  ['Air', 125],
-  ['2m', 145],
-  ['70cm', 433],
-  ['411', 411],
-  ['435', 435],
-  ['Band 28', 788],
+
+for (const [label, mhz, dmode] of [
+  ['FM802', 80.2, 'wfm'],
+  ['NHK-FM', 88.1, 'wfm'],
+  ['Air', 128.6, 'am'],
+  ['2m', 145.0, 'nfm'],
+  ['399', 399.1, 'nfm'],
+  ['70cm', 433.0, 'nfm'],
+  ['Band 28', 788.0, 'nfm'],
 ]) {
   const b = document.createElement('button');
   b.textContent = label;
-  b.onclick = () => setCenter(mhz);
+  b.onclick = () => {
+    applyDemodMode(dmode);
+    el('demodHz').value = mhz.toFixed(4);
+    if (audioEnabled) ensureAudio();
+    setCenter(offsetCenterMhz(mhz));
+  };
   el('stations').append(b);
 }
 el('down').onclick = () => setCenter(num('hz') - num('increment'));
@@ -56,23 +98,178 @@ for (const [label, a, b] of presets) {
   };
   el('presets').append(button);
 }
+
+function ensureAudio() {
+  if (!audioCtx) {
+    const Ctor = window.AudioContext || window.webkitAudioContext;
+    if (!Ctor) throw Error('このブラウザは Web Audio API に対応していません');
+    audioCtx = new Ctor({ sampleRate: 48000 });
+    gainNode = audioCtx.createGain();
+    gainNode.gain.value = num('volume') / 100;
+    gainNode.connect(audioCtx.destination);
+    nextAudioTime = 0;
+  }
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+
+function flushAudio() {
+  for (const src of activeSources) {
+    try {
+      src.stop();
+    } catch {}
+  }
+  activeSources = [];
+  nextAudioTime = 0;
+}
+
+function playAudio(rate, b64) {
+  if (!audioEnabled || !audioCtx) return;
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const pcm = new Int16Array(bytes.buffer);
+  if (!pcm.length) return;
+  const buf = audioCtx.createBuffer(1, pcm.length, rate);
+  const ch = buf.getChannelData(0);
+  for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
+  const src = audioCtx.createBufferSource();
+  src.buffer = buf;
+  src.connect(gainNode);
+  const now = audioCtx.currentTime;
+  if (nextAudioTime < now + 0.015 || nextAudioTime > now + 0.35) {
+    nextAudioTime = now + 0.07;
+  }
+  src.start(nextAudioTime);
+  nextAudioTime += buf.duration;
+  activeSources.push(src);
+  src.onended = () => {
+    const idx = activeSources.indexOf(src);
+    if (idx >= 0) activeSources.splice(idx, 1);
+  };
+}
+
+function demodPayload() {
+  return {
+    enabled: audioEnabled,
+    mode: el('demodMode').value,
+    freq_hz: Math.round(num('demodHz') * 1e6),
+    bw_hz: Math.round(num('demodBw') * 1e3),
+    squelch_db: num('squelch'),
+  };
+}
+
+async function syncDemod() {
+  if (!running || sweep || !sessionId) return;
+  const f = num('demodHz') * 1e6;
+  if (trace && audioEnabled) {
+    const span = trace.df * (trace.db.length - 1);
+    if (f < trace.lo + 0.03 * span || f > trace.lo + 0.97 * span) {
+      setCenter(offsetCenterMhz(f / 1e6));
+      return;
+    }
+  }
+  try {
+    await fetch('/demod', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(Object.assign({ session: sessionId }, demodPayload())),
+    });
+  } catch {}
+  draw();
+}
+
+function scheduleDemodSync() {
+  clearTimeout(demodSyncTimer);
+  demodSyncTimer = setTimeout(syncDemod, 45);
+}
+
+function setAudioUi(enabled) {
+  audioEnabled = enabled;
+  el('audioToggle').setAttribute('aria-pressed', String(enabled));
+  el('audioToggle').textContent = enabled ? '音声 ON' : '音声 OFF';
+  if (!enabled) {
+    flushAudio();
+    el('audioMeter').textContent = 'ミュート';
+  }
+  draw();
+}
+
+function updateSweepUi() {
+  const cleanSweep = sweep && el('clean').checked;
+  el('stepWrap').hidden = cleanSweep;
+  el('banksWrap').hidden = cleanSweep;
+  if (cleanSweep) el('corr').checked = true;
+}
+
 function stop() {
   generation++;
   if (running) running.abort();
   running = null;
+  sessionId = null;
+  flushAudio();
   el('status').textContent = '停止';
+  if (!audioEnabled) el('audioMeter').textContent = '待機';
 }
+
 function mode(value) {
   stop();
   sweep = value;
   el('liveFields').hidden = value;
+  el('audioBar').hidden = value;
   el('sweepFields').hidden = !value;
   el('pickMode').hidden = !value;
   el('subspans').disabled = value;
   if (value && num('profile')) el('profile').value = 'raw12';
   el('liveMode').setAttribute('aria-pressed', String(!value));
   el('sweepMode').setAttribute('aria-pressed', String(value));
+  updateSweepUi();
 }
+
+function renderDetections(info) {
+  lastDetections = info;
+  const box = el('detectionsBox'),
+    list = el('detList');
+  list.textContent = '';
+  if (!info || !info.signals) {
+    box.hidden = true;
+    return;
+  }
+  const counts = Object.entries(info.rejected_counts || {})
+    .map(([k, v]) => k + '=' + v)
+    .join(', ');
+  el('detSummary').textContent =
+    '検出された実波: ' +
+    info.signals.length +
+    ' 件　/　自動除外: ' +
+    info.rejected_total +
+    ' 件' +
+    (counts ? ' (' + counts + ')' : '');
+  for (const s of info.signals) {
+    const btn = document.createElement('button');
+    btn.className = 'det-pill';
+    const bwText = s.bw_hz >= 1e6 ? (s.bw_hz / 1e6).toFixed(2) + ' MHz' : (s.bw_hz / 1e3).toFixed(1) + ' kHz';
+    btn.textContent = (s.freq_hz / 1e6).toFixed(4) + ' MHz (+' + s.snr_db.toFixed(1) + ' dB · ' + bwText + ')';
+    btn.onclick = () => jumpToListen(s.freq_hz / 1e6, s.bw_hz);
+    list.append(btn);
+  }
+  box.hidden = false;
+}
+
+function jumpToListen(mhz, bwHz) {
+  try {
+    ensureAudio();
+  } catch (e) {
+    el('status').textContent = e.message;
+  }
+  mode(false);
+  applyDemodMode(guessMode(mhz, bwHz));
+  el('demodHz').value = clampFreqMhz(mhz).toFixed(6);
+  el('hz').value = offsetCenterMhz(mhz).toFixed(6);
+  setAudioUi(true);
+  start(true);
+}
+
 function reset() {
   trace = null;
   high = [];
@@ -81,15 +278,27 @@ function reset() {
   nextMark = 0;
   historyRows = [];
   sweepGaps = [];
+  renderDetections(null);
   el('markers').textContent = 'A —　 B —';
   el('gaps').textContent = sweep
     ? '斜線部は VCO 未ロック区間（自動スキップ）'
-    : 'クリック: マーカ配置 / Shift+クリック・ダブルクリック: 中心周波数を移動';
+    : 'クリック: マーカ配置（音声ON時は復調周波数移動） / Shift+クリック・ダブルクリック: 中心周波数を移動';
   draw();
 }
+
 function message(m) {
   if (m.event === 'error') throw Error(m.reason);
   if (m.event === 'busy') throw Error('デバイス使用中: 他のクライアントを終了してから開始してください');
+  if (m.event === 'audio') {
+    playAudio(m.rate, m.pcm);
+    el('audioMeter').textContent =
+      'S: ' + m.level_db.toFixed(1) + ' dBFS · ' + (m.open ? 'OPEN' : 'SQUELCH');
+    return;
+  }
+  if (m.event === 'detections') {
+    renderDetections(m);
+    return;
+  }
   if (m.event === 'skip') {
     skipped++;
     el('status').textContent = (m.hz / 1e6).toFixed(3) + ' MHz · ' + m.reason;
@@ -99,12 +308,26 @@ function message(m) {
   if (m.event === 'terminal') acquired++;
   if (m.event === 'start') {
     el('status').textContent =
-      m.profile + ' · ' + (m.span_hz / 1e6).toFixed(3) + ' Msps · ' + (m.hz / 1e6).toFixed(3) + ' MHz';
+      (m.clean ? 'クリーン掃引 · ' : '') +
+      m.profile +
+      ' · ' +
+      (m.span_hz / 1e6).toFixed(3) +
+      ' Msps · ' +
+      (m.hz / 1e6).toFixed(3) +
+      ' MHz';
     return;
   }
   if (m.event !== 'spectrum') return;
   trace = m;
-  if (!high.length) {
+  if (m.clean && !m.provisional) {
+    // Replace provisional preview holds with the finalized Dual-LO cleaned spectrum.
+    high = m.db.map((v) => (v === null ? -Infinity : v));
+    low = m.db.map((v) => (v === null ? Infinity : v));
+    historyRows = [m.db];
+    draw();
+    return;
+  }
+  if (!high.length || high.length !== m.db.length) {
     high = Array(m.db.length).fill(-Infinity);
     low = Array(m.db.length).fill(Infinity);
   }
@@ -118,6 +341,7 @@ function message(m) {
   if (historyRows.length > 100) historyRows.pop();
   draw();
 }
+
 async function start(jumping = false) {
   const replacing = jumping === true || Boolean(running);
   stop();
@@ -126,26 +350,35 @@ async function start(jumping = false) {
     controller = new AbortController();
   running = controller;
   const profile = el('profile').value;
+  const clean = el('clean').checked;
   const cmd = {
     op: sweep ? 'sweep' : 'stream',
-    profile,
-    fft: num('fft'),
+    profile: sweep && clean && (profile === 'raw12' || profile === 'full12' || profile === 'stride') ? 'auto' : profile,
+    fft: sweep && clean ? Math.max(4096, num('fft')) : num('fft'),
     average: num('avg'),
     if_correction: el('corr').checked,
+    clean,
   };
-  if (!sweep && num('profile')) cmd.subspan = num('profile');
-  if (profile === 'stride') {
+  if (!sweep) {
+    sessionId = 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    cmd.session = sessionId;
+    cmd.demod = demodPayload();
+    if (num('profile')) cmd.subspan = num('profile');
+  }
+  if (profile === 'stride' && !(sweep && clean)) {
     cmd.decim = num('decim');
     cmd.shift = num('shift');
   }
-  if (sweep)
+  if (sweep) {
     Object.assign(cmd, {
       start_hz: Math.round(num('lo') * 1e6),
       stop_hz: Math.round(num('hi') * 1e6),
       step_hz: Math.round(num('step') * 1e6),
       banks: num('banks'),
     });
-  else cmd.hz = Math.round(num('hz') * 1e6);
+  } else {
+    cmd.hz = Math.round(num('hz') * 1e6);
+  }
   try {
     let retryUntil = replacing ? performance.now() + 2300 : 0;
     for (;;) {
@@ -185,16 +418,28 @@ async function start(jumping = false) {
       if (!again && !ended) throw Error('データの受信途中で接続が切れました');
       if (!again && !(sweep && el('repeat').checked)) break;
       if (ended) retryUntil = performance.now() + 2300;
-      // Release the previous USB session before starting another sweep.
       await new Promise((r) => setTimeout(r, again ? 180 : 100));
     }
-    el('status').textContent = 'スイープ完了 · ' + acquired + ' 点取得 / ' + skipped + ' 点スキップ';
+    if (sweep && clean && lastDetections) {
+      el('status').textContent =
+        'クリーンスイープ完了 · 実波 ' +
+        lastDetections.signals.length +
+        ' 件 / 除外 ' +
+        lastDetections.rejected_total +
+        ' 件';
+    } else {
+      el('status').textContent = 'スイープ完了 · ' + acquired + ' 点取得 / ' + skipped + ' 点スキップ';
+    }
   } catch (e) {
     if (!controller.signal.aborted) el('status').textContent = e.message;
   } finally {
-    if (id === generation) running = null;
+    if (id === generation) {
+      running = null;
+      sessionId = null;
+    }
   }
 }
+
 function draw() {
   const c = el('spectrum'),
     wf = el('waterfall'),
@@ -274,6 +519,25 @@ function draw() {
       }
       g.restore();
     }
+  // Draw demodulation passband overlay in live mode.
+  if (!sweep) {
+    const df = num('demodHz') * 1e6,
+      bw = num('demodBw') * 1e3;
+    const x0 = x((df - bw / 2 - trace.lo) / trace.df),
+      x1 = x((df + bw / 2 - trace.lo) / trace.df),
+      xc = x((df - trace.lo) / trace.df);
+    if (xc >= left && xc <= w - right) {
+      g.fillStyle = audioEnabled ? '#60d5f52b' : '#60d5f514';
+      g.fillRect(x0, top, Math.max(2, x1 - x0), ph);
+      g.strokeStyle = audioEnabled ? '#60d5f5' : '#60d5f577';
+      g.beginPath();
+      g.moveTo(xc, top);
+      g.lineTo(xc, bottom);
+      g.stroke();
+      g.fillStyle = audioEnabled ? '#60d5f5' : '#60d5f599';
+      g.fillText(el('demodMode').value.toUpperCase(), xc + 4, top + 24);
+    }
+  }
   for (const [data, color, id] of [
     [high, '#e7b576', 'showMax'],
     [low, '#92bbef', 'showMin'],
@@ -293,6 +557,16 @@ function draw() {
       move = false;
     });
     g.stroke();
+  }
+  // Highlight detected real signals on clean sweep trace.
+  if (sweep && lastDetections && lastDetections.signals) {
+    g.fillStyle = '#60d5f5cc';
+    for (const s of lastDetections.signals) {
+      const px = x((s.freq_hz - trace.lo) / trace.df);
+      if (px >= left && px <= w - right) {
+        g.fillRect(px - 1, top, 2, 7);
+      }
+    }
   }
   marks.forEach((m, j) => {
     let px = x((m.f - trace.lo) / trace.df);
@@ -320,6 +594,7 @@ function draw() {
   tile.getContext('2d').putImageData(img, 0, 0);
   z.drawImage(tile, left, 0, pw, (wh * rows) / 100);
 }
+
 function graphPoint(e) {
   const i = Math.round(((e.offsetX - 52) / (el('spectrum').clientWidth - 70)) * (trace.db.length - 1));
   return i >= 0 && i < trace.db.length ? i : -1;
@@ -329,6 +604,7 @@ el('spectrum').ondblclick = (e) => {
   const i = graphPoint(e);
   if (i >= 0) setCenter((trace.lo + i * trace.df) / 1e6);
 };
+
 function mark(i) {
   const f = trace.lo + i * trace.df,
     v = trace.db[i];
@@ -348,6 +624,7 @@ function mark(i) {
       : '');
   draw();
 }
+
 el('peak').onclick = () => {
   if (!trace) return;
   const peak = Math.max(...trace.db.filter(Number.isFinite));
@@ -366,19 +643,60 @@ el('spectrum').onclick = (e) => {
   if (!trace) return;
   const i = graphPoint(e);
   if (i < 0 || i >= trace.db.length) return;
+  const f = trace.lo + i * trace.df;
   if (sweep && el('action').value === 'zoom') {
-    const f = trace.lo + i * trace.df;
     mode(false);
-    setCenter(f / 1e6);
+    el('demodHz').value = clampFreqMhz(f / 1e6).toFixed(6);
+    el('hz').value = offsetCenterMhz(f / 1e6).toFixed(6);
+    applyDemodMode(guessMode(f / 1e6, 0));
     start(true);
     return;
   }
   if (!sweep && e.shiftKey) {
-    setCenter((trace.lo + i * trace.df) / 1e6);
+    setCenter(f / 1e6);
+    return;
+  }
+  if (!sweep && audioEnabled) {
+    el('demodHz').value = clampFreqMhz(f / 1e6).toFixed(6);
+    syncDemod();
     return;
   }
   mark(i);
 };
+
+el('audioToggle').onclick = () => {
+  if (!audioEnabled) {
+    try {
+      ensureAudio();
+    } catch (e) {
+      el('status').textContent = e.message;
+      return;
+    }
+    setAudioUi(true);
+    if (running) syncDemod();
+    else start();
+  } else {
+    setAudioUi(false);
+    if (running) syncDemod();
+  }
+};
+el('demodMode').onchange = () => {
+  el('demodBw').value = DEFAULT_BW_KHZ[el('demodMode').value] || 12;
+  syncDemod();
+};
+el('demodHz').onchange = syncDemod;
+el('demodBw').onchange = syncDemod;
+el('squelch').oninput = () => {
+  const v = num('squelch');
+  el('squelchVal').textContent = v <= -120 ? 'OFF' : v + ' dBFS';
+  scheduleDemodSync();
+};
+el('volume').oninput = () => {
+  const v = num('volume');
+  el('volumeVal').textContent = v + '%';
+  if (gainNode) gainNode.gain.value = v / 100;
+};
+
 el('start').onclick = start;
 el('stop').onclick = stop;
 el('liveMode').onclick = () => mode(false);
@@ -390,6 +708,10 @@ el('clear').onclick = () => {
     draw();
   }
 };
+el('clean').onchange = () => {
+  updateSweepUi();
+  if (running) start();
+};
 for (const id of ['ref', 'range', 'showLive', 'showMax', 'showMin']) el(id).oninput = draw;
 for (const id of ['hz', 'profile', 'decim', 'shift', 'fft', 'avg', 'corr', 'lo', 'hi', 'step', 'banks'])
   el(id).onchange = () => {
@@ -397,4 +719,5 @@ for (const id of ['hz', 'profile', 'decim', 'shift', 'fft', 'avg', 'corr', 'lo',
     if (running) start();
   };
 window.addEventListener('resize', draw);
+updateSweepUi();
 draw();
