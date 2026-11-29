@@ -455,9 +455,26 @@ def verify_spectrum_analyzer(work):
             raise probe.TuneUnlocked()
         profile = iq.PROFILES[name]
         if not banks:
-            stop_event.wait(0.01)
-            while not stop():
-                time.sleep(0.005)
+            if name == "raw14" and 120_000_000 <= hz <= 140_000_000:
+                fs_ent = float(profile.rate(ratio))
+                slice_n = max(4, round(0.011 * fs_ent / 4096)) * 4096
+                noise_lanes = np.clip(np.rint(rng.standard_normal((slice_n, 2)) * 8.0), -127, 127).astype("i1")
+                noise_wire = rotated_pairs(noise_lanes.view("u1"))
+                f_off = 129_725_000.0 - hz
+                ph = 2.0 * np.pi * f_off * np.arange(slice_n) / fs_ent
+                burst_iq = noise_lanes.astype(np.float64) + np.column_stack((np.cos(ph), np.sin(ph))) * 24.0
+                burst_wire = rotated_pairs(np.clip(np.rint(burst_iq), -127, 127).astype("i1").view("u1"))
+                chunk_i = 0
+                while not stop():
+                    frame = burst_wire if chunk_i % 10 == 3 else noise_wire
+                    for off in range(0, len(frame), 32768):
+                        out.write(frame[off : off + 32768])
+                    chunk_i += 1
+                    time.sleep(0.008)
+            else:
+                stop_event.wait(0.01)
+                while not stop():
+                    time.sleep(0.005)
         else:
             out.write(bytes(banks * profile.bank_bytes(ratio)))
         return dict(
@@ -545,11 +562,35 @@ def verify_spectrum_analyzer(work):
                 time.sleep(0.01)
             else:
                 raise AssertionError("receiver did not become idle")
+            # End-to-end specan entropy mode over real native TCP protocol + persistent session stop handoff.
+            ent_events = list(
+                analyzer.measure(
+                    f"{address[0]}:{address[1]}",
+                    {
+                        "op": "entropy",
+                        "start_hz": 128_000_000,
+                        "stop_hz": 132_000_000,
+                        "fft": 4096,
+                        "dwell_s": 0.15,
+                        "z_threshold": 5.0,
+                    },
+                )
+            )
+            ev_names = [e["event"] for e in ent_events]
+            assert ev_names[0] == "gaps" and ev_names[-1] == "end" and ent_events[-1].get("entropy"), ev_names
+            assert any(e["event"] == "start" and e.get("entropy") and e["profile"] == "raw14" for e in ent_events)
+            final_spec = [e for e in ent_events if e["event"] == "spectrum" and e.get("clean") and not e.get("provisional")]
+            assert len(final_spec) == 1 and final_spec[0]["unit"] == "sigma", final_spec
+            det_ev = [e for e in ent_events if e["event"] == "detections" and e.get("entropy")]
+            assert len(det_ev) == 1 and any(abs(s["freq_hz"] - 129_725_000.0) < 10_000.0 for s in det_ev[0]["signals"]), det_ev
+            peak_bin = round((129_725_000.0 - final_spec[0]["lo"]) / final_spec[0]["df"])
+            near_peak = [v for v in final_spec[0]["db"][max(0, peak_bin - 3) : peak_bin + 4] if v is not None]
+            assert near_peak and max(near_peak) >= 5.0, (peak_bin, near_peak)
         finally:
             stop_event.set()
             thread.join(3)
         assert not thread.is_alive()
-    print("native profiles, live switch, shared exclusion, sweep gaps, FIR and spectral calibration passed")
+    print("native profiles, live switch, shared exclusion, sweep gaps, FIR, entropy UI and spectral calibration passed")
 
 
 def verify_scanner():

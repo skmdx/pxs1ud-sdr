@@ -107,6 +107,14 @@ class EntropyDetection:
     kind: str
 
 
+@dataclass(frozen=True)
+class EntropyGridAnalysis:
+    freqs: np.ndarray
+    clean_zt: np.ndarray
+    detections: list[EntropyDetection]
+    rejected: list[Rejected]
+
+
 def parse_freq(text):
     m = FREQ_RE.match(text)
     if not m:
@@ -1099,7 +1107,7 @@ def compute_entropy_capture(lo_hz, slices_pwr, fs, passband_hz, dt_slice, *, dc_
     )
 
 
-def analyze_entropy_captures(
+def analyze_entropy_grid(
     captures,
     start_hz,
     stop_hz,
@@ -1112,7 +1120,7 @@ def analyze_entropy_captures(
     merge_gap_hz=25_000.0,
     include_single_lo=True,
 ):
-    """Fuse multi-LO temporal-entropy captures onto an exact FFT grid and reject fixed-IF/drifting spurs."""
+    """Fuse multi-LO temporal-entropy captures onto an exact FFT grid, returning clean Z_t spectrum and detections."""
     if not captures:
         raise ValueError("no entropy captures to analyze")
     quantum_hz, quantum_bins = grid_quantum(fs, nfft)
@@ -1123,6 +1131,12 @@ def analyze_entropy_captures(
     if len(valid_idx) == 0:
         raise ValueError("no valid FFT bins inside passband")
 
+    origin_q = math.floor(start_hz / quantum_hz)
+    origin_hz = origin_q * quantum_hz
+    n_grid = math.ceil((stop_hz - origin_hz) / df) + 1
+    freqs = origin_hz + np.arange(n_grid, dtype=np.float64) * df
+    in_band = (freqs >= start_hz) & (freqs <= stop_hz)
+
     # Mask baseband IF offsets that repeatedly trigger across >=45% of LOs (internal receiver artifacts).
     if len(captures) >= 4:
         if_hits = np.zeros(nfft, dtype=np.int32)
@@ -1131,13 +1145,12 @@ def analyze_entropy_captures(
         bad_if = if_hits >= max(3, math.ceil(0.45 * len(captures)))
         valid_idx = valid_idx[~bad_if[valid_idx]]
         if len(valid_idx) == 0:
-            return [], []
-
-    origin_q = math.floor(start_hz / quantum_hz)
-    origin_hz = origin_q * quantum_hz
-    n_grid = math.ceil((stop_hz - origin_hz) / df) + 1
-    freqs = origin_hz + np.arange(n_grid, dtype=np.float64) * df
-    in_band = (freqs >= start_hz) & (freqs <= stop_hz)
+            return EntropyGridAnalysis(
+                freqs=freqs,
+                clean_zt=np.full(n_grid, np.nan, dtype=np.float64),
+                detections=[],
+                rejected=[],
+            )
 
     cov_count = np.zeros(n_grid, dtype=np.int32)
     hit_count = np.zeros(n_grid, dtype=np.int32)
@@ -1204,6 +1217,7 @@ def analyze_entropy_captures(
     detections = []
     rejected = []
     confirmed_mask = np.zeros(n_grid, dtype=bool)
+    clean_zt = np.where(in_band & (cov_count >= 2) & np.isfinite(zt_2nd), np.maximum(zt_2nd, 0.0), np.nan)
 
     # Step 1: Multi-LO confirmed low-temporal-entropy signals (>=2 distinct IF offsets).
     dual_hit = in_band & (cov_count >= 2) & (zt_2nd >= z_threshold)
@@ -1222,6 +1236,7 @@ def analyze_entropy_captures(
         if pk_val < 3.0:
             pad_m = max(1, int(round(40_000.0 / df)))
             confirmed_mask[max(0, i0 - pad_m) : min(n_grid, i1 + pad_m + 1)] = True
+            clean_zt[i0 : i1 + 1] = 0.0
             rejected.append(
                 Rejected(
                     freq_hz=float(freqs[pk]),
@@ -1236,6 +1251,7 @@ def analyze_entropy_captures(
         if _is_clock_grid(float(freqs[pk])) and bw <= 25_000.0 and cz2 < 2.0:
             pad_m = max(1, int(round(40_000.0 / df)))
             confirmed_mask[max(0, i0 - pad_m) : min(n_grid, i1 + pad_m + 1)] = True
+            clean_zt[i0 : i1 + 1] = 0.0
             rejected.append(
                 Rejected(
                     freq_hz=float(freqs[pk]),
@@ -1339,6 +1355,7 @@ def analyze_entropy_captures(
 
         weights = np.maximum(seg_zt, 0.0)
         f_cent = float((freqs[i0 : i1 + 1] * weights).sum() / max(float(weights.sum()), 1e-12))
+        clean_zt[i0 : i1 + 1] = np.maximum(np.nan_to_num(clean_zt[i0 : i1 + 1], nan=0.0), weights)
         detections.append(
             EntropyDetection(
                 freq_hz=f_cent,
@@ -1360,7 +1377,36 @@ def analyze_entropy_captures(
 
     detections.sort(key=lambda d: d.freq_hz)
     rejected.sort(key=lambda r: r.freq_hz)
-    return detections, rejected
+    return EntropyGridAnalysis(freqs=freqs, clean_zt=clean_zt, detections=detections, rejected=rejected)
+
+
+def analyze_entropy_captures(
+    captures,
+    start_hz,
+    stop_hz,
+    fs,
+    nfft,
+    passband_hz,
+    *,
+    dc_mask_hz=DC_MASK_HZ,
+    z_threshold=5.0,
+    merge_gap_hz=25_000.0,
+    include_single_lo=True,
+):
+    """Fuse multi-LO temporal-entropy captures onto an exact FFT grid and reject fixed-IF/drifting spurs."""
+    grid = analyze_entropy_grid(
+        captures,
+        start_hz,
+        stop_hz,
+        fs,
+        nfft,
+        passband_hz,
+        dc_mask_hz=dc_mask_hz,
+        z_threshold=z_threshold,
+        merge_gap_hz=merge_gap_hz,
+        include_single_lo=include_single_lo,
+    )
+    return grid.detections, grid.rejected
 
 
 def _infer_sideband_step(sym_offsets, all_offsets):
@@ -1639,13 +1685,29 @@ def filter_entropy_artifacts(
     return kept, rejected
 
 
+def suppress_entropy_rejected_bins(freqs, clean_zt, rejected, pad_hz=4_000.0):
+    """Flatten clean Z_t spectrum bins belonging to post-scan rejected clock/comb artifacts."""
+    out = clean_zt.copy()
+    for rej in rejected:
+        if rej.reason not in ("receiver_clock", "ssc_comb", "clock_harmonic", "guard_band_notch", "clock_spur_drift"):
+            continue
+        half = 0.5 * rej.bw_hz + pad_hz
+        m = np.isfinite(out) & (np.abs(freqs - rej.freq_hz) <= half)
+        if np.any(m):
+            out[m] = 0.0
+    return out
+
+
 class _ReceiverSession:
     """Single persistent native I/Q connection kept alive across LO steps and band segments."""
 
-    def __init__(self, endpoint, retries=40):
+    def __init__(self, endpoint, retries=40, *, sock=None, reader=None):
         self.endpoint = endpoint
         self.retries = retries
-        self.sock, self.reader = _open_receiver(endpoint, retries=retries)
+        if sock is not None and reader is not None:
+            self.sock, self.reader = sock, reader
+        else:
+            self.sock, self.reader = _open_receiver(endpoint, retries=retries)
 
     def reopen(self):
         self.close()
@@ -1657,7 +1719,7 @@ class _ReceiverSession:
         self.sock.close()
 
 
-def _capture_entropy_centers(
+def iter_entropy_centers(
     endpoint,
     centers,
     profile,
@@ -1668,18 +1730,17 @@ def _capture_entropy_centers(
     passband_hz,
     *,
     session=None,
-    progress=False,
     step_offset=0,
     total_steps=0,
+    progress_interval_s=0.4,
 ):
+    """Stream multi-second STFT entropy captures across LO centers, yielding step/progress/capture/skip events."""
     p = iq.PROFILES[profile]
     fs = float(p.rate(p.decim or 2))
     avg_m = max(4, round(0.011 * fs / nfft))
     slice_n = avg_m * nfft
     dt_slice = slice_n / fs
     dec = iq.IQDecimator(1)
-    results = []
-    skipped = []
     tot = total_steps or len(centers)
 
     owned = session is None
@@ -1688,21 +1749,18 @@ def _capture_entropy_centers(
 
     try:
         for idx, hz in enumerate(centers, 1):
-            if progress:
-                print(
-                    f"[{step_offset + idx}/{tot}] {hz / 1e6:.3f} MHz ({profile}, {dwell_s:.1f}s)...",
-                    file=sys.stderr,
-                    flush=True,
-                )
+            step_num = step_offset + idx
             for attempt in range(3):
-                req_id = (step_offset + idx) * 10 + attempt
+                req_id = step_num * 10 + attempt
                 slices = []
                 n_total_slices = 0
                 buf = np.empty(0, dtype=np.complex64)
                 fmt = iq.wire_format(profile, 4)
                 t_start = None
+                last_prog = 0.0
                 stopped = False
                 unlocked = False
+                skip_reason = ""
                 transient = None
                 reconnect = False
                 try:
@@ -1726,6 +1784,8 @@ def _capture_entropy_centers(
                         if ev == "start":
                             fmt = msg["format"]
                             t_start = time.monotonic()
+                            last_prog = t_start
+                            yield ("step_start", step_num, tot, int(hz), profile, fs, float(dwell_s))
                         elif ev == "data":
                             if stopped:
                                 continue
@@ -1742,24 +1802,26 @@ def _capture_entropy_centers(
                                 buf = chunk[n_sl * slice_n :]
                             else:
                                 buf = chunk
-                            if (
-                                t_start is not None
-                                and (time.monotonic() - t_start) >= dwell_s
-                                and n_total_slices >= 8
-                            ):
-                                # Cleanly stop on the same persistent session so no other client can grab the lock.
-                                session.sock.sendall(wire.line(dict(op="stop")))
-                                stopped = True
+                            if t_start is not None:
+                                now = time.monotonic()
+                                elapsed = now - t_start
+                                if elapsed >= dwell_s and n_total_slices >= 8:
+                                    # Cleanly stop on the same persistent session so no other client can grab the lock.
+                                    session.sock.sendall(wire.line(dict(op="stop")))
+                                    stopped = True
+                                elif progress_interval_s > 0.0 and (now - last_prog) >= progress_interval_s:
+                                    last_prog = now
+                                    yield ("progress", step_num, tot, int(hz), elapsed, float(dwell_s))
                         elif ev == "skip":
                             unlocked = True
-                            skipped.append((hz, msg.get("reason", "skip")))
+                            skip_reason = str(msg.get("reason", "skip"))
                             break
                         elif ev == "error":
                             reason = str(msg.get("reason", msg))
                             low = reason.lower()
                             if any(k in low for k in ("rf lock", "unlock", "frequency mismatch", "out of range")):
                                 unlocked = True
-                                skipped.append((hz, reason))
+                                skip_reason = reason
                                 break
                             if "overrun" in low and attempt < 2:
                                 transient = reason
@@ -1782,14 +1844,59 @@ def _capture_entropy_centers(
                     else:
                         time.sleep(0.25)
                     continue
-                if not unlocked and slices:
+                if unlocked:
+                    yield ("skip", step_num, tot, int(hz), skip_reason)
+                elif slices:
                     pwr_mat = np.vstack(slices)
                     if pwr_mat.shape[0] >= 8:
-                        results.append(compute_entropy_capture(hz, pwr_mat, fs, passband_hz, dt_slice))
+                        yield ("capture", step_num, tot, compute_entropy_capture(hz, pwr_mat, fs, passband_hz, dt_slice))
                 break
     finally:
         if owned:
             session.close()
+
+
+def _capture_entropy_centers(
+    endpoint,
+    centers,
+    profile,
+    dwell_s,
+    nfft,
+    win,
+    scale,
+    passband_hz,
+    *,
+    session=None,
+    progress=False,
+    step_offset=0,
+    total_steps=0,
+):
+    results = []
+    skipped = []
+    for event in iter_entropy_centers(
+        endpoint,
+        centers,
+        profile,
+        dwell_s,
+        nfft,
+        win,
+        scale,
+        passband_hz,
+        session=session,
+        step_offset=step_offset,
+        total_steps=total_steps,
+        progress_interval_s=0.0,
+    ):
+        kind = event[0]
+        if kind == "step_start" and progress:
+            _, step_num, tot, hz, prof, _, dw = event
+            print(f"[{step_num}/{tot}] {hz / 1e6:.3f} MHz ({prof}, {dw:.1f}s)...", file=sys.stderr, flush=True)
+        elif kind == "skip":
+            _, _, _, hz, reason = event
+            skipped.append((hz, reason))
+        elif kind == "capture":
+            _, _, _, cap = event
+            results.append(cap)
     return results, skipped
 
 

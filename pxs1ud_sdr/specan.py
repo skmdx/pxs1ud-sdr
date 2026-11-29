@@ -331,6 +331,192 @@ def _clean_sweep(endpoint, options):
     yield dict(event="end", clean=True)
 
 
+def _entropy_sweep(endpoint, options):
+    start_hz = options.get("start_hz")
+    stop_hz = options.get("stop_hz")
+    if type(start_hz) is not int or type(stop_hz) is not int:
+        raise ValueError("expected integer start_hz and stop_hz")
+    if not (wire.FREQ_MIN <= start_hz < stop_hz <= wire.FREQ_MAX):
+        raise ValueError("invalid entropy scan frequency range")
+    profile = options.get("profile", "auto")
+    if profile not in ("auto", *scan.PROFILE_PASSBAND_HZ):
+        profile = "auto"
+    eff_profile = "raw14" if profile == "auto" else profile
+    raw_nfft = options.get("fft", 8192)
+    nfft = raw_nfft if raw_nfft in (4096, 8192, 16384) else 8192
+    dwell_s = float(options.get("dwell_s", 3.0))
+    if not 0.1 <= dwell_s <= 15.0:
+        raise ValueError("invalid dwell_s (expected 0.1..15.0)")
+    z_threshold = float(options.get("z_threshold", 5.0))
+    if not 2.0 <= z_threshold <= 50.0:
+        raise ValueError("invalid z_threshold (expected 2.0..50.0)")
+    include_single_lo = bool(options.get("include_single_lo", True))
+
+    segments = scan.split_profile_ranges(start_hz, stop_hz, eff_profile)
+    if not segments:
+        raise ValueError("frequency range lies entirely inside VCO gap")
+
+    planned = []
+    total_steps = 0
+    for seg_lo, seg_hi, seg_prof in segments:
+        p = iq.PROFILES[seg_prof]
+        fs = float(p.rate(p.decim or 2))
+        pb = scan.PROFILE_PASSBAND_HZ[seg_prof]
+        centers = scan.plan_centers(seg_lo, seg_hi, fs, nfft, pb, profile=seg_prof)
+        planned.append((seg_lo, seg_hi, seg_prof, fs, pb, centers))
+        total_steps += len(centers)
+
+    sock = wire.connect(endpoint)
+    reader = sock.makefile("rb")
+    try:
+        greeting = wire.record(reader)
+        if greeting["event"] == "busy":
+            reader.close()
+            sock.close()
+            yield greeting
+            return
+        if greeting["event"] != "ready":
+            raise ValueError("invalid receiver greeting")
+    except BaseException:
+        reader.close()
+        sock.close()
+        raise
+
+    bins = min(2048, max(64, int((stop_hz - start_hz) // 1_500)))
+    preview = PeakBinGrid(start_hz, stop_hz, bins)
+    yield dict(event="gaps", ranges=wire.GAPS)
+
+    seg_grids = []
+    all_dets = []
+    all_rej = []
+    used_profiles = []
+    done_steps = 0
+    session = scan._ReceiverSession(endpoint, retries=40, sock=sock, reader=reader)
+    try:
+        for seg_lo, seg_hi, seg_prof, fs, pb, centers in planned:
+            offsets, win, scale = scan.if_scale(nfft, fs, seg_prof)
+            usable = (np.abs(offsets) >= scan.DC_MASK_HZ) & (np.abs(offsets) <= pb)
+            caps = []
+            for ev in scan.iter_entropy_centers(
+                endpoint,
+                centers,
+                seg_prof,
+                dwell_s,
+                nfft,
+                win,
+                scale,
+                pb,
+                session=session,
+                step_offset=done_steps,
+                total_steps=total_steps,
+                progress_interval_s=0.4,
+            ):
+                kind = ev[0]
+                if kind == "step_start":
+                    _, step_num, tot, hz, prof, step_fs, dw = ev
+                    yield dict(
+                        event="start",
+                        hz=hz,
+                        profile=prof,
+                        span_hz=step_fs,
+                        step=step_num,
+                        steps=tot,
+                        dwell_s=dw,
+                        entropy=True,
+                    )
+                elif kind == "progress":
+                    _, step_num, tot, hz, elapsed, dw = ev
+                    yield dict(
+                        event="progress",
+                        hz=hz,
+                        step=step_num,
+                        steps=tot,
+                        elapsed_s=round(elapsed, 1),
+                        dwell_s=dw,
+                        entropy=True,
+                    )
+                elif kind == "skip":
+                    _, _, _, hz, reason = ev
+                    yield dict(event="skip", hz=hz, reason=reason)
+                elif kind == "capture":
+                    _, step_num, tot, cap = ev
+                    caps.append(cap)
+                    preview.add_db(cap.lo_hz + offsets[usable], np.maximum(cap.z_t[usable], 0.0))
+                    yield dict(event="terminal", hz=cap.lo_hz, step=step_num, steps=tot)
+                    yield dict(
+                        event="spectrum",
+                        lo=preview.lo,
+                        df=preview.df,
+                        db=preview.levels(),
+                        hz=cap.lo_hz,
+                        provisional=True,
+                        entropy=True,
+                        unit="sigma",
+                        z_threshold=z_threshold,
+                    )
+            done_steps += len(centers)
+            if caps:
+                grid = scan.analyze_entropy_grid(
+                    caps,
+                    seg_lo,
+                    seg_hi,
+                    fs,
+                    nfft,
+                    pb,
+                    z_threshold=z_threshold,
+                    include_single_lo=include_single_lo,
+                )
+                seg_grids.append(grid)
+                all_dets.extend(grid.detections)
+                all_rej.extend(grid.rejected)
+            if seg_prof not in used_profiles:
+                used_profiles.append(seg_prof)
+    finally:
+        session.close()
+
+    sysclk_hzs = tuple(sorted({float(iq.PROFILES[p].sysclk) for p in used_profiles}))
+    pll1_hz = 193_000_000.0 if "raw14" in used_profiles else 0.0
+    all_dets, post_rej = scan.filter_entropy_artifacts(
+        all_dets,
+        sysclk_hzs=sysclk_hzs,
+        pll1_hz=pll1_hz,
+    )
+    all_rej.extend(post_rej)
+
+    final_grid = PeakBinGrid(start_hz, stop_hz, bins)
+    for grid in seg_grids:
+        cleaned_zt = (
+            scan.suppress_entropy_rejected_bins(grid.freqs, grid.clean_zt, post_rej)
+            if post_rej
+            else grid.clean_zt
+        )
+        final_grid.add_db(grid.freqs, cleaned_zt)
+
+    yield dict(
+        event="spectrum",
+        lo=final_grid.lo,
+        df=final_grid.df,
+        db=final_grid.levels(),
+        clean=True,
+        entropy=True,
+        unit="sigma",
+        z_threshold=z_threshold,
+    )
+    rej_counts = {}
+    for r in all_rej:
+        rej_counts[r.reason] = rej_counts.get(r.reason, 0) + 1
+    yield dict(
+        event="detections",
+        entropy=True,
+        z_threshold=z_threshold,
+        dwell_s=dwell_s,
+        signals=[asdict(d) for d in sorted(all_dets, key=lambda d: d.freq_hz)],
+        rejected_total=len(all_rej),
+        rejected_counts=rej_counts,
+    )
+    yield dict(event="end", clean=True, entropy=True)
+
+
 def _resolve_measure_plan(options):
     """Parse stream/sweep options, switching sel=8 profiles to raw14 in stock k*90 MHz clock-shift bands."""
     factor = 1
@@ -370,6 +556,9 @@ def _resolve_measure_plan(options):
 
 
 def measure(endpoint, options):
+    if options.get("op") == "entropy":
+        yield from _entropy_sweep(endpoint, options)
+        return
     if options.get("op") == "sweep" and options.get("clean"):
         yield from _clean_sweep(endpoint, options)
         return

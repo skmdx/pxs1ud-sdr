@@ -46,7 +46,7 @@ input.short{width:4.6em}
 .graph-head{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;padding:6px 10px;border-bottom:1px solid var(--line)}
 .legend{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
 .legend label{display:inline-flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap}
-.legend .l-live{color:var(--live)}.legend .l-max{color:var(--max)}.legend .l-min{color:var(--min)}.legend .l-clean{color:var(--demod)}
+.legend .l-live{color:var(--live)}.legend .l-max,.legend .l-thresh{color:var(--max)}.legend .l-min{color:var(--min)}.legend .l-clean{color:var(--demod)}
 .graph-acts{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .graph-acts button{font-size:12px;padding:3px 7px;min-height:27px}
 #zoomReset{min-width:3.1em;font-family:"IBM Plex Mono",ui-monospace,monospace;font-variant-numeric:tabular-nums}
@@ -60,6 +60,8 @@ canvas{width:100%;display:block;touch-action:pan-y}
 .det-list{display:flex;flex-wrap:wrap;gap:5px;max-height:130px;overflow:auto}
 .det-pill{font:12px ui-monospace,monospace;padding:4px 7px;min-height:28px;background:#1f2c35;border:1px solid #3c5160;border-radius:4px;color:var(--ink)}
 .det-pill:hover{border-color:var(--demod);color:var(--demod)}
+.det-pill.det-burst{border-color:#8d703f;color:#f3d298}
+.det-pill.det-burst:hover{border-color:var(--max);color:var(--max)}
 .bottom{display:flex;align-items:center;justify-content:space-between;gap:6px 10px;flex-wrap:wrap;font-size:12px}
 #markers{font-size:12px;color:var(--ink);overflow-x:auto;white-space:nowrap;max-width:100%}
 .hint{font-size:11px;color:var(--muted)}
@@ -80,6 +82,7 @@ details.adv[open] summary::before{transform:rotate(90deg)}
   h1 small{display:none}
   #status{order:10;flex:1 0 100%;max-width:none;font-size:11px}
   button{padding:5px 8px;min-height:32px;font-size:13px}
+  .topbar button{padding:4px 6px;font-size:12px}
   input,select{font-size:16px!important;padding:4px 6px;min-height:32px}
   input[type=number]{-moz-appearance:textfield;appearance:textfield}
   input[type=number]::-webkit-inner-spin-button,input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
@@ -118,7 +121,7 @@ details.adv[open] summary::before{transform:rotate(90deg)}
 <header class="topbar">
   <div class="brand"><h1>PX-S1UD <small>SDR</small></h1></div>
   <output id="status" role="status">待機中</output>
-  <div class="seg"><button id="liveMode" aria-pressed="true">Live</button><button id="sweepMode" aria-pressed="false">スイープ</button></div>
+  <div class="seg"><button id="liveMode" aria-pressed="true">Live</button><button id="sweepMode" aria-pressed="false">スイープ</button><button id="entropyMode" aria-pressed="false">エントロピー</button></div>
   <div class="seg"><button id="start">開始</button><button id="stop">停止</button></div>
 </header>
 
@@ -137,7 +140,10 @@ details.adv[open] summary::before{transform:rotate(90deg)}
     <label>終了<input type="number" inputmode="decimal" id="hi" value="108" step="any"></label>
     <label id="stepWrap">幅<input class="short" type="number" inputmode="decimal" id="step" value="4" step="any"></label>
     <label id="banksWrap">バンク<input class="short" type="number" inputmode="numeric" id="banks" value="64" min="1" max="512"></label>
-    <label class="chk"><input type="checkbox" id="repeat">繰返</label>
+    <label id="repeatWrap" class="chk"><input type="checkbox" id="repeat">繰返</label>
+    <label id="dwellWrap" hidden title="各 LO ステップの滞在時間（秒）">滞在<input class="short" type="number" inputmode="decimal" id="dwell" value="3.0" min="0.5" max="15" step="0.5">s</label>
+    <label id="zThreshWrap" hidden title="時間エントロピー低下の検出閾値（σ）">閾値<input class="short" type="number" inputmode="decimal" id="zThresh" value="5.0" min="2" max="30" step="0.5">σ</label>
+    <label id="singleLoWrap" class="chk" hidden title="1-LO のみに出現した間欠バースト（エアバンド・ACARS・ADS-B 等）も検出"><input type="checkbox" id="singleLo" checked>単発</label>
   </div>
   <div class="presets" id="presets"></div>
 </section>
@@ -159,10 +165,18 @@ details.adv[open] summary::before{transform:rotate(90deg)}
 <section class="graph" id="graphCard">
   <div class="graph-head">
     <div class="legend">
-      <label class="l-live"><input type="checkbox" id="showLive" checked>Live</label>
-      <label class="l-max"><input type="checkbox" id="showMax">Max</label>
-      <label class="l-min"><input type="checkbox" id="showMin">Min</label>
-      <label class="l-clean" title="デュアルLO最小包絡線とCW/高調波除去でノイズ・ゴースト・スプリアスを除外"><input type="checkbox" id="clean" checked>クリーン</label>
+      <span id="legendPsd" class="legend">
+        <label class="l-live"><input type="checkbox" id="showLive" checked>Live</label>
+        <label class="l-max"><input type="checkbox" id="showMax">Max</label>
+        <label class="l-min"><input type="checkbox" id="showMin">Min</label>
+        <label class="l-clean" title="デュアルLO最小包絡線とCW/高調波除去でノイズ・ゴースト・スプリアスを除外"><input type="checkbox" id="clean" checked>クリーン</label>
+      </span>
+      <span id="legendEntropy" class="legend" hidden>
+        <span class="l-live">━ Z_t (σ)</span>
+        <span class="l-thresh">┄ 閾値</span>
+        <span class="l-clean">▪ 2LO</span>
+        <span class="l-thresh">▪ 1LO</span>
+      </span>
     </div>
     <div class="graph-acts">
       <div class="seg"><button id="zoomOut" title="ズームアウト" aria-label="ズームアウト" disabled>−</button><button id="zoomReset" title="ズームリセット" disabled>1×</button><button id="zoomIn" title="ズームイン" aria-label="ズームイン">＋</button></div>
