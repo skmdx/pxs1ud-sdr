@@ -23,6 +23,8 @@ let audioEnabled = false,
   nextAudioTime = 0,
   activeSources = [],
   demodSyncTimer = null;
+let view = null,
+  suppressClickUntil = 0;
 
 const presets = [
   ['Full', Number(el('hz').min), Number(el('hz').max)],
@@ -292,6 +294,7 @@ function updateAdvMeta() {
 
 function reset() {
   trace = null;
+  view = null;
   high = [];
   low = [];
   marks = [];
@@ -302,7 +305,8 @@ function reset() {
   el('markers').textContent = 'A —　 B —';
   el('gaps').textContent = sweep
     ? '斜線部は VCO 未ロック区間（自動スキップ）'
-    : 'タップ: マーカ（音声ON時は復調移動） / ダブルタップ: 中心移動';
+    : 'タップ: 復調移動/マーカ · ピンチ/ホイール: ズーム · ドラッグ: 移動';
+  updateZoomUi();
   draw();
 }
 
@@ -338,7 +342,9 @@ function message(m) {
     return;
   }
   if (m.event !== 'spectrum') return;
+  const firstFrame = !trace;
   trace = m;
+  if (firstFrame || (m.clean && !m.provisional)) updateZoomUi();
   if (m.clean && !m.provisional) {
     // Replace provisional preview holds with the finalized Dual-LO cleaned spectrum.
     high = m.db.map((v) => (v === null ? -Infinity : v));
@@ -464,6 +470,96 @@ function plotMargins(w) {
   return w < 520 ? { left: 34, right: 8 } : { left: 52, right: 18 };
 }
 
+function fullRange() {
+  if (!trace || trace.db.length < 2) return null;
+  const span = trace.df * (trace.db.length - 1);
+  return { lo: trace.lo, hi: trace.lo + span, span };
+}
+
+function minViewSpan(full) {
+  return Math.min(full.span, Math.max(trace.df * 16, full.span / 64));
+}
+
+function visibleRange() {
+  const full = fullRange();
+  if (!full || !view) return full;
+  const span = Math.max(minViewSpan(full), Math.min(full.span, view.hi - view.lo));
+  if (span >= full.span * 0.995) return full;
+  const lo = Math.max(full.lo, Math.min(full.hi - span, view.lo));
+  return { lo, hi: lo + span, span };
+}
+
+function updateZoomUi() {
+  const full = fullRange(),
+    vis = visibleRange();
+  const ratio = full && vis ? full.span / vis.span : 1;
+  const zoomed = ratio > 1.005;
+  const maxed = Boolean(full && vis && vis.span <= minViewSpan(full) * 1.01);
+  el('zoomReset').textContent = zoomed
+    ? (ratio >= 10 ? String(Math.round(ratio)) : ratio.toFixed(1).replace(/\.0$/, '')) + '×'
+    : '1×';
+  el('zoomReset').disabled = !zoomed;
+  el('zoomOut').disabled = !zoomed;
+  el('zoomIn').disabled = !full || maxed;
+  el('zoomReset').dataset.zoomed = String(zoomed);
+  el('graphCard').dataset.zoomed = String(zoomed);
+}
+
+function setView(lo, hi) {
+  const full = fullRange();
+  if (!full) return;
+  const span = Math.max(minViewSpan(full), Math.min(full.span, hi - lo));
+  if (span >= full.span * 0.995) {
+    view = null;
+  } else {
+    const clampedLo = Math.max(full.lo, Math.min(full.hi - span, lo));
+    view = { lo: clampedLo, hi: clampedLo + span };
+  }
+  updateZoomUi();
+  draw();
+}
+
+function zoomAt(factor, anchorHz) {
+  const vis = visibleRange();
+  if (!vis) return;
+  const anchor =
+    anchorHz === undefined || anchorHz === null
+      ? (vis.lo + vis.hi) / 2
+      : Math.max(vis.lo, Math.min(vis.hi, anchorHz));
+  const t = (anchor - vis.lo) / vis.span;
+  const newSpan = vis.span / factor;
+  setView(anchor - t * newSpan, anchor + (1 - t) * newSpan);
+}
+
+function panByPx(dxPx, canvasEl) {
+  const vis = visibleRange();
+  if (!vis || !view) return;
+  const w = canvasEl.clientWidth,
+    { left, right } = plotMargins(w),
+    pw = Math.max(1, w - left - right);
+  const shift = -(dxPx / pw) * vis.span;
+  setView(vis.lo + shift, vis.hi + shift);
+}
+
+function pxToFreq(clientX, canvasEl) {
+  const vis = visibleRange();
+  if (!vis) return null;
+  const rect = canvasEl.getBoundingClientRect(),
+    { left, right } = plotMargins(rect.width),
+    pw = Math.max(1, rect.width - left - right);
+  const t = Math.max(0, Math.min(1, (clientX - rect.left - left) / pw));
+  return vis.lo + t * vis.span;
+}
+
+function visibleBinSlice() {
+  const vis = visibleRange();
+  if (!vis) return [0, 0];
+  const n = trace.db.length;
+  const i0 = Math.max(0, Math.floor((vis.lo - trace.lo) / trace.df));
+  const i1 = Math.min(n - 1, Math.ceil((vis.hi - trace.lo) / trace.df));
+  return [i0, i1];
+}
+
 function draw() {
   const c = el('spectrum'),
     wf = el('waterfall'),
@@ -507,20 +603,18 @@ function draw() {
     g.fillStyle = '#abbec5';
     g.fillText((ref - (range * j) / 4).toFixed(0), left - 4, yy + 4);
   }
-  if (!trace) return;
+  const vis = visibleRange();
+  if (!trace || !vis) return;
   const n = trace.db.length,
-    span = trace.df * (n - 1),
-    x = (i) => left + (i * pw) / (n - 1);
-  const ticks = narrow ? 2 : 4;
+    xFreq = (f) => left + ((f - vis.lo) / vis.span) * pw,
+    x = (i) => xFreq(trace.lo + i * trace.df);
+  const ticks = narrow ? 2 : 4,
+    decimals = vis.span > 100e6 ? 1 : vis.span < 2e6 ? 4 : 3;
   for (let j = 0; j <= ticks; j++) {
     const px = left + (pw * j) / ticks;
     g.fillStyle = '#abbec5';
     g.textAlign = j === 0 ? 'left' : j === ticks ? 'right' : 'center';
-    g.fillText(
-      ((trace.lo + (j * span) / ticks) / 1e6).toFixed(span > 100e6 ? 1 : 3),
-      px,
-      h - 6,
-    );
+    g.fillText(((vis.lo + (j * vis.span) / ticks) / 1e6).toFixed(decimals), px, h - 6);
   }
   g.textAlign = 'left';
   g.save();
@@ -529,8 +623,9 @@ function draw() {
   g.clip();
   if (sweep)
     for (const [a, b] of sweepGaps) {
-      const l = x((a - trace.lo) / trace.df),
-        r = x((b - trace.lo) / trace.df);
+      const l = xFreq(a),
+        r = xFreq(b);
+      if (r < left || l > w - right) continue;
       g.fillStyle = '#9e705b40';
       g.fillRect(l, top, r - l, ph);
       g.save();
@@ -550,10 +645,10 @@ function draw() {
   if (!sweep) {
     const df = num('demodHz') * 1e6,
       bw = num('demodBw') * 1e3;
-    const x0 = x((df - bw / 2 - trace.lo) / trace.df),
-      x1 = x((df + bw / 2 - trace.lo) / trace.df),
-      xc = x((df - trace.lo) / trace.df);
-    if (xc >= left && xc <= w - right) {
+    const x0 = xFreq(df - bw / 2),
+      x1 = xFreq(df + bw / 2),
+      xc = xFreq(df);
+    if (x1 >= left && x0 <= w - right) {
       g.fillStyle = audioEnabled ? '#60d5f52b' : '#60d5f514';
       g.fillRect(x0, top, Math.max(2, x1 - x0), ph);
       g.strokeStyle = audioEnabled ? '#60d5f5' : '#60d5f577';
@@ -561,60 +656,75 @@ function draw() {
       g.moveTo(xc, top);
       g.lineTo(xc, bottom);
       g.stroke();
-      g.fillStyle = audioEnabled ? '#60d5f5' : '#60d5f599';
-      g.fillText(el('demodMode').value.toUpperCase(), xc + 4, top + 24);
+      if (xc >= left && xc <= w - right) {
+        g.fillStyle = audioEnabled ? '#60d5f5' : '#60d5f599';
+        g.fillText(el('demodMode').value.toUpperCase(), xc + 4, top + 24);
+      }
     }
   }
+  const [i0Raw, i1Raw] = visibleBinSlice();
+  const i0 = Math.max(0, i0Raw - 1),
+    i1 = Math.min(n - 1, i1Raw + 1);
   for (const [data, color, id] of [
     [high, '#e7b576', 'showMax'],
     [low, '#92bbef', 'showMin'],
     [trace.db, '#82e3b3', 'showLive'],
   ]) {
-    if (!el(id).checked) continue;
+    if (!el(id).checked || !data.length) continue;
     g.strokeStyle = color;
     g.beginPath();
     let move = true;
-    data.forEach((v, i) => {
+    for (let i = i0; i <= i1; i++) {
+      const v = data[i];
       if (!Number.isFinite(v)) {
         move = true;
-        return;
+        continue;
       }
       if (move) g.moveTo(x(i), y(v));
       else g.lineTo(x(i), y(v));
       move = false;
-    });
+    }
     g.stroke();
   }
   // Highlight detected real signals on clean sweep trace.
   if (sweep && lastDetections && lastDetections.signals) {
     g.fillStyle = '#60d5f5cc';
     for (const s of lastDetections.signals) {
-      const px = x((s.freq_hz - trace.lo) / trace.df);
+      const px = xFreq(s.freq_hz);
       if (px >= left && px <= w - right) {
         g.fillRect(px - 1, top, 2, 7);
       }
     }
   }
   marks.forEach((m, j) => {
-    let px = x((m.f - trace.lo) / trace.df);
+    const px = xFreq(m.f);
+    if (px < left - 2 || px > w - right + 2) return;
     g.fillStyle = ['#f3ce89', '#aacdf1'][j];
     g.fillRect(px, top, 1, ph);
     g.fillText('AB'[j], px + 4, top + 12);
   });
   g.restore();
   const cols = Math.max(1, Math.floor(pw)),
-    rows = historyRows.length,
-    img = new ImageData(cols, rows);
-  for (let j = 0; j < rows; j++)
+    rows = historyRows.length;
+  if (!rows) return;
+  const colBins = new Int32Array(cols);
+  for (let k = 0; k < cols; k++) {
+    const f = vis.lo + (k * vis.span) / Math.max(1, cols - 1);
+    colBins[k] = Math.max(0, Math.min(n - 1, Math.round((f - trace.lo) / trace.df)));
+  }
+  const img = new ImageData(cols, rows);
+  for (let j = 0; j < rows; j++) {
+    const row = historyRows[j];
     for (let k = 0; k < cols; k++) {
-      const v = historyRows[j][Math.round((k * (n - 1)) / Math.max(1, cols - 1))],
-        t = v === null ? 0 : Math.max(0, Math.min(1, 1 + (v - ref) / range)),
+      const v = row[colBins[k]],
+        t = v === null || v === undefined ? 0 : Math.max(0, Math.min(1, 1 + (v - ref) / range)),
         idx = (j * cols + k) * 4;
       img.data[idx] = 10 + 230 * t ** 3;
       img.data[idx + 1] = 20 + 200 * t;
       img.data[idx + 2] = 34 + 85 * Math.sin(t * Math.PI);
       img.data[idx + 3] = 255;
     }
+  }
   const tile = document.createElement('canvas');
   tile.width = cols;
   tile.height = rows;
@@ -623,16 +733,132 @@ function draw() {
 }
 
 function graphPoint(e) {
+  const vis = visibleRange();
+  if (!vis) return -1;
   const w = el('spectrum').clientWidth,
-    { left, right } = plotMargins(w);
-  const i = Math.round(((e.offsetX - left) / Math.max(1, w - left - right)) * (trace.db.length - 1));
+    { left, right } = plotMargins(w),
+    pw = Math.max(1, w - left - right);
+  const f = vis.lo + ((e.offsetX - left) / pw) * vis.span;
+  const i = Math.round((f - trace.lo) / trace.df);
   return i >= 0 && i < trace.db.length ? i : -1;
 }
 el('spectrum').ondblclick = (e) => {
-  if (!trace || sweep) return;
+  if (!trace || sweep || performance.now() < suppressClickUntil) return;
   const i = graphPoint(e);
   if (i >= 0) setCenter((trace.lo + i * trace.df) / 1e6);
 };
+
+function attachGraphGestures(cn) {
+  cn.addEventListener(
+    'wheel',
+    (e) => {
+      if (!trace) return;
+      e.preventDefault();
+      const anchor = pxToFreq(e.clientX, cn);
+      const factor = Math.max(0.5, Math.min(2.0, Math.exp(-e.deltaY * 0.0025)));
+      zoomAt(factor, anchor);
+    },
+    { passive: false },
+  );
+
+  // Mouse drag pan when zoomed in.
+  cn.addEventListener('mousedown', (e) => {
+    if (e.button !== 0 || !trace || !view) return;
+    let startX = e.clientX,
+      lastX = e.clientX,
+      moved = false;
+    const onMove = (ev) => {
+      if (!moved && Math.abs(ev.clientX - startX) > 4) {
+        moved = true;
+        el('graphCard').dataset.dragging = 'true';
+      }
+      if (moved) {
+        panByPx(ev.clientX - lastX, cn);
+        lastX = ev.clientX;
+      }
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      delete el('graphCard').dataset.dragging;
+      if (moved) suppressClickUntil = performance.now() + 250;
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  });
+
+  // Touch pinch-to-zoom (2 fingers) and horizontal pan (1 finger while zoomed).
+  let pinch = null,
+    pan = null;
+  cn.addEventListener(
+    'touchstart',
+    (e) => {
+      if (!trace) return;
+      if (e.touches.length === 2) {
+        e.preventDefault();
+        pan = null;
+        const [a, b] = e.touches;
+        pinch = {
+          dist: Math.max(1, Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY)),
+          midX: (a.clientX + b.clientX) / 2,
+        };
+        el('graphCard').dataset.dragging = 'true';
+      } else if (e.touches.length === 1 && view) {
+        const t = e.touches[0];
+        pan = { startX: t.clientX, startY: t.clientY, lastX: t.clientX, locked: false, vertical: false };
+      }
+    },
+    { passive: false },
+  );
+  cn.addEventListener(
+    'touchmove',
+    (e) => {
+      if (!trace) return;
+      if (pinch && e.touches.length === 2) {
+        e.preventDefault();
+        const [a, b] = e.touches;
+        const dist = Math.max(1, Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY));
+        const midX = (a.clientX + b.clientX) / 2;
+        if (view) panByPx(midX - pinch.midX, cn);
+        zoomAt(dist / pinch.dist, pxToFreq(midX, cn));
+        pinch.dist = dist;
+        pinch.midX = midX;
+        suppressClickUntil = performance.now() + 300;
+      } else if (pan && e.touches.length === 1) {
+        const t = e.touches[0];
+        const dx = t.clientX - pan.startX,
+          dy = t.clientY - pan.startY;
+        if (!pan.locked && !pan.vertical && Math.hypot(dx, dy) > 6) {
+          if (Math.abs(dx) >= Math.abs(dy)) {
+            pan.locked = true;
+            el('graphCard').dataset.dragging = 'true';
+          } else {
+            pan.vertical = true;
+          }
+        }
+        if (pan.locked) {
+          e.preventDefault();
+          panByPx(t.clientX - pan.lastX, cn);
+          pan.lastX = t.clientX;
+          suppressClickUntil = performance.now() + 300;
+        }
+      }
+    },
+    { passive: false },
+  );
+  const endTouch = (e) => {
+    if (pinch) suppressClickUntil = performance.now() + 300;
+    if (e.touches.length < 2) pinch = null;
+    if (e.touches.length === 0) {
+      pan = null;
+      delete el('graphCard').dataset.dragging;
+    }
+  };
+  cn.addEventListener('touchend', endTouch);
+  cn.addEventListener('touchcancel', endTouch);
+}
+attachGraphGestures(el('spectrum'));
+attachGraphGestures(el('waterfall'));
 
 function mark(i) {
   const f = trace.lo + i * trace.df,
@@ -654,14 +880,43 @@ function mark(i) {
   draw();
 }
 
+function zoomButton(factor) {
+  const vis = visibleRange();
+  if (!vis) return;
+  const df = num('demodHz') * 1e6;
+  const anchor = !sweep && df >= vis.lo && df <= vis.hi ? df : (vis.lo + vis.hi) / 2;
+  zoomAt(factor, anchor);
+}
+el('zoomIn').onclick = () => zoomButton(2);
+el('zoomOut').onclick = () => zoomButton(0.5);
+el('zoomReset').onclick = () => {
+  view = null;
+  updateZoomUi();
+  draw();
+};
+
 el('peak').onclick = () => {
   if (!trace) return;
-  const peak = Math.max(...trace.db.filter(Number.isFinite));
-  if (Number.isFinite(peak)) mark(trace.db.indexOf(peak));
+  const [i0, i1] = visibleBinSlice();
+  let best = -1,
+    bestVal = -Infinity;
+  for (let i = i0; i <= i1; i++) {
+    const v = trace.db[i];
+    if (Number.isFinite(v) && v > bestVal) {
+      bestVal = v;
+      best = i;
+    }
+  }
+  if (best >= 0) mark(best);
 };
 el('auto').onclick = () => {
   if (!trace) return;
-  const levels = trace.db.filter(Number.isFinite);
+  const [i0, i1] = visibleBinSlice();
+  const levels = [];
+  for (let i = i0; i <= i1; i++) {
+    const v = trace.db[i];
+    if (Number.isFinite(v)) levels.push(v);
+  }
   if (!levels.length) return;
   const top = 5 * Math.ceil((Math.max(...levels) + 3) / 5);
   el('ref').value = top;
@@ -670,7 +925,7 @@ el('auto').onclick = () => {
   draw();
 };
 el('spectrum').onclick = (e) => {
-  if (!trace) return;
+  if (!trace || performance.now() < suppressClickUntil) return;
   const i = graphPoint(e);
   if (i < 0 || i >= trace.db.length) return;
   const f = trace.lo + i * trace.df;
@@ -755,4 +1010,5 @@ for (const id of ['hz', 'profile', 'decim', 'shift', 'fft', 'avg', 'corr', 'lo',
 window.addEventListener('resize', draw);
 updateSweepUi();
 updateAdvMeta();
+updateZoomUi();
 draw();
