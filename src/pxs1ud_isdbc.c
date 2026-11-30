@@ -1831,7 +1831,7 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
 
     /* Finite banks only if requested AND non-zero, otherwise 0 = indefinite streaming. */
-    unsigned bank_words = is_full12 ? 340 : is_raw14 ? 156 : 680;
+    unsigned bank_words = is_full12 ? 340 : is_raw14 ? 156 : 204;
     long long rate_hz = is_raw14 ? 14800000LL : 12000000LL;
     const double fs = (double)rate_hz;
     uint64_t banks = (uint64_t)ceil(max_seconds * fs / bank_words);

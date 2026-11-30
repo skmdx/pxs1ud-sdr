@@ -722,7 +722,11 @@ submit_frame:
     cmp r2,r0
     mov.eq r2,0
     st r2,[r13,72]
+    asl r0,r17,1
+    cmp r22,r0
+    bhi submit_after_kick
     bl try_kick_hif
+submit_after_kick:
     ld r0,[r14,20]
     breq r0,0,after_submit
     ld r1,[r14,packed_count]

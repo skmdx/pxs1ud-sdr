@@ -389,6 +389,10 @@ function reset() {
 
 function message(m) {
   if (m.event === 'error') throw Error(m.reason);
+  if (m.event === 'recover') {
+    el('status').textContent = '自動再接続中 (' + (m.count || 1) + ') · ' + (m.reason || 'overrun');
+    return;
+  }
   if (m.event === 'busy') throw Error('デバイス使用中: 他のクライアントを終了してから開始してください');
   if (m.event === 'audio') {
     playAudio(m.rate, m.pcm);

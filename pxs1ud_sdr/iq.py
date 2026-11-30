@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
-"""ISDB-IQ8 overlay image builder, wire-format converters and capture archive decoder."""
+"""ISDB-IQ9 overlay image builder, wire-format converters and capture archive decoder."""
 import ctypes
 from dataclasses import dataclass
 from fractions import Fraction
@@ -17,7 +17,7 @@ BASE = 0x40260
 TAIL = 0x551a4
 LABEL = 0x52d14
 STOCK = b"SMS-ISDBT 07.03.09 RIO"
-VERSION = b"ISDB-IQ8"
+VERSION = b"ISDB-IQ9"
 OLD_STREAMS = tuple(b"ISDB-IQ1" + suffix for suffix in (b"", b"a", b"b", b"c", b"d")) + (
     b"ISDB-IQ2",
     b"ISDB-IQ3",
@@ -25,6 +25,7 @@ OLD_STREAMS = tuple(b"ISDB-IQ1" + suffix for suffix in (b"", b"a", b"b", b"c", b
     b"ISDB-IQ5",
     b"ISDB-IQ6",
     b"ISDB-IQ7",
+    b"ISDB-IQ8",
 )
 FREQ_MIN, FREQ_MAX = 32_050_000, 1_255_500_000
 BAND3_START = 356_000_000
@@ -115,11 +116,12 @@ class Profile:
 
 
 RAW_SLOTS = (0x8000,) * 3
+LEGACY_RAW12 = Profile(2, 8, 180000000, 680, 3, DCCM, RAW_SLOTS, 1)
 LEGACY_RAW14 = Profile(3, 11, 214000000, 256, 8, DCCM, RAW_SLOTS, 1)
 PROFILES = {
     "stride": Profile(0, 8, 180000000, 4080, 3, BACKUP, (0x4100,) * 3, 0),
     "fir4": Profile(1, 8, 180000000, 4080, 3, BACKUP, (0x4100,) * 3, 2),
-    "raw12": Profile(2, 8, 180000000, 680, 3, DCCM, RAW_SLOTS, 1),
+    "raw12": Profile(2, 8, 180000000, 204, 10, DCCM, RAW_SLOTS, 1),
     "raw14": Profile(3, 11, 222000000, 156, 13, DCCM, RAW_SLOTS, 1),
     "full12": Profile(4, 8, 180000000, 340, 6, DCCM, RAW_SLOTS, 1, 3),
 }
@@ -128,14 +130,22 @@ PROFILES = {
 SIGNED_INTERLEAVED, OFFSET_PAIRED, SIGNED_PAIRED, SIGNED_ROTATED, XOR24_12BIT = range(5)
 
 
+def profile_for_version(name, version=VERSION):
+    if name == "raw14" and version not in (b"ISDB-IQ7", b"ISDB-IQ8", VERSION):
+        return LEGACY_RAW14
+    if name == "raw12" and version != VERSION:
+        return LEGACY_RAW12
+    return PROFILES[name]
+
+
 def wire_format(profile, shift, version=VERSION):
     if profile == "full12":
-        if version not in (b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", VERSION) or shift != 4:
+        if version not in (b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", VERSION) or shift != 4:
             raise ValueError("full12 requires IQ5 or newer with shift=4")
         return XOR24_12BIT
     if profile == "fir4":
         return OFFSET_PAIRED
-    if version in (b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", VERSION) and shift == 4:
+    if version in (b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", VERSION) and shift == 4:
         return SIGNED_ROTATED
     if version == b"ISDB-IQ3" and shift == 4:
         return SIGNED_PAIRED
@@ -313,8 +323,8 @@ def recording_metadata(directory):
             meta["banks"] != meta["received"] or meta["overrun"] or meta["decim"] not in ratios):
         raise ValueError("incomplete I/Q recording")
     version = meta["version"].encode()
-    if version in (b"ISDB-IQ3", b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", VERSION):
-        profile = LEGACY_RAW14 if meta["profile"] == "raw14" and version not in (b"ISDB-IQ7", VERSION) else PROFILES[meta["profile"]]
+    if version in (b"ISDB-IQ3", b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", VERSION):
+        profile = profile_for_version(meta["profile"], version)
         profile.validate(meta["banks"], meta["decim"], meta["shift"])
         rate = profile.rate(meta["decim"])
         if (meta["rate_num"], meta["rate_den"]) != (rate.numerator, rate.denominator):
@@ -336,7 +346,7 @@ def decode(directory, output):
 
     meta = recording_metadata(directory)
     profile = meta["profile"]
-    p = LEGACY_RAW14 if profile == "raw14" and meta["version"].encode() not in (b"ISDB-IQ7", VERSION) else PROFILES[profile]
+    p = profile_for_version(profile, meta["version"].encode())
     rate = p.rate(meta["decim"])
     data = unpack_iq((directory / p.filename).read_bytes(), meta["wire_format"])
     raw = np.frombuffer(data, dtype="<i2" if p.bit_depth == 12 else "i1")

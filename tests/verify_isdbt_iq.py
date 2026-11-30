@@ -49,8 +49,8 @@ def verify_source_tree():
         (ROOT / "overlay/isdbt_iq.ld").read_text(),
         iq.assembler_profiles(),
     )
-    assert built == assembled and len(built) == 4960
-    assert iq.sha256(built).hexdigest() == "32bdf299e53d688fbbfbbcf374ebb31e3a87a68296343a5ade67413005444530"
+    assert built == assembled and len(built) == 4972
+    assert iq.sha256(built).hexdigest() == "e23faeac2e0eb10350ef76fc4be2894c64079455e13e613d28150b63c9bfd52d"
     assert data_path("web", "index.html").is_file() and data_path("web", "analyzer.js").is_file()
 
 
@@ -98,7 +98,7 @@ def host(work, isdbc_exe):
             raise AssertionError("accepted truncated USB transfer")
     hz, token = 778000000, 7
     for name, shift, wire, counts in (("stride", 2, 0, [4,4,1]), ("stride", 4, 3, [4,4,1]),
-            ("fir4", 4, 1, [4,4,1]), ("raw12", 4, 3, [24,24,24,2]), ("raw14", 4, 3, [104,104,5]),
+            ("fir4", 4, 1, [4,4,1]), ("raw12", 4, 3, [80,80,80,2]), ("raw14", 4, 3, [104,104,5]),
             ("full12", 4, 4, [32,32,3])):
         p = iq.PROFILES[name]
         ratio, banks = p.decim or 2, sum(counts)
@@ -231,8 +231,9 @@ def verify_archives(work):
     for version, name, fmt in (("ISDB-IQ2", "stride", 0), ("ISDB-IQ2", "fir4", 1),
                                ("ISDB-IQ3", "raw12", 2), ("ISDB-IQ4", "raw14", 3),
                                ("ISDB-IQ5", "full12", 4), ("ISDB-IQ7", "raw14", 3),
-                               ("ISDB-IQ8", "raw14", 3)):
-        p = iq.LEGACY_RAW14 if name == "raw14" and version not in ("ISDB-IQ7", "ISDB-IQ8") else iq.PROFILES[name]
+                               ("ISDB-IQ8", "raw12", 3), ("ISDB-IQ8", "raw14", 3),
+                               ("ISDB-IQ9", "raw12", 3), ("ISDB-IQ9", "raw14", 3)):
+        p = iq.profile_for_version(name, version.encode())
         decim = p.decim or 1
         limit = 1 << (p.bit_depth - 1)
         lanes = rng.integers(-limit, limit, (p.words // decim, 2), dtype="<i2" if fmt == 4 else "i1")
@@ -590,7 +591,103 @@ def verify_spectrum_analyzer(work):
             stop_event.set()
             thread.join(3)
         assert not thread.is_alive()
-    print("native profiles, live switch, shared exclusion, sweep gaps, FIR, entropy UI and spectral calibration passed")
+    # Live-stream auto-recovery on transient overrun / busy / EOFError, cap at 5 retries, and no retry in sweep.
+    class FakeSock:
+        def __init__(self, script):
+            self.script = iter(script)
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def makefile(self, _mode):
+            return self
+        def sendall(self, _data):
+            pass
+
+    def run_recovery_case(scripts, opts):
+        idx = 0
+        def fake_connect(_ep):
+            nonlocal idx
+            s = FakeSock(scripts[idx])
+            idx += 1
+            return s
+        def fake_record(reader):
+            try:
+                item = next(reader.script)
+            except StopIteration:
+                return None
+            if isinstance(item, Exception):
+                raise item
+            return item
+        with (
+            patch.object(wire, "connect", side_effect=fake_connect),
+            patch.object(wire, "record", side_effect=fake_record),
+            patch.object(analyzer.time, "sleep", return_value=None),
+        ):
+            return list(analyzer.measure("dummy:1235", opts)), idx
+
+    iq_chunk = bytes(4096 * 2)
+    live_opts = {"op": "stream", "profile": "raw12", "hz": 119_100_000, "fft": 4096, "session_id": "rec-test"}
+    evs, conns = run_recovery_case(
+        [
+            [
+                {"event": "ready"},
+                {"event": "start", "hz": 119_100_000, "format": 3},
+                {"event": "data", "data": iq_chunk},
+                {"event": "error", "reason": "device stopped: overrun, sent=2963328, stage=6"},
+            ],
+            [{"event": "busy"}],
+            [
+                {"event": "ready"},
+                {"event": "start", "hz": 119_100_000, "format": 3},
+                {"event": "data", "data": iq_chunk},
+                {"event": "end"},
+            ],
+        ],
+        live_opts,
+    )
+    assert conns == 3
+    recs = [e for e in evs if e["event"] == "recover"]
+    assert [(r["count"], "overrun" in r["reason"] or r["reason"]) for r in recs] == [(1, True), (2, "busy")]
+    assert sum(1 for e in evs if e["event"] == "spectrum") == 2
+    assert evs[-1]["event"] == "end" and not any(e["event"] == "error" for e in evs)
+    assert "rec-test" not in analyzer._SESSIONS
+
+    evs_eof, conns_eof = run_recovery_case(
+        [
+            [
+                {"event": "ready"},
+                {"event": "start", "hz": 119_100_000, "format": 3},
+                {"event": "data", "data": iq_chunk},
+                EOFError("closed"),
+            ],
+            [
+                {"event": "ready"},
+                {"event": "start", "hz": 119_100_000, "format": 3},
+                {"event": "data", "data": iq_chunk},
+                {"event": "end"},
+            ],
+        ],
+        {"op": "stream", "profile": "raw12", "hz": 119_100_000, "fft": 4096},
+    )
+    assert conns_eof == 2 and sum(1 for e in evs_eof if e["event"] == "recover") == 1 and evs_eof[-1]["event"] == "end"
+
+    overrun_script = [
+        {"event": "ready"},
+        {"event": "start", "hz": 119_100_000, "format": 3},
+        {"event": "data", "data": iq_chunk},
+        {"event": "error", "reason": "device stopped: overrun, sent=100, stage=6"},
+    ]
+    evs_cap, conns_cap = run_recovery_case([overrun_script] * 6, {"op": "stream", "profile": "raw12", "hz": 119_100_000, "fft": 4096})
+    assert conns_cap == 6 and [e["count"] for e in evs_cap if e["event"] == "recover"] == [1, 2, 3, 4, 5]
+    assert evs_cap[-1]["event"] == "error"
+
+    evs_sw, conns_sw = run_recovery_case(
+        [overrun_script],
+        {"op": "sweep", "profile": "raw12", "start_hz": 115_000_000, "stop_hz": 123_000_000, "step_hz": 4_000_000, "banks": 32, "fft": 4096},
+    )
+    assert conns_sw == 1 and not any(e["event"] == "recover" for e in evs_sw) and evs_sw[-1]["event"] == "error"
+    print("native profiles, live switch, shared exclusion, sweep gaps, FIR, entropy UI, auto-recovery and spectral calibration passed")
 
 
 def verify_scanner():
@@ -1538,14 +1635,8 @@ def firmware(language, image, syms):
             m.reg("sp",sp+8)
             m.jump(m.word(sp+4))
 
-        def advance():
-            nonlocal seen,history
-            assert m.word(DMA+0x40)&0x400 == 0
-            assert (m.word(DMA+0x14),m.word(DMA+0x18),m.word(DMA+0x30)) == (base,base+size*p.ring_banks,p.words)
-            assert m.word(MUX)==1 and m.word(TAP)==0
-            if fault=="stall":
-                m.word(DMA+0x24,base)
-                return
+        def produce_bank():
+            nonlocal seen, history
             values = np.random.default_rng(seen).integers(-2048,2048,(p.words,2),dtype=np.int32)
             if name == "stride" and shift < 4:
                 edges = np.array([-2048, -129<<shift, -128<<shift, (-128<<shift)+1,
@@ -1570,11 +1661,28 @@ def firmware(language, image, syms):
                 lanes = (values[::decim]>>shift).clip(-128,127).astype("i1")
                 expected.extend(rotated_pairs(lanes) if shift == 4 else lanes.tobytes())
             seen += 1
+
+        backlog_pending = 0
+        deferred_submit = False
+
+        def advance():
+            nonlocal backlog_pending
+            assert m.word(DMA+0x40)&0x400 == 0
+            assert (m.word(DMA+0x14),m.word(DMA+0x18),m.word(DMA+0x30)) == (base,base+size*p.ring_banks,p.words)
+            assert m.word(MUX)==1 and m.word(TAP)==0
+            if fault=="stall":
+                m.word(DMA+0x24,base)
+                return
+            if backlog_pending:
+                backlog_pending -= 1
+                return
+            produce_bank()
             m.word(DMA+0x24,base+(seen%p.ring_banks)*size+(1 if fault=="align" else 0))
             tick = period*p.ring_banks if fault=="lap" else period-2
             m.word(timer,(m.word(timer)-tick)&0xffffffff)
 
         def after_pack():
+            nonlocal backlog_pending
             tick = 2
             if fault=="post":
                 m.word(DMA+0x24,base)
@@ -1582,9 +1690,21 @@ def firmware(language, image, syms):
             if fault=="pre" and seen==p.frame_banks(0,decim):
                 m.word(DMA+0x24,base+((seen+1)%p.ring_banks)*size)
                 tick=period
+            if fault=="submit_backlog" and seen==p.frame_banks(0,decim):
+                for _ in range(3):
+                    produce_bank()
+                backlog_pending = 3
+                m.word(DMA+0x24,base+(seen%p.ring_banks)*size)
+                tick = 3 * period
             if fault=="back":
                 m.word(DMA+0x24,base)
             m.word(timer,(m.word(timer)-tick)&0xffffffff)
+
+        def on_submit_after_kick():
+            nonlocal deferred_submit
+            if not deferred_submit:
+                assert not slot_sequence, "submit_frame did not defer try_kick_hif under backlog"
+                deferred_submit = True
 
         def scatter(ptr):
             nonlocal sent
@@ -1597,8 +1717,9 @@ def firmware(language, image, syms):
             assert probe.HEADER.unpack(m.read(ptr,8))==(693,11,1,length+8,5)
             body = m.read(addr,length)
             assert body[:28]==probe.DATA.pack(probe.BLOCK,27,sent+1,count,hz,fmt)
-            assert body[28:]==expected, (name,seen)
-            expected.clear()
+            chunk = expected[:length - 28]
+            assert body[28:]==chunk, (name,seen)
+            del expected[:length - 28]
             sent += count
             slot_sequence.append(count)
             pending[ptr] = (addr,body)
@@ -1640,6 +1761,8 @@ def firmware(language, image, syms):
             m.hooks[syms["wait_dma_stop"]] = lambda: m.word(DMA,8)
         if fault=="stall":
             m.hooks[syms["poll"]] = lambda: m.word(timer,(m.word(timer)-3)&0xffffffff)
+        if fault=="submit_backlog":
+            m.hooks[syms["submit_after_kick"]] = on_submit_after_kick
         m.capture_writes = [] if fault in ("old_tx","diagnostic","locked") else None
         reply = m.request(503,prefix+bytes(84))
         if m.capture_writes is not None: assert not m.capture_writes, m.capture_writes
@@ -1653,8 +1776,11 @@ def firmware(language, image, syms):
             assert frontend==[(11,1),(8,11)] and m.word(0x8400e0)==11
         assert all(m.word(reg)==value for reg,value in saved.items())
         if code==0:
-            assert packed==prod==sent==banks and clk==p.sysclk and 0 < first <= ticks
-            assert (low,high,total)==(2,2,2*banks)
+            assert packed==sent==banks and prod==max(banks,seen) and clk==p.sysclk and 0 < first <= ticks
+            if fault=="submit_backlog":
+                assert deferred_submit and (low,high)==(2,3*period)
+            else:
+                assert not expected and (low,high,total)==(2,2,2*banks)
         if fault=="stuck_tx":
             assert selectors==[11] and m.word(0xf6cc50)==11 and settled_at is None and pending
         elif selectors:
@@ -1678,16 +1804,20 @@ def firmware(language, image, syms):
         assert burst("stride",1,2,shift)==(0,0)
         assert burst("stride",1,2,shift,"clip")== (0,0)
     for name, banks, ratio, shift in (("stride",4,3,2),("stride",1,1,0),
-                                      ("fir4",5,2,4),("raw12",73,1,4),("raw14",106,1,4),("full12",98,1,4)):
+                                      ("fir4",5,2,4),("raw12",241,1,4),("raw14",106,1,4),("full12",98,1,4)):
         assert burst(name,banks,ratio,shift)==(0,0)
     for fault,expected_status in (("old_tx",(3,0)),("diagnostic",(3,0)),("stall",(1,1)),
                                  ("lap",(2,2)),("align",(2,3)),("back",(2,5))):
         for name in ("raw14","full12"):
             assert burst(name,3,1,4,fault)==expected_status, (name,fault)
-    assert burst("raw12",73,1,4,"queue")== (5,0)
+    assert burst("raw12",241,1,4,"queue")== (5,0)
     assert burst("raw14",313,1,4,"queue")== (5,0)
     assert burst("full12",97,1,4,"queue")== (5,0)
     assert burst("raw14",209,1,4,"delayed_tx")== (0,0)
+    for name in ("raw12","raw14"):
+        fb = iq.PROFILES[name].frame_banks(0,1)
+        assert burst(name,fb+4,1,4,"submit_backlog")== (0,0)
+        assert burst(name,fb,1,4,"submit_backlog")== (0,0)
     for name in ("raw12","raw14","full12"):
         assert burst(name,3,1,4,"post")== (2,6)
         assert burst(name,iq.PROFILES[name].frame_banks(0,1)+1,1,4,"pre")== (2,4)

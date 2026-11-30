@@ -595,113 +595,160 @@ def measure(endpoint, options):
             _SESSIONS[session_id] = demod_ctrl
 
     try:
-        with wire.connect(endpoint) as sock, sock.makefile("rb") as reader:
-            greeting = wire.record(reader)
-            if greeting["event"] == "busy":
-                yield greeting
-                return
-            if greeting["event"] != "ready":
-                raise ValueError("invalid receiver greeting")
-            # Send only the native wire fields so receiver protocol stays strict.
-            wire_opts = {
-                k: options[k]
-                for k in ("op", "id", "profile", "decim", "shift", "banks", "ppm", "hz", "start_hz", "stop_hz", "step_hz")
-                if k in options
-            }
-            sock.sendall(wire.line(wire_opts))
-            if sweep:
-                yield dict(event="gaps", ranges=wire.GAPS)
+        # Send only the native wire fields so receiver protocol stays strict.
+        wire_opts = {
+            k: options[k]
+            for k in ("op", "id", "profile", "decim", "shift", "banks", "ppm", "hz", "start_hz", "stop_hz", "step_hz")
+            if k in options
+        }
+        powers = deque(maxlen=avg)
+        cv_ring = deque(maxlen=max(avg, 8))
+        recoveries = 0
+        consec_recoveries = 0
+        max_consec_recoveries = 5
+        healthy_reset_s = 10.0
+
+        while True:
             buf = bytearray()
             pcm_buf = bytearray()
             last = 0.0
-            powers = deque(maxlen=avg)
-            cv_ring = deque(maxlen=max(avg, 8))
             converter = iq.IQDecimator(factor)
             hz, fmt = plan.start, iq.wire_format(plan.profile, plan.shift)
             demodder = None
             seen_ver = -1
             last_level = -120.0
             last_open = False
-            for msg in iter(lambda: wire.record(reader), None):
-                e = msg["event"]
-                if e == "start":
-                    hz = msg["hz"]
-                    fmt = msg["format"]
-                    buf.clear()
-                    pcm_buf.clear()
-                    if demod_ctrl is not None:
-                        cfg, seen_ver = demod_ctrl.snapshot()
-                        demodder = demod.Demodulator(fs, hz, cfg)
-                    yield dict(msg, span_hz=fs)
-                elif e == "data":
-                    audio_on = False
-                    if demod_ctrl is not None and demodder is not None:
-                        cfg, ver = demod_ctrl.snapshot()
-                        if ver != seen_ver:
-                            demodder.reconfigure(cfg, lo_hz=hz)
-                            seen_ver = ver
-                            pcm_buf.clear()
-                        audio_on = cfg.enabled
-                    # Keep the FIR delay line continuous when decimating or demodulating audio.
-                    samples = (
-                        converter.complex_float(msg["data"], fmt)
-                        if (factor > 1 or audio_on)
-                        else None
-                    )
-                    if audio_on and demodder is not None and samples is not None:
-                        pcm, last_level, last_open = demodder.process(np.frombuffer(samples, np.complex64))
-                        if pcm:
-                            pcm_buf.extend(pcm)
-                            if len(pcm_buf) >= 4096:
-                                yield dict(
-                                    event="audio",
-                                    rate=demod.AUDIO_RATE,
-                                    pcm=base64.b64encode(bytes(pcm_buf)).decode("ascii"),
-                                    level_db=last_level,
-                                    open=last_open,
-                                )
-                                pcm_buf.clear()
-                    if sweep or time.monotonic() - last >= 0.09:
-                        buf.extend(
-                            samples if samples is not None else converter.complex_float(msg["data"], fmt)
-                        )
-                    if not sweep and len(buf) >= n * 8:
-                        pwr = periodogram.power(np.frombuffer(buf, np.complex64))
-                        powers.append(pwr)
-                        cv_ring.append(pwr)
-                        mean_p = np.mean(powers, axis=0)
-                        if clean_live:
-                            t_cv = (
-                                np.std(cv_ring, axis=0) / np.maximum(np.mean(cv_ring, axis=0), 1e-30)
-                                if len(cv_ring) >= 3
-                                else np.ones(n, dtype=np.float64)
-                            )
-                            db_out = scan.clean_live_psd(mean_p, t_cv, hz + periodogram.freq)
+            stream_started_at = None
+            saw_data = False
+            retry_reason = None
+
+            try:
+                with wire.connect(endpoint) as sock, sock.makefile("rb") as reader:
+                    greeting = wire.record(reader)
+                    if greeting["event"] == "busy":
+                        if not sweep and recoveries > 0 and consec_recoveries < max_consec_recoveries:
+                            retry_reason = "busy"
                         else:
-                            db_out = dbfs(mean_p)
-                        yield dict(
-                            event="spectrum",
-                            lo=hz + periodogram.freq[0],
-                            df=fs / n,
-                            db=np.round(db_out, 2).tolist(),
-                        )
-                        buf.clear()
-                        last = time.monotonic()
-                elif e == "terminal" and stitch is not None:
-                    power = periodogram.power(np.frombuffer(buf, np.complex64))
-                    stitch.add(hz, periodogram.freq, power, fs)
-                    yield dict(
-                        event="spectrum",
-                        lo=(stitch.edges[0] + stitch.edges[1]) / 2,
-                        df=stitch.edges[1] - stitch.edges[0],
-                        db=stitch.levels(),
-                        hz=hz,
-                    )
-                    yield msg
+                            yield greeting
+                            return
+                    elif greeting["event"] != "ready":
+                        raise ValueError("invalid receiver greeting")
+                    else:
+                        sock.sendall(wire.line(wire_opts))
+                        if sweep:
+                            yield dict(event="gaps", ranges=wire.GAPS)
+                        for msg in iter(lambda: wire.record(reader), None):
+                            e = msg["event"]
+                            if e == "start":
+                                hz = msg["hz"]
+                                fmt = msg["format"]
+                                buf.clear()
+                                pcm_buf.clear()
+                                stream_started_at = time.monotonic()
+                                if demod_ctrl is not None:
+                                    cfg, seen_ver = demod_ctrl.snapshot()
+                                    demodder = demod.Demodulator(fs, hz, cfg)
+                                yield dict(msg, span_hz=fs)
+                            elif e == "data":
+                                saw_data = True
+                                if (
+                                    not sweep
+                                    and consec_recoveries
+                                    and stream_started_at is not None
+                                    and time.monotonic() - stream_started_at >= healthy_reset_s
+                                ):
+                                    consec_recoveries = 0
+                                audio_on = False
+                                if demod_ctrl is not None and demodder is not None:
+                                    cfg, ver = demod_ctrl.snapshot()
+                                    if ver != seen_ver:
+                                        demodder.reconfigure(cfg, lo_hz=hz)
+                                        seen_ver = ver
+                                        pcm_buf.clear()
+                                    audio_on = cfg.enabled
+                                # Keep the FIR delay line continuous when decimating or demodulating audio.
+                                samples = (
+                                    converter.complex_float(msg["data"], fmt)
+                                    if (factor > 1 or audio_on)
+                                    else None
+                                )
+                                if audio_on and demodder is not None and samples is not None:
+                                    pcm, last_level, last_open = demodder.process(
+                                        np.frombuffer(samples, np.complex64)
+                                    )
+                                    if pcm:
+                                        pcm_buf.extend(pcm)
+                                        if len(pcm_buf) >= 4096:
+                                            yield dict(
+                                                event="audio",
+                                                rate=demod.AUDIO_RATE,
+                                                pcm=base64.b64encode(bytes(pcm_buf)).decode("ascii"),
+                                                level_db=last_level,
+                                                open=last_open,
+                                            )
+                                            pcm_buf.clear()
+                                if sweep or time.monotonic() - last >= 0.09:
+                                    buf.extend(
+                                        samples
+                                        if samples is not None
+                                        else converter.complex_float(msg["data"], fmt)
+                                    )
+                                if not sweep and len(buf) >= n * 8:
+                                    pwr = periodogram.power(np.frombuffer(buf, np.complex64))
+                                    powers.append(pwr)
+                                    cv_ring.append(pwr)
+                                    mean_p = np.mean(powers, axis=0)
+                                    if clean_live:
+                                        t_cv = (
+                                            np.std(cv_ring, axis=0) / np.maximum(np.mean(cv_ring, axis=0), 1e-30)
+                                            if len(cv_ring) >= 3
+                                            else np.ones(n, dtype=np.float64)
+                                        )
+                                        db_out = scan.clean_live_psd(mean_p, t_cv, hz + periodogram.freq)
+                                    else:
+                                        db_out = dbfs(mean_p)
+                                    yield dict(
+                                        event="spectrum",
+                                        lo=hz + periodogram.freq[0],
+                                        df=fs / n,
+                                        db=np.round(db_out, 2).tolist(),
+                                    )
+                                    buf.clear()
+                                    last = time.monotonic()
+                            elif e == "terminal" and stitch is not None:
+                                power = periodogram.power(np.frombuffer(buf, np.complex64))
+                                stitch.add(hz, periodogram.freq, power, fs)
+                                yield dict(
+                                    event="spectrum",
+                                    lo=(stitch.edges[0] + stitch.edges[1]) / 2,
+                                    df=stitch.edges[1] - stitch.edges[0],
+                                    db=stitch.levels(),
+                                    hz=hz,
+                                )
+                                yield msg
+                            elif e == "error":
+                                reason = str(msg.get("reason", ""))
+                                if not sweep and "overrun" in reason.lower() and consec_recoveries < max_consec_recoveries:
+                                    retry_reason = reason
+                                    break
+                                yield msg
+                                return
+                            else:
+                                yield msg
+                                if e in ("busy", "end"):
+                                    return
+            except (EOFError, TimeoutError, ConnectionResetError, BrokenPipeError) as exc:
+                if not sweep and (saw_data or recoveries > 0) and consec_recoveries < max_consec_recoveries:
+                    retry_reason = str(exc) or type(exc).__name__
                 else:
-                    yield msg
-                    if e in ("busy", "end", "error"):
-                        return
+                    raise
+
+            if retry_reason is None:
+                return
+            consec_recoveries += 1
+            recoveries += 1
+            yield dict(event="recover", reason=retry_reason, count=recoveries)
+            time.sleep(0.25)
     finally:
         if session_id:
             with _SESSIONS_LOCK:
