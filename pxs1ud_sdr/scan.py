@@ -256,6 +256,16 @@ def if_scale(nfft, fs, profile):
     return freq, win, scale.astype(np.float64)
 
 
+def sweep_fft_grid(nfft, profile, nominal_fs, actual_fs, nominal_scale):
+    """Select the closest measured FFT bin at each planned sweep offset."""
+    if actual_fs == nominal_fs:
+        return nominal_scale, slice(None)
+    _, _, scale = if_scale(nfft, actual_fs, profile)
+    mid = nfft // 2
+    bins = mid + np.rint((np.arange(nfft) - mid) * nominal_fs / actual_fs).astype(int)
+    return scale, np.clip(bins, 0, nfft - 1)
+
+
 def welch_stats(z, nfft, win, scale):
     """50%-overlapping Welch PSD and per-bin temporal power CV (std/mean)."""
     n = len(z)
@@ -764,7 +774,7 @@ def _open_receiver(endpoint, retries=5):
     raise RuntimeError("receiver busy")
 
 
-def _capture_centers(endpoint, centers, profile, banks, nfft, win, scale):
+def _capture_centers(endpoint, centers, profile, banks, nfft, win, scale, pga=0):
     p = iq.PROFILES[profile]
     dec = iq.IQDecimator(1)
     results = []
@@ -782,12 +792,14 @@ def _capture_centers(endpoint, centers, profile, banks, nfft, win, scale):
                     decim=p.decim or 2,
                     shift=4,
                     banks=banks,
+                    pga=pga,
                     start_hz=int(hz),
                     stop_hz=int(hz),
                     step_hz=1_000_000,
                 )
                 buf = bytearray()
                 fmt = iq.wire_format(profile, 4)
+                grid = None
                 unlocked = False
                 transient_error = None
                 try:
@@ -796,8 +808,11 @@ def _capture_centers(endpoint, centers, profile, banks, nfft, win, scale):
                         ev = msg["event"]
                         if ev == "start":
                             fmt = msg["format"]
+                            grid = sweep_fft_grid(nfft, profile, float(p.rate(p.decim or 2)), wire.sample_rate(msg), scale)
                             buf.clear()
                         elif ev == "data":
+                            if grid is None:
+                                raise ValueError("received I/Q before start")
                             buf.extend(dec.complex_float(msg["data"], fmt))
                         elif ev == "skip":
                             unlocked = True
@@ -827,10 +842,12 @@ def _capture_centers(endpoint, centers, profile, banks, nfft, win, scale):
                     sock, reader = _open_receiver(endpoint)
                     continue
                 if not unlocked and buf:
+                    assert grid is not None
+                    actual_scale, bins = grid
                     z = np.frombuffer(bytes(buf), dtype=np.complex64)
                     if len(z) >= nfft:
-                        psd, cv = welch_stats(z, nfft, win, scale)
-                        results.append(Capture(lo_hz=int(hz), psd=psd, t_cv=cv))
+                        psd, cv = welch_stats(z, nfft, win, actual_scale)
+                        results.append(Capture(lo_hz=int(hz), psd=psd[bins], t_cv=cv[bins]))
                 break
     finally:
         reader.close()
@@ -838,7 +855,7 @@ def _capture_centers(endpoint, centers, profile, banks, nfft, win, scale):
     return results, skipped
 
 
-def _probe_subharmonics(endpoint, detections, covered_ranges, profile, dwell_s, banks_override, nfft, threshold_db, keep_cw):
+def _probe_subharmonics(endpoint, detections, covered_ranges, profile, dwell_s, banks_override, nfft, threshold_db, keep_cw, pga):
     """Dual-LO verify f/2 and f/3 outside the scanned range to catch LNA/TX harmonics cleanly."""
     # Group needed out-of-band subharmonic intervals [f_sub - span, f_sub + span].
     probe_targets = []
@@ -873,9 +890,9 @@ def _probe_subharmonics(endpoint, detections, covered_ranges, profile, dwell_s, 
             fs = float(p.rate(p.decim or 2))
             banks = banks_override if banks_override is not None else max(1, math.ceil(dwell_s * fs * (p.decim or 2) / p.words))
             pb = PROFILE_PASSBAND_HZ[seg_prof]
-            centers = plan_centers(seg_lo, seg_hi, fs, nfft, pb, profile=seg_prof)
+            centers = plan_centers(seg_lo, seg_hi, fs, nfft, pb, profile=seg_prof if profile == "auto" else None)
             _, win, scale = if_scale(nfft, fs, seg_prof)
-            caps, _ = _capture_centers(endpoint, centers, seg_prof, banks, nfft, win, scale)
+            caps, _ = _capture_centers(endpoint, centers, seg_prof, banks, nfft, win, scale, pga)
             if caps:
                 sub_dets, _ = analyze_captures(
                     caps,
@@ -939,7 +956,9 @@ def scan_band(
     threshold_db=6.0,
     keep_cw=False,
     probe_subharmonics=True,
+    pga=0,
 ):
+    iq.validate_pga(pga)
     if profile != "auto" and profile not in PROFILE_PASSBAND_HZ:
         raise ValueError(f"unsupported profile: {profile}")
     segments = split_profile_ranges(start_hz, stop_hz, profile)
@@ -960,9 +979,9 @@ def scan_band(
             raise ValueError(f"banks={seg_banks} too small for nfft={nfft} (minimum {min_banks})")
 
         pb = PROFILE_PASSBAND_HZ[seg_prof]
-        centers = plan_centers(seg_lo, seg_hi, fs, nfft, pb, profile=seg_prof)
+        centers = plan_centers(seg_lo, seg_hi, fs, nfft, pb, profile=seg_prof if profile == "auto" else None)
         _, win, scale = if_scale(nfft, fs, seg_prof)
-        caps, skipped = _capture_centers(endpoint, centers, seg_prof, seg_banks, nfft, win, scale)
+        caps, skipped = _capture_centers(endpoint, centers, seg_prof, seg_banks, nfft, win, scale, pga)
         dets, rej = analyze_captures(
             caps,
             seg_lo,
@@ -988,7 +1007,7 @@ def scan_band(
     if probe_subharmonics and all_dets:
         covered = [(a, b) for a, b, _ in segments]
         all_dets, extra = _probe_subharmonics(
-            endpoint, all_dets, covered, profile, dwell_s, banks, nfft, threshold_db, keep_cw
+            endpoint, all_dets, covered, profile, dwell_s, banks, nfft, threshold_db, keep_cw, pga
         )
         all_rej.extend(extra)
 
@@ -1002,6 +1021,7 @@ def scan_band(
         "nfft": nfft,
         "dwell_s": dwell_s,
         "threshold_db": threshold_db,
+        "pga": pga,
         "lo_steps": total_steps,
         "skipped": all_skipped,
         "elapsed_s": elapsed,
@@ -1697,13 +1717,11 @@ def iter_entropy_centers(
     step_offset=0,
     total_steps=0,
     progress_interval_s=0.4,
+    pga=0,
 ):
     """Stream multi-second STFT entropy captures across LO centers, yielding step/progress/capture/skip events."""
     p = iq.PROFILES[profile]
     fs = float(p.rate(p.decim or 2))
-    avg_m = max(4, round(0.011 * fs / nfft))
-    slice_n = avg_m * nfft
-    dt_slice = slice_n / fs
     dec = iq.IQDecimator(1)
     tot = total_steps or len(centers)
 
@@ -1720,6 +1738,8 @@ def iter_entropy_centers(
                 n_total_slices = 0
                 buf = np.empty(0, dtype=np.complex64)
                 fmt = iq.wire_format(profile, 4)
+                grid = None
+                dt_slice = 0.0
                 t_start = None
                 last_prog = 0.0
                 stopped = False
@@ -1732,6 +1752,7 @@ def iter_entropy_centers(
                         op="stream",
                         id=req_id,
                         profile=profile,
+                        pga=pga,
                         decim=p.decim or 2,
                         shift=4,
                         hz=int(hz),
@@ -1747,12 +1768,20 @@ def iter_entropy_centers(
                             continue
                         if ev == "start":
                             fmt = msg["format"]
+                            actual_fs = wire.sample_rate(msg)
+                            avg_m = max(4, round(0.011 * actual_fs / nfft))
+                            slice_n = avg_m * nfft
+                            dt_slice = slice_n / actual_fs
+                            grid = (sweep_fft_grid(nfft, profile, fs, actual_fs, scale), avg_m, slice_n)
                             t_start = time.monotonic()
                             last_prog = t_start
-                            yield ("step_start", step_num, tot, int(hz), profile, fs, float(dwell_s))
+                            yield ("step_start", step_num, tot, int(hz), profile, actual_fs, float(dwell_s))
                         elif ev == "data":
                             if stopped:
                                 continue
+                            if grid is None:
+                                raise ValueError("received I/Q before start")
+                            (actual_scale, bins), avg_m, slice_n = grid
                             chunk = np.frombuffer(dec.complex_float(msg["data"], fmt), dtype=np.complex64)
                             if len(buf):
                                 chunk = np.concatenate((buf, chunk))
@@ -1760,8 +1789,8 @@ def iter_entropy_centers(
                             if n_sl:
                                 mat = chunk[: n_sl * slice_n].reshape(n_sl, avg_m, nfft)
                                 spec = np.fft.fftshift(np.fft.fft(mat * win, axis=-1), axes=-1)
-                                pwr = (spec.real * spec.real + spec.imag * spec.imag).mean(axis=1) * scale
-                                slices.append(pwr.astype(np.float32))
+                                pwr = (spec.real * spec.real + spec.imag * spec.imag).mean(axis=1) * actual_scale
+                                slices.append(pwr[:, bins].astype(np.float32))
                                 n_total_slices += n_sl
                                 buf = chunk[n_sl * slice_n :]
                             else:
@@ -1834,6 +1863,7 @@ def _capture_entropy_centers(
     progress=False,
     step_offset=0,
     total_steps=0,
+    pga=0,
 ):
     results = []
     skipped = []
@@ -1850,6 +1880,7 @@ def _capture_entropy_centers(
         step_offset=step_offset,
         total_steps=total_steps,
         progress_interval_s=0.0,
+        pga=pga,
     ):
         kind = event[0]
         if kind == "step_start" and progress:
@@ -1875,8 +1906,10 @@ def scan_entropy_band(
     z_threshold=5.0,
     include_single_lo=True,
     progress=False,
+    pga=0,
 ):
     """Multi-second STFT temporal-entropy scan across overlapping LO/IF offsets."""
+    iq.validate_pga(pga)
     if profile != "auto" and profile not in PROFILE_PASSBAND_HZ:
         raise ValueError(f"unsupported profile: {profile}")
     # Continuous multi-second streaming defaults to raw14: explicit 222 MHz clock (immune to all
@@ -1890,7 +1923,7 @@ def scan_entropy_band(
         p = iq.PROFILES[seg_prof]
         fs = float(p.rate(p.decim or 2))
         pb = PROFILE_PASSBAND_HZ[seg_prof]
-        centers = plan_centers(seg_lo, seg_hi, fs, nfft, pb, profile=seg_prof)
+        centers = plan_centers(seg_lo, seg_hi, fs, nfft, pb)
         planned.append((seg_lo, seg_hi, seg_prof, fs, pb, centers))
         total_steps += len(centers)
 
@@ -1915,6 +1948,7 @@ def scan_entropy_band(
                 scale,
                 pb,
                 session=session,
+                pga=pga,
                 progress=progress,
                 step_offset=done_steps,
                 total_steps=total_steps,
@@ -1958,6 +1992,7 @@ def scan_entropy_band(
         "nfft": nfft,
         "dwell_s": dwell_s,
         "z_threshold": z_threshold,
+        "pga": pga,
         "lo_steps": total_steps,
         "skipped": all_skipped,
         "elapsed_s": elapsed,
@@ -2051,6 +2086,7 @@ def main(argv=None):
     ap.add_argument("stop", help="stop frequency (e.g. 108M, 138M, 960M)")
     ap.add_argument("--receiver", default="127.0.0.1:1235", help="native I/Q host:port or unix socket")
     ap.add_argument("--profile", choices=("auto", *PROFILE_PASSBAND_HZ), default="auto")
+    ap.add_argument("--pga", type=int, default=0, help="analog baseband PGA code, 6..89 (0: stock AGC)")
     ap.add_argument("--entropy", action="store_true", help="multi-second STFT temporal-entropy scan mode")
     ap.add_argument("--banks", type=int, default=None, help="DMA banks per LO step (overrides --dwell)")
     ap.add_argument(
@@ -2084,6 +2120,10 @@ def main(argv=None):
     ap.add_argument("--quiet", action="store_true", help="suppress stderr progress output in --entropy mode")
     ap.add_argument("--json", dest="json_path", help="write JSON report to file ('-' for stdout)")
     args = ap.parse_args(argv)
+    try:
+        iq.validate_pga(args.pga)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     start_hz = parse_freq(args.start)
     stop_hz = parse_freq(args.stop)
@@ -2105,6 +2145,7 @@ def main(argv=None):
             dwell_s=dwell_s,
             nfft=nfft,
             z_threshold=args.z_threshold,
+            pga=args.pga,
             include_single_lo=not args.no_single_lo_bursts,
             progress=(not args.quiet) and args.json_path != "-",
         )
@@ -2122,6 +2163,7 @@ def main(argv=None):
             banks=args.banks,
             nfft=nfft,
             threshold_db=args.threshold,
+            pga=args.pga,
             keep_cw=args.keep_cw,
             probe_subharmonics=not args.no_subharmonic_probe,
         )

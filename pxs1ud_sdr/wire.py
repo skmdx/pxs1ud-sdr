@@ -36,6 +36,7 @@ class Plan:
     start: int
     stop: int
     step: int
+    pga: int = 0
 
     @classmethod
     def parse(cls, obj):
@@ -71,7 +72,8 @@ class Plan:
         p.validate(banks, decim, shift)
         if sweep and not banks:
             raise ValueError("sweep requires finite banks")
-        return cls(op, integer("id", 0), name, decim, shift, banks, ppm, start, end, step)
+        return cls(op, integer("id", 0), name, decim, shift, banks, ppm, start, end, step,
+                   iq.validate_pga(integer("pga", 0)))
 
     def centers(self):
         yield from range(self.start, self.stop + 1, self.step)
@@ -88,11 +90,18 @@ class Plan:
             profile=self.profile,
             decim=self.decim,
             shift=self.shift,
+            pga=self.pga,
             format=iq.wire_format(self.profile, self.shift),
             rate_num=rate.numerator,
             rate_den=rate.denominator,
             banks=self.banks,
         )
+
+
+def sample_rate(header):
+    if "effective_rate_num" in header:
+        return header["effective_rate_num"] / header["effective_rate_den"]
+    return header["rate_num"] / header["rate_den"]
 
 
 def connect(endpoint):

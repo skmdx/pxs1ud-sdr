@@ -539,6 +539,7 @@ async function start(jumping = false) {
       cmd.hz = Math.round(num('hz') * 1e6);
     }
   }
+  cmd.pga = num('pga');
   try {
     let retryUntil = replacing ? performance.now() + 2300 : 0;
     for (;;) {
@@ -1158,7 +1159,7 @@ for (const id of ['ref', 'range', 'showLive', 'showMax', 'showMin'])
     updateAdvMeta();
     draw();
   };
-for (const id of ['hz', 'profile', 'decim', 'shift', 'fft', 'avg', 'corr', 'lo', 'hi', 'step', 'banks', 'dwell', 'zThresh', 'singleLo'])
+for (const id of ['hz', 'profile', 'pga', 'decim', 'shift', 'fft', 'avg', 'corr', 'lo', 'hi', 'step', 'banks', 'dwell', 'zThresh', 'singleLo'])
   el(id).onchange = () => {
     updateAdvMeta();
     if (running) start();

@@ -34,6 +34,7 @@ from .iq import (
     qam_offset,
     qualification_length,
     unpack_iq,
+    validate_pga,
     wire_format,
 )
 
@@ -41,7 +42,8 @@ HEADER = struct.Struct("<HBBHH")
 STREAM, CLOCK, BLOCK = (int.from_bytes(t, "little") for t in (b"BQS3", b"BQT1", b"IQB3"))
 RESULT = ("ok", "dma_timeout", "overrun", "busy", "invalid_request", "usb_queue_full", "clock_error", "restore_error")
 DATA = struct.Struct("<IIQIII")
-TERMINAL = struct.Struct("<IIQQQQQIIIQIQI")
+RF_CLOCK = int.from_bytes(b"BQC1", "little")
+TERMINAL = struct.Struct("<IIQQQQQIIIQIQII")
 
 
 def pack(*words):
@@ -237,10 +239,11 @@ def collect(send, read, output, meta, stop=None, canonical=False, end_of_data=No
     fmt = meta["wire_format"] = wire_format(meta["profile"], meta["shift"])
     header_format = profile.number | ratio << 8 | meta["shift"] << 16 | fmt << 24
     meta["received_frames"] = 0
-    settings = (meta["id"], profile.number, banks, ratio, meta["shift"], meta["hz"])
+    settings = (meta["id"], profile.number, banks, ratio, meta["shift"], meta["hz"], meta.get("pga", 0))
     prefix = pack(STREAM, *settings)
     frame_banks = profile.frame_banks(0, ratio)
-    frame_period = float(profile.words * frame_banks / profile.rate(1))
+    bank_seconds = Fraction(profile.words * meta["rate_den"], meta["rate_num"] * ratio)
+    frame_period = float(frame_banks * bank_seconds)
     forward = None
     if socket_output is not None:
         sizes = profile.bank_bytes(ratio)
@@ -315,7 +318,7 @@ def collect(send, read, output, meta, stop=None, canonical=False, end_of_data=No
             if terminal or len(body) != len(prefix) + TERMINAL.size or not body.startswith(prefix) or flags:
                 raise ValueError("invalid terminal response")
             (code, stage, packed, sent, frames, done, ticks, first, minimum, maximum, total,
-             cursor, producer, sysclk) = TERMINAL.unpack_from(body, len(prefix))
+             cursor, producer, sysclk, multiplier) = TERMINAL.unpack_from(body, len(prefix))
             # RF lock can precede the stock tuner's handoff of the DMA engine.
             # Only the all-zero work record proves that this request never ran.
             if (code == 3 and not stopping and not meta["received_frames"] and
@@ -329,9 +332,11 @@ def collect(send, read, output, meta, stop=None, canonical=False, end_of_data=No
             meta.update(device_status=RESULT[code], status_code=code, submitted=sent, packed=packed,
                         overrun=int(code == 2), elapsed_ticks=ticks, fail_stage=stage,
                         first_ready_ticks=first, pack_min=minimum, pack_max=maximum, pack_sum=total,
-                        dma_cursor=cursor, producer_banks=producer, sysclk_hz=sysclk,
+                        dma_cursor=cursor, producer_banks=producer, sysclk_hz=sysclk, pll2_m=multiplier,
                         done_count=done, submitted_frames=frames)
-            if stopping and not stage and (
+            if packed and profile.selector == 8 and 2_000_000 * multiplier * meta["rate_den"] != meta["rate_num"] * ratio * 15:
+                terminal_error = ClockError(f"PLL2 changed before DMA start (M={multiplier})")
+            elif stopping and not stage and (
                 (code == 5 and sent >= meta["received"])
                 or (code == 3 and not sent and not packed and not meta["received_frames"])
             ):
@@ -340,7 +345,6 @@ def collect(send, read, output, meta, stop=None, canonical=False, end_of_data=No
                 error_type = ClockError if code in (6, 7) or (not code and sysclk != profile.sysclk) else ValueError
                 terminal_error = error_type(f"device stopped: {RESULT[code]}, sent={sent}, stage={stage}")
             else:
-                bank_seconds = profile.words / profile.rate(1)
                 if not (banks * bank_seconds * 900000 - 2 <= ticks <=
                         (banks + profile.ring_banks) * bank_seconds * 1100000 + 2):
                     terminal_error = ClockError(f"implausible capture duration: {ticks} ticks for {banks} banks")
@@ -402,15 +406,24 @@ def tune(request, hz, settle_ms):
         time.sleep(.01)
 
 
+def tuned_rate(request, profile, decim):
+    if profile.selector != 8:
+        return profile.rate(decim)
+    tag, multiplier = struct.unpack("<II", request(503, pack(RF_CLOCK, 0)))
+    if tag != RF_CLOCK or not multiplier:
+        raise ClockError("invalid tuner PLL2 readback")
+    return Fraction(2_000_000 * multiplier, 15 * decim)
+
+
 def acquire(connection, hz, banks, filtering, ratio, shift, settle_ms, output, *, streaming=False, stop=None, metadata=None,
-            timer=check_clock, socket_output=None):
+            timer=check_clock, socket_output=None, pga=0, seconds=None, extra_samples=0, on_start=None):
     request, send, read = connection
     profile = PROFILES[filtering]
     profile.validate(banks, ratio, shift)
     rate = profile.rate(ratio)
     meta: dict = dict(version=VERSION.decode(), hz=hz, banks=banks, profile=filtering, decim=ratio,
                 rate_num=rate.numerator, rate_den=rate.denominator, bank_words=profile.words,
-                shift=shift, settle_ms=settle_ms, id=secrets.randbelow(0xffffffff)+1,
+                shift=shift, pga=validate_pga(pga), settle_ms=settle_ms, id=secrets.randbelow(0xffffffff)+1,
                 received=0, status="incomplete")
     if request(503) != VERSION:
         raise ClockError(f"expected {VERSION.decode()}")
@@ -420,11 +433,20 @@ def acquire(connection, hz, banks, filtering, ratio, shift, settle_ms, output, *
             meta["status"] = "stopped"
             return meta
         tune(request, hz, settle_ms)
+        rate = tuned_rate(request, profile, ratio)
+        if seconds is not None:
+            banks = math.ceil((seconds * rate + extra_samples) * ratio / profile.words)
+            profile.validate(banks, ratio, shift)
+            meta["banks"] = banks
+        meta.update(rate_num=rate.numerator, rate_den=rate.denominator,
+                    effective_sysclk_hz=int(rate * ratio * 15))
         if stop and stop():
             meta["interrupted"] = True
             meta["status"] = "stopped"
             return meta
         meta["timer_hz_bounds"] = timer(request)
+        if on_start is not None:
+            on_start(rate)
         if streaming:
             trial_banks = math.ceil(qualification_length(rate) * ratio / profile.words)
             offsets = []
@@ -442,12 +464,14 @@ def acquire(connection, hz, banks, filtering, ratio, shift, settle_ms, output, *
                     break
                 if attempt < 11:
                     tune(request, hz, settle_ms)
+                    if tuned_rate(request, profile, ratio) != rate:
+                        raise ClockError("sample clock changed during channel qualification")
             else:
                 raise ValueError(f"QAM band centre outside acquisition range: {offsets} Hz")
             meta["qualification_offsets_hz"] = offsets
         fmt = wire_format(filtering, shift) if streaming else None
         # Allow half a second of sink latency at the actual frame cadence.
-        buffer_banks = math.ceil(profile.rate(1) / (2 * profile.words))
+        buffer_banks = math.ceil(rate * ratio / (2 * profile.words))
         frame_banks = min(profile.frame_banks(i, ratio) for i in range(len(profile.slot_sizes)))
         depth = math.ceil(min(banks or buffer_banks, buffer_banks) / frame_banks)
         if socket_output is not None:
@@ -468,7 +492,7 @@ def acquire(connection, hz, banks, filtering, ratio, shift, settle_ms, output, *
             raise ClockError("receiver did not return to the control loop")
 
 
-def harmonic_capture(hz, order, if_hz, seconds, directory):
+def harmonic_capture(hz, order, if_hz, seconds, directory, pga=0):
     """Record RF mixed by an odd VHF LO harmonic, with increasing RF on the I/Q axis."""
     import numpy as np
 
@@ -479,16 +503,10 @@ def harmonic_capture(hz, order, if_hz, seconds, directory):
     lo = round(Fraction(hz - if_hz, order))
     if not FREQ_MIN <= lo < BAND3_START or not FREQ_MIN <= hz <= FREQ_MAX:
         raise ValueError("requested RF needs a lockable VHF LO and an in-range RF frequency")
-    out_rate = fs // 2
-    count = math.ceil(seconds * out_rate)
-    if count <= 0:
+    if seconds <= 0:
         raise ValueError("duration must be positive")
-    # At 6 Msps this filter passes +/-1.2 MHz and rejects frequencies above 1.5 MHz.
+    # Keep the 1.35 MHz filter cutoff at the same RF offset across clock shifts.
     t = np.arange(-64, 65)
-    taps = np.sinc(0.45 * t) * np.blackman(len(t))
-    taps = (taps / taps.sum()).astype(np.float32)
-    banks = math.ceil(Fraction(2 * (count - 1) + len(taps), profile.words // profile.decim))
-    profile.validate(banks, profile.decim, 4)
     shift = hz - order * lo
     converter = IQDecimator(1)
     if directory.exists():
@@ -503,8 +521,13 @@ def harmonic_capture(hz, order, if_hz, seconds, directory):
                 # Qualify the timer before tuning. A long wait after RF lock lets the
                 # stock demodulator search for a different channel before DMA starts.
                 bounds = check_clock(conn[0])
-                meta = acquire(conn, lo, banks, "fir4", profile.decim, 4, 30, raw,
-                               timer=lambda request: bounds)
+                meta = acquire(conn, lo, 0, "fir4", profile.decim, 4, 30, raw,
+                               seconds=seconds, extra_samples=len(t), pga=pga, timer=lambda request: bounds)
+            fs = meta["rate_num"] / meta["rate_den"]
+            taps = np.sinc((2 * 1_350_000 / fs) * t) * np.blackman(len(t))
+            taps = (taps / taps.sum()).astype(np.float32)
+            out_rate = fs / 2
+            count = math.ceil(seconds * Fraction(meta["rate_num"], 2 * meta["rate_den"]))
             raw.seek(0)
             tail = np.empty(0, dtype=np.complex64)
             start = written = 0
@@ -530,7 +553,7 @@ def harmonic_capture(hz, order, if_hz, seconds, directory):
                     written += len(samples)
         info = {"global": {"core:datatype": "cf32_le", "core:sample_rate": out_rate,
                            "core:version": "1.2.6", "core:hw": "PX-S1UD",
-                           "core:description": f"VHF LO {lo} Hz, harmonic {order}, RF-normalized complex I/Q. Other mixer responses may overlap."},
+                           "core:description": f"VHF LO {lo} Hz, harmonic {order}, PGA code {pga} (0 = automatic), RF-normalized complex I/Q. Other mixer responses may overlap."},
                 "captures": [{"core:sample_start": 0, "core:frequency": hz}], "annotations": []}
         metadata.write_text(json.dumps(info, indent=2) + "\n")
         directory.mkdir()
@@ -549,6 +572,7 @@ def main():
     for command in (cap, stream):
         command.add_argument("hz", type=int)
         command.add_argument("--settle-ms", type=int, default=150)
+        command.add_argument("--pga", type=int, default=0, help="analog baseband PGA code, 6..89 (0: stock AGC)")
     cap.add_argument("outdir", type=Path)
     for command, default in ((cap, "stride"), (stream, "raw12")):
         command.add_argument("--profile", choices=PROFILES, default=default)
@@ -566,9 +590,15 @@ def main():
     harmonic.add_argument("--order", type=int, choices=(3, 5), default=3)
     harmonic.add_argument("--if-hz", type=int, default=-750000, help="signed RF minus harmonic LO, in Hz")
     harmonic.add_argument("--seconds", type=Fraction, default=Fraction(1))
+    harmonic.add_argument("--pga", type=int, default=0, help="analog baseband PGA code, 6..89 (0: stock AGC)")
     args = parser.parse_args()
+    if hasattr(args, "pga"):
+        try:
+            validate_pga(args.pga)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.command == "harmonic":
-        harmonic_capture(args.hz, args.order, args.if_hz, args.seconds, args.outdir)
+        harmonic_capture(args.hz, args.order, args.if_hz, args.seconds, args.outdir, args.pga)
         return
     if args.command == "decode":
         decode(args.directory, args.output)
@@ -603,7 +633,7 @@ def main():
         signal.signal(signal.SIGTERM, interrupt)
         with receiver() as conn:
             acquire(conn, args.hz, banks, args.profile, ratio, shift, args.settle_ms, sys.stdout.buffer,
-                    streaming=True, stop=lambda: interrupted)
+                    streaming=True, stop=lambda: interrupted, pga=args.pga, seconds=args.seconds)
         return
     if not banks:
         parser.error("capture requires a positive length")
@@ -611,7 +641,7 @@ def main():
     partial = args.outdir / "stream.partial"
     with receiver() as conn, partial.open("xb", buffering=1 << 20) as output:
         acquire(conn, args.hz, banks, args.profile, ratio, shift, args.settle_ms, output,
-                metadata=args.outdir / "capture.json")
+                metadata=args.outdir / "capture.json", pga=args.pga, seconds=args.seconds)
     partial.rename(args.outdir / profile.filename)
 
 

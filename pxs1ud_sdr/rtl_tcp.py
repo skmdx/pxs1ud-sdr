@@ -16,7 +16,11 @@ import time
 from . import iq, probe, wire
 
 
-HEADER = struct.pack(">4sII", b"RTL0", 5, 0)
+# The greeting advertises R820T compatibility. Its index table is defined by
+# librtlsdr; advertise the prefix within the receiver's 41.5 dB PGA range.
+RTL_GAIN_TENTHS = (0, 9, 14, 27, 37, 77, 87, 125, 144, 157, 166, 197, 207,
+                   229, 254, 280, 297, 328, 338, 364, 372, 386, 402)
+HEADER = struct.pack(">4sII", b"RTL0", 5, len(RTL_GAIN_TENTHS))
 COMMAND = struct.Struct(">BI")
 RATES = wire.RATES
 FREQ_MIN, FREQ_MAX = wire.FREQ_MIN, wire.FREQ_MAX
@@ -28,6 +32,8 @@ class Settings:
     frequency: int = 100_000_000
     rate: int = 2_400_000
     ppm: int = 0
+    manual_gain: bool = False
+    gain_code: int = 6
 
     @property
     def tuned(self):
@@ -44,8 +50,17 @@ class Settings:
         elif cmd == 5:
             ppm = value if value < 1 << 31 else value - (1 << 32)
             updated = replace(self, ppm=ppm)
+        elif cmd == 3:
+            return replace(self, manual_gain=bool(value))
+        elif cmd in (4, 0x0d):
+            if cmd == 0x0d:
+                if value >= len(RTL_GAIN_TENTHS):
+                    return self
+                tenths_db = RTL_GAIN_TENTHS[value]
+            else:
+                tenths_db = value if value < 1 << 31 else value - (1 << 32)
+            return replace(self, gain_code=min(89, max(6, 6 + (tenths_db + 2) // 5)))
         else:
-            # Hardware gain and bias controls are optional in rtl_tcp.
             return self
         if FREQ_MIN <= updated.frequency <= FREQ_MAX and FREQ_MIN <= updated.tuned <= FREQ_MAX:
             return updated
@@ -134,7 +149,7 @@ def receive(settings, client, stop, sender=None):
     try:
         with probe.receiver() as connection:
             acquire(connection, settings.tuned, 0, name, profile.decim, 4, 100, Output(),
-                    stop=stop.is_set)
+                    stop=stop.is_set, pga=settings.gain_code if settings.manual_gain else 0)
     except probe.TuneUnlocked as error:
         LOG.warning("tune unlocked at %d Hz: %s", settings.tuned, error)
         silence = b"\x80\x80" * max(512, settings.rate // 50)
@@ -233,7 +248,8 @@ def native_capture(plan, emit, stop):
             if stop.is_set():
                 break
             header = plan.header(hz)
-            emit(header)
+            def started(rate):
+                emit(dict(header, effective_rate_num=rate.numerator, effective_rate_den=rate.denominator))
             try:
                 m = acquire(
                     conn,
@@ -246,12 +262,17 @@ def native_capture(plan, emit, stop):
                     output,
                     stop=stop.is_set,
                     socket_output=output if plan.op == "stream" else None,
+                    pga=plan.pga,
+                    on_start=started,
                 )
             except probe.TuneUnlocked:
+                emit(header)
                 if plan.op != "sweep":
                     raise
                 emit(dict(event="skip", id=plan.id, hz=hz, reason="RF unlock"))
                 continue
+            if m.get("interrupted") and "status_code" not in m:
+                break
             emit(
                 dict(
                     event="terminal",

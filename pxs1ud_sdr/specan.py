@@ -164,6 +164,7 @@ def dbfs(power):
 
 
 def _clean_sweep(endpoint, options):
+    pga = iq.validate_pga(options.get("pga", 0))
     start_hz = options.get("start_hz")
     stop_hz = options.get("stop_hz")
     if type(start_hz) is not int or type(stop_hz) is not int:
@@ -199,7 +200,7 @@ def _clean_sweep(endpoint, options):
             math.ceil(dwell_s * fs * (p.decim or 2) / p.words),
         )
         pb = scan.PROFILE_PASSBAND_HZ[seg_prof]
-        centers = scan.plan_centers(seg_lo, seg_hi, fs, nfft, pb, profile=seg_prof)
+        centers = scan.plan_centers(seg_lo, seg_hi, fs, nfft, pb, profile=seg_prof if profile == "auto" else None)
         offsets, win, scale = scan.if_scale(nfft, fs, seg_prof)
         dec = iq.IQDecimator(1)
         caps = []
@@ -213,6 +214,7 @@ def _clean_sweep(endpoint, options):
                         op="sweep",
                         id=req_id * 10 + attempt,
                         profile=seg_prof,
+                        pga=pga,
                         decim=p.decim or 2,
                         shift=4,
                         banks=banks,
@@ -224,15 +226,20 @@ def _clean_sweep(endpoint, options):
                     fmt = iq.wire_format(seg_prof, 4)
                     unlocked = False
                     transient = None
+                    grid = None
                     try:
                         sock.sendall(wire.line(req))
                         for msg in iter(lambda: wire.record(reader), None):
                             ev = msg["event"]
                             if ev == "start":
                                 fmt = msg["format"]
+                                actual_fs = wire.sample_rate(msg)
+                                grid = scan.sweep_fft_grid(nfft, seg_prof, fs, actual_fs, scale)
                                 buf.clear()
-                                yield dict(msg, span_hz=fs, clean=True)
+                                yield dict(msg, span_hz=actual_fs, clean=True)
                             elif ev == "data":
+                                if grid is None:
+                                    raise ValueError("received I/Q before start")
                                 buf.extend(dec.complex_float(msg["data"], fmt))
                             elif ev == "skip":
                                 unlocked = True
@@ -262,9 +269,12 @@ def _clean_sweep(endpoint, options):
                         sock, reader = scan._open_receiver(endpoint)
                         continue
                     if not unlocked and buf:
+                        assert grid is not None
+                        actual_scale, grid_bins = grid
                         z = np.frombuffer(bytes(buf), dtype=np.complex64)
                         if len(z) >= nfft:
-                            psd, cv = scan.welch_stats(z, nfft, win, scale)
+                            psd, cv = scan.welch_stats(z, nfft, win, actual_scale)
+                            psd, cv = psd[grid_bins], cv[grid_bins]
                             caps.append(scan.Capture(lo_hz=int(hz), psd=psd, t_cv=cv))
                             # Incremental preview while sweeping.
                             preview.add(hz, offsets, psd, fs)
@@ -330,6 +340,7 @@ def _clean_sweep(endpoint, options):
 
 
 def _entropy_sweep(endpoint, options):
+    pga = iq.validate_pga(options.get("pga", 0))
     start_hz = options.get("start_hz")
     stop_hz = options.get("stop_hz")
     if type(start_hz) is not int or type(stop_hz) is not int:
@@ -358,7 +369,7 @@ def _entropy_sweep(endpoint, options):
         p = iq.PROFILES[seg_prof]
         fs = float(p.rate(p.decim or 2))
         pb = scan.PROFILE_PASSBAND_HZ[seg_prof]
-        centers = scan.plan_centers(seg_lo, seg_hi, fs, nfft, pb, profile=seg_prof)
+        centers = scan.plan_centers(seg_lo, seg_hi, fs, nfft, pb)
         planned.append((seg_lo, seg_hi, seg_prof, fs, pb, centers))
         total_steps += len(centers)
 
@@ -403,6 +414,7 @@ def _entropy_sweep(endpoint, options):
                 scale,
                 pb,
                 session=session,
+                pga=pga,
                 step_offset=done_steps,
                 total_steps=total_steps,
                 progress_interval_s=0.4,
@@ -584,7 +596,6 @@ def measure(endpoint, options):
         if sweep
         else None
     )
-    periodogram = Spectrum(n, fs, plan.profile, options.get("if_correction", False) or clean_live)
 
     if session_id and demod_ctrl is not None:
         with _SESSIONS_LOCK:
@@ -594,7 +605,7 @@ def measure(endpoint, options):
         # Send only the native wire fields so receiver protocol stays strict.
         wire_opts = {
             k: options[k]
-            for k in ("op", "id", "profile", "decim", "shift", "banks", "ppm", "hz", "start_hz", "stop_hz", "step_hz")
+            for k in ("op", "id", "profile", "decim", "shift", "banks", "ppm", "pga", "hz", "start_hz", "stop_hz", "step_hz")
             if k in options
         }
         powers = deque(maxlen=avg)
@@ -631,6 +642,7 @@ def measure(endpoint, options):
                         raise ValueError("invalid receiver greeting")
                     else:
                         sock.sendall(wire.line(wire_opts))
+                        periodogram = None
                         if sweep:
                             yield dict(event="gaps", ranges=[])
                         for msg in iter(lambda: wire.record(reader), None):
@@ -638,6 +650,10 @@ def measure(endpoint, options):
                             if e == "start":
                                 hz = msg["hz"]
                                 fmt = msg["format"]
+                                fs = wire.sample_rate(msg) / factor
+                                periodogram = Spectrum(n, fs, plan.profile, options.get("if_correction", False) or clean_live)
+                                powers.clear()
+                                cv_ring.clear()
                                 buf.clear()
                                 pcm_buf.clear()
                                 stream_started_at = time.monotonic()
@@ -646,6 +662,8 @@ def measure(endpoint, options):
                                     demodder = demod.Demodulator(fs, hz, cfg)
                                 yield dict(msg, span_hz=fs)
                             elif e == "data":
+                                if periodogram is None:
+                                    raise ValueError("received I/Q before start")
                                 saw_data = True
                                 if (
                                     not sweep
@@ -712,6 +730,8 @@ def measure(endpoint, options):
                                     buf.clear()
                                     last = time.monotonic()
                             elif e == "terminal" and stitch is not None:
+                                if periodogram is None:
+                                    raise ValueError("received terminal before start")
                                 power = periodogram.power(np.frombuffer(buf, np.complex64))
                                 stitch.add(hz, periodogram.freq, power, fs)
                                 yield dict(

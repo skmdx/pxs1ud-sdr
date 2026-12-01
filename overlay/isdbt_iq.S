@@ -7,22 +7,25 @@
     .equ done, 0x400
     .equ stream_tag, 0x33535142
     .equ clock_tag, 0x31545142
+    .equ rfclock_tag, 0x31435142
     .equ block_tag, 0x33425149
     /* Request/terminal offsets include the eight-byte Siano header. */
-    .equ status,36
-    .equ stage,40
-    .equ packed_count,44
-    .equ submitted,52
-    .equ frames,60
-    .equ completions,68
-    .equ elapsed,76
-    .equ first_ready,84
-    .equ pack_min,88
-    .equ pack_max,92
-    .equ pack_sum,96
-    .equ cursor,104
-    .equ producer,108
-    .equ sysclk,116
+    .equ pga_code,36
+    .equ status,40
+    .equ stage,44
+    .equ packed_count,48
+    .equ submitted,56
+    .equ frames,64
+    .equ completions,72
+    .equ elapsed,80
+    .equ first_ready,88
+    .equ pack_min,92
+    .equ pack_max,96
+    .equ pack_sum,100
+    .equ cursor,108
+    .equ producer,112
+    .equ sysclk,120
+    .equ pll2_m,124
     .section .entry,"ax"
     jl start
     .section .ts,"ax"
@@ -148,8 +151,9 @@ select_503:
     brlo r13,12,version
     ld_s r0,[r14,8]
     breq r0,clock_tag,clock
+    breq r0,rfclock_tag,rfclock
     brne r0,stream_tag,version
-    cmp r13,120
+    cmp r13,128
     bne version
     bl stream
     b stock_reply
@@ -157,6 +161,11 @@ select_503:
 clock:
     brne r13,16,version
     ld.di r0,[timer]
+    st_s r0,[r14,12]
+    b stock_reply
+rfclock:
+    brne r13,16,version
+    ldw r0,[0xf6ccb8]
     st_s r0,[r14,12]
     b stock_reply
 version:
@@ -173,6 +182,7 @@ version:
     .endm
 /* r16=profile, r17=bank bytes, r18=next bank base, r19=DMA cursor,
    r20=remaining frame banks, r21=unsubmitted banks, r22=unread bytes, r25=TX cursor. */
+    .balign 4
 stream:
     push_s blink
     .irp R,r13,r15,r16,r17,r18,r19,r20,r21,r22,r23,r24,r25,r26,r27
@@ -181,9 +191,15 @@ stream:
     mov r13,state
     mov r15,dma
     mov r0,0
-    .irp off,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116
+    .irp off,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124
     st r0,[r14,\off]
     .endr
+    ld r0,[r14,pga_code]
+    breq r0,0,valid_pga
+    sub r0,r0,6
+    cmp r0,83
+    bhi invalid
+valid_pga:
     ld r0,[r14,12]
     cmp r0,0
     beq invalid
@@ -304,6 +320,17 @@ read_clock:
     ld r1,[r16,20]
     cmp r0,r1
     bne clock_error
+    ldw r0,[0xf6ccb8]
+    st r0,[r14,pll2_m]
+    /* Override only the PGA during DMA ownership. Stock AGC chose the
+       other gain stages at tune time; preserve their fields on restore. */
+    ld r0,[r14,pga_code]
+    breq r0,0,pga_ready
+    ld.di r1,[0x852000]
+    and r1,r1,0x7fc00
+    st r1,[r13,96]
+    bl stock_set_pga
+pga_ready:
     ld r1,[r13,28]
     bclr r1,r1,10
     st.di r1,[r15,0x40]
@@ -872,6 +899,12 @@ producer_done:
     restore 0x14,12
     ld r0,[r13,32]
     st.di r0,[tap]
+    ld r0,[r14,pga_code]
+    breq r0,0,return_loan
+    mov r0,0x852000
+    mov r1,0x7fc00
+    ld r2,[r13,96]
+    bl stock_masked_write
     b return_loan
 clock_error:
     mov r19,6

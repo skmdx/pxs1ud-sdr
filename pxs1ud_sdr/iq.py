@@ -17,7 +17,7 @@ BASE = 0x40260
 TAIL = 0x551a4
 LABEL = 0x52d14
 STOCK = b"SMS-ISDBT 07.03.09 RIO"
-VERSION = b"ISDB-IQ10"
+VERSION = b"ISDB-IQ11"
 OLD_STREAMS = tuple(b"ISDB-IQ1" + suffix for suffix in (b"", b"a", b"b", b"c", b"d")) + (
     b"ISDB-IQ2",
     b"ISDB-IQ3",
@@ -27,7 +27,10 @@ OLD_STREAMS = tuple(b"ISDB-IQ1" + suffix for suffix in (b"", b"a", b"b", b"c", b
     b"ISDB-IQ7",
     b"ISDB-IQ8",
     b"ISDB-IQ9",
+    b"ISDB-IQ10",
 )
+
+
 FREQ_MIN, FREQ_MAX = 32_050_000, 1_255_500_000
 BAND3_START = 356_000_000
 BAND3_LITERALS = (0x40e12, 0x41be6, 0x4b8d0, 0x50d20)
@@ -132,22 +135,28 @@ PROFILES = {
 SIGNED_INTERLEAVED, OFFSET_PAIRED, SIGNED_PAIRED, SIGNED_ROTATED, XOR24_12BIT = range(5)
 
 
+def validate_pga(code):
+    if type(code) is not int or (code != 0 and not 6 <= code <= 89):
+        raise ValueError("PGA code must be 0 (automatic) or 6..89")
+    return code
+
+
 def profile_for_version(name, version=VERSION):
-    if name == "raw14" and version not in (b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", VERSION):
+    if name == "raw14" and version not in (b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", b"ISDB-IQ10", VERSION):
         return LEGACY_RAW14
-    if name == "raw12" and version not in (b"ISDB-IQ9", VERSION):
+    if name == "raw12" and version not in (b"ISDB-IQ9", b"ISDB-IQ10", VERSION):
         return LEGACY_RAW12
     return PROFILES[name]
 
 
 def wire_format(profile, shift, version=VERSION):
     if profile == "full12":
-        if version not in (b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", VERSION) or shift != 4:
+        if version not in (b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", b"ISDB-IQ10", VERSION) or shift != 4:
             raise ValueError("full12 requires IQ5 or newer with shift=4")
         return XOR24_12BIT
     if profile == "fir4":
         return OFFSET_PAIRED
-    if version in (b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", VERSION) and shift == 4:
+    if version in (b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", b"ISDB-IQ10", VERSION) and shift == 4:
         return SIGNED_ROTATED
     if version == b"ISDB-IQ3" and shift == 4:
         return SIGNED_PAIRED
@@ -325,10 +334,11 @@ def recording_metadata(directory):
             meta["banks"] != meta["received"] or meta["overrun"] or meta["decim"] not in ratios):
         raise ValueError("incomplete I/Q recording")
     version = meta["version"].encode()
-    if version in (b"ISDB-IQ3", b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", VERSION):
+    if version in (b"ISDB-IQ3", b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", b"ISDB-IQ10", VERSION):
         profile = profile_for_version(meta["profile"], version)
         profile.validate(meta["banks"], meta["decim"], meta["shift"])
-        rate = profile.rate(meta["decim"])
+        clock = meta["effective_sysclk_hz"] if version == VERSION else profile.sysclk
+        rate = Fraction(clock, 15 * meta["decim"])
         if (meta["rate_num"], meta["rate_den"]) != (rate.numerator, rate.denominator):
             raise ValueError("recording rate disagrees with profile")
         words = profile.words
@@ -349,11 +359,12 @@ def decode(directory, output):
     meta = recording_metadata(directory)
     profile = meta["profile"]
     p = profile_for_version(profile, meta["version"].encode())
-    rate = p.rate(meta["decim"])
+    nominal = p.rate(meta["decim"])
+    rate = Fraction(meta["rate_num"], meta["rate_den"]) if meta["version"].encode() == VERSION else nominal
     data = unpack_iq((directory / p.filename).read_bytes(), meta["wire_format"])
     raw = np.frombuffer(data, dtype="<i2" if p.bit_depth == 12 else "i1")
     lanes = raw.reshape(-1, 2).astype(np.float32)
     with output.open("xb") as out:
         np.savez(out, iq=lanes[:, 0] + 1j * lanes[:, 1], hz=meta["hz"],
-                 nominal_sample_rate=float(rate), rate_num=rate.numerator, rate_den=rate.denominator, profile=profile,
+                 nominal_sample_rate=float(nominal), rate_num=rate.numerator, rate_den=rate.denominator, profile=profile,
                  decim=meta["decim"], shift=meta["shift"], bit_depth=p.bit_depth)
