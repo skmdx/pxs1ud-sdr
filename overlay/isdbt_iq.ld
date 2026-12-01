@@ -11,6 +11,11 @@ stock_done = 0x47194;
 stock_demod_continue = 0x4915a;
 stock_demod_exit = 0x491b6;
 stock_tick_check = 0x4367e;
+stock_lock_check = 0x50d54;
+stock_recalibrate = 0x50d62;
+stock_pll_program = 0x50da0;
+stock_trim_table = 0x440c8;
+full_vco_table = state + 0xfc;
 irq_lock = 0xb64;
 irq_unlock = 0xb94;
 msg_submit = 0x9260;
@@ -25,10 +30,13 @@ SECTIONS {
     .demod 0x49156 : AT(32) { *(.demod) }
     .version 0x50250 : AT(36) { *(.version) }
     .demod_tick 0x4367a : AT(40) { *(.demod_tick) }
-    .probe 0x551a4 : AT(44) { *(.probe) }
+    .rf_tune 0x50d4e : AT(44) { *(.rf_tune) }
+    .rf_trim 0x440c4 : AT(50) { *(.rf_trim) }
+    .probe 0x551a4 : AT(54) { *(.probe) }
     ASSERT(SIZEOF(.entry)==8 && SIZEOF(.ts)==6 && SIZEOF(.callback)==6
         && SIZEOF(.diag)==8 && SIZEOF(.resize)==4 && SIZEOF(.demod)==4
-        && SIZEOF(.version)==4 && SIZEOF(.demod_tick)==4, "wrong hook width")
+        && SIZEOF(.version)==4 && SIZEOF(.demod_tick)==4
+        && SIZEOF(.rf_tune)==6 && SIZEOF(.rf_trim)==4, "wrong hook width")
     ASSERT(profile_stride_ring_end <= profile_stride_slots_start &&
            profile_fir4_ring_end <= profile_fir4_slots_start, "low-rate DMA/TX overlap")
     ASSERT(profile_raw12_ring_end <= dccm+8192 && profile_raw14_ring_end <= dccm+8192,

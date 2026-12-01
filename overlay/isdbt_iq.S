@@ -40,12 +40,18 @@
     beq select_503
     .section .demod_tick,"ax"
     b demod_tick
+    .section .rf_tune,"ax"
+    b select_vco_table
+    nop_s
+    .section .rf_trim,"ax"
+    b trim_vco_table
 
     .section .probe,"ax"
 start:
     mov_s r0, 0
     st r0,[state]
     st r0,[state+4]
+    st r0,[full_vco_table]
     mov r1,descs+28
     mov_s r2,3
 clear_slots:
@@ -1021,6 +1027,35 @@ finish:
     pop \R
     .endr
     pop_s blink
+    j_s [blink]
+/* Stock calibration measures three 12-bit values per capacitor row, then
+   clears the third value in all 64 rows. Keep it for upper VHF. On either
+   boundary crossing run the stock calibration pulse before programming M/SD. */
+select_vco_table:
+    mov r1,0
+    cmp r16,313000000
+    blo vco_policy
+    cmp r16,band3_start
+    mov.lo r1,1
+vco_policy:
+    ld r2,[full_vco_table]
+    cmp r1,r2
+    beq same_vco_table
+    st r1,[full_vco_table]
+    b stock_recalibrate
+same_vco_table:
+    cmp r0,0
+    bne stock_pll_program
+    ld.di r0,[r14,0x6c]
+    b stock_lock_check
+trim_vco_table:
+    ld r1,[full_vco_table]
+    cmp r1,0
+    bne vco_table_ready
+    push_s blink
+    mov_s r0,0
+    b stock_trim_table
+vco_table_ready:
     j_s [blink]
     .balign 4
 code_end:

@@ -8,7 +8,7 @@ import socket
 from . import iq
 
 FREQ_MIN, FREQ_MAX = iq.FREQ_MIN, iq.FREQ_MAX
-GAPS = ((314_000_000, iq.BAND3_START - 1),)
+GAPS = ()
 MAX_LINE = 4096
 RATES = {
     round(iq.PROFILES[name].rate(iq.PROFILES[name].decim) / factor): (name, factor)

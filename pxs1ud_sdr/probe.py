@@ -19,6 +19,7 @@ import time
 import sys
 
 from .iq import (
+    BAND3_START,
     DEFAULT_STOCK,
     FREQ_MIN,
     FREQ_MAX,
@@ -476,7 +477,7 @@ def harmonic_capture(hz, order, if_hz, seconds, directory):
     if abs(if_hz) + 1_200_000 >= fs // 2:
         raise ValueError("IF offset places part of the 2.4 MHz passband outside the input Nyquist interval")
     lo = round(Fraction(hz - if_hz, order))
-    if not FREQ_MIN <= lo < 314_000_000 or not FREQ_MIN <= hz <= FREQ_MAX:
+    if not FREQ_MIN <= lo < BAND3_START or not FREQ_MIN <= hz <= FREQ_MAX:
         raise ValueError("requested RF needs a lockable VHF LO and an in-range RF frequency")
     out_rate = fs // 2
     count = math.ceil(seconds * out_rate)

@@ -49,8 +49,8 @@ def verify_source_tree():
         (ROOT / "overlay/isdbt_iq.ld").read_text(),
         iq.assembler_profiles(),
     )
-    assert built == assembled and len(built) == 4972
-    assert iq.sha256(built).hexdigest() == "e23faeac2e0eb10350ef76fc4be2894c64079455e13e613d28150b63c9bfd52d"
+    assert built == assembled and len(built) == 5086
+    assert iq.sha256(built).hexdigest() == "8295d409c938f853c8eb5e72fa6bdb86fbc70f0e79602ef4d4bae06b477e3574"
     assert data_path("web", "index.html").is_file() and data_path("web", "analyzer.js").is_file()
 
 
@@ -232,7 +232,8 @@ def verify_archives(work):
                                ("ISDB-IQ3", "raw12", 2), ("ISDB-IQ4", "raw14", 3),
                                ("ISDB-IQ5", "full12", 4), ("ISDB-IQ7", "raw14", 3),
                                ("ISDB-IQ8", "raw12", 3), ("ISDB-IQ8", "raw14", 3),
-                               ("ISDB-IQ9", "raw12", 3), ("ISDB-IQ9", "raw14", 3)):
+                               ("ISDB-IQ9", "raw12", 3), ("ISDB-IQ9", "raw14", 3),
+                               ("ISDB-IQ10", "raw12", 3)):
         p = iq.profile_for_version(name, version.encode())
         decim = p.decim or 1
         limit = 1 << (p.bit_depth - 1)
@@ -337,7 +338,7 @@ def verify_rtl_protocol():
                 assert c.recv(2,socket.MSG_WAITALL)==bytes((128,129))
                 with socket.create_connection(address,timeout=3) as second:
                     assert second.recv(12)==b""
-                c.sendall(rtl.COMMAND.pack(1,0) + rtl.COMMAND.pack(1,330_000_000))
+                c.sendall(rtl.COMMAND.pack(1,0) + rtl.COMMAND.pack(1,31_000_000))
                 c.sendall(b"".join(rtl.COMMAND.pack(k,0) for k in (8,9,10,14)))
                 time.sleep(.15)
                 assert events.empty()
@@ -544,12 +545,9 @@ def verify_spectrum_analyzer(work):
                 send(op="sweep", start_hz=312000000, stop_hz=360000000, step_hz=2000000, banks=1, id=2)
                 assert records()[0]["code"] == 5
                 swept = records()
-                assert [(v["hz"], v["reason"]) for v in swept if v["event"] == "skip"] == [
-                    (hz, "VCO gap") for hz in range(314000000, 356000000, 2000000)
-                ]
-                assert [v["hz"] for v in swept if v["event"] == "terminal"] == [
-                    312000000, 356000000, 358000000, 360000000,
-                ]
+                assert not any(v["event"] == "skip" for v in swept)
+                assert [v["hz"] for v in swept if v["event"] == "terminal"] == list(
+                    range(312000000, 360000001, 2000000))
                 send(op="sweep", start_hz=156000000, stop_hz=166000000, step_hz=2000000, banks=1)
                 swept = records()
                 assert [(v["hz"], v["reason"]) for v in swept if v["event"] == "skip"] == [
@@ -703,7 +701,7 @@ def verify_scanner():
         else:
             raise AssertionError(f"accepted invalid frequency {bad!r}")
 
-    # Auto profile splitting skips the 314..356 MHz VCO gap and uses raw14 for every k*90 MHz clock-shift zone.
+    # Auto profile splitting uses raw14 for every k*90 MHz clock-shift zone.
     segs = scanner.split_profile_ranges(76_000_000, 380_000_000, "auto")
     assert [(a, b, p) for a, b, p in segs] == [
         (76_000_000, 83_499_999, "raw12"),
@@ -712,8 +710,8 @@ def verify_scanner():
         (174_500_000, 185_500_000, "raw14"),
         (185_500_001, 264_499_999, "raw12"),
         (264_500_000, 275_500_000, "raw14"),
-        (275_500_001, 313_999_999, "raw12"),
-        (356_000_000, 365_500_000, "raw14"),
+        (275_500_001, 354_499_999, "raw12"),
+        (354_500_000, 365_500_000, "raw14"),
         (365_500_001, 380_000_000, "raw12"),
     ]
 
@@ -1258,7 +1256,8 @@ def disassemble(fd, image, symbols):
     assert instructions(0x466ea, 8)[0x466ea] == "JL 0x00009260"
     hooks = (("JL", "start"), ("B.", "ts_geometry"), ("MOV_S r0", "tx_done"),
              ("JL", "diag_gate"), ("B.", "fixed_ts_size"), ("B.", "demod_guard"),
-             ("BEQ.", "select_503"), ("B.", "demod_tick"))
+             ("BEQ.", "select_503"), ("B.", "demod_tick"),
+             ("B.", "select_vco_table"), ("B.", "trim_vco_table"))
     for (pc, size), (name, target) in zip(iq.HOOKS, hooks, strict=True):
         op = instructions(pc, size)[pc]
         assert op.startswith(name) and int(op.split("0x")[-1], 16) == symbols[target], (hex(pc), op)
@@ -1281,7 +1280,7 @@ def disassemble(fd, image, symbols):
             dest = int(target[1], 16)
             if dest not in tail:
                 externals.add(dest)
-    assert externals == {0x445f0, 0x425c8, 0x505e4, 0x509c6, 0xb64, 0xb94, 0x9260, 0x4f4c0, 0x46068, 0x4c564, 0x4dbf8, 0x47194, 0x4915a, 0x491b6, 0x4367e}, externals
+    assert externals == {0x445f0, 0x425c8, 0x505e4, 0x509c6, 0xb64, 0xb94, 0x9260, 0x4f4c0, 0x46068, 0x4c564, 0x4dbf8, 0x47194, 0x4915a, 0x491b6, 0x4367e, 0x50d62, 0x50d54, 0x50da0, 0x440c8}, externals
 
 
 LOOPS = (("pack_checked", "pack_checked_end"), ("pack_full_range", "full_range_last"),
@@ -1468,11 +1467,27 @@ def firmware(language, image, syms):
     pack = probe.pack
     state, desc = syms["state"], syms["descs"]
     m.word(state, 13)
+    policy = syms["full_vco_table"]
+    m.word(policy, 1)
     m.write(desc, b"\xaa" * 128)
     m.enter(0x40262)
     m.until(0x445f0)
     assert m.word(state) == 0 and all(m.word(desc + i * 32 + 28) == 0 for i in range(3))
     assert m.request(503) == iq.VERSION
+    assert m.word(policy) == 0
+    for hz, cached, target, keep in (
+        (312999999, 0, 0x50d54, 0), (313000000, 1, 0x50d62, 1),
+        (335000000, 1, 0x50da0, 1), (355999999, 0, 0x50d54, 1),
+        (356000000, 1, 0x50d62, 0), (399000000, 1, 0x50da0, 0),
+    ):
+        m.enter(0x50d4e)
+        m.reg("r0", cached)
+        m.reg("r14", 0x851fa8)
+        m.reg("r16", hz)
+        assert m.until(0x50d54, 0x50d62, 0x50da0) == target
+        assert m.word(policy) == keep
+        m.enter(0x440c4)
+        assert m.until(0x440c8, RETURN) == (RETURN if keep else 0x440c8)
     # Main tune, offset adjustment and WBO correction must agree with RF routing.
     for hz, band, ref in ((355999999, 2, 1500000), (356000000, 3, 24000000),
                           (359000000, 3, 24000000)):
@@ -1609,6 +1624,9 @@ def firmware(language, image, syms):
         m.dma_control.clear()
         base, size = p.ring_base, 4*p.words
         period = round(1000000*p.words/p.rate(1))
+        # Cross the ring boundary with a still-unambiguous cursor delta.
+        # At 1 MHz raw12 and raw14 hit the independent lap timeout first.
+        near_lap = round(925000 * (p.ring_banks - 1) * p.words / p.rate(1))
         # Deterministic hardware peripheral model. The stock frequency readback
         # executes from the image. Only the PLL service itself is intercepted.
         def apply():
@@ -1686,7 +1704,7 @@ def firmware(language, image, syms):
             tick = 2
             if fault=="post":
                 m.word(DMA+0x24,base)
-                tick = (p.ring_banks-1)*period
+                tick = near_lap
             if fault=="pre" and seen==p.frame_banks(0,decim):
                 m.word(DMA+0x24,base+((seen+1)%p.ring_banks)*size)
                 tick=period
@@ -1725,7 +1743,7 @@ def firmware(language, image, syms):
             pending[ptr] = (addr,body)
             if fault=="pre":
                 m.word(DMA+0x24,base+(seen%p.ring_banks)*size)
-                m.word(timer,(m.word(timer)-(p.ring_banks-1)*period)&0xffffffff)
+                m.word(timer,(m.word(timer)-near_lap)&0xffffffff)
             if fault not in ("queue", "delayed_tx", "stuck_tx"):
                 m.callback(tx_done,ptr)
                 pending.pop(ptr)

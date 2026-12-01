@@ -2,7 +2,7 @@
 
 PLEX PX-S1UD（USB ID `3275:0080`、Siano SMS2270 RIO）で広帯域 I/Q キャプチャ・ネットワーク配信を行うツールと、J.83 Annex C（ISDB-C）64-QAM 復調器の実装です。
 
-リポジトリには純正ファームウェアやビルド済みバイナリを含めていません。ビルド時にソースからアセンブルした RAM パッチ（`ISDB-IQ9`）を、実行環境の `/lib/firmware/isdbt_rio.inp`（`SMS-ISDBT 07.03.09 RIO`）へメモリ上で合成してチューナの SRAM にロードします。
+リポジトリには純正ファームウェアやビルド済みバイナリを含めていません。ビルド時にソースからアセンブルした RAM パッチ（`ISDB-IQ10`）を、実行環境の `/lib/firmware/isdbt_rio.inp`（`SMS-ISDBT 07.03.09 RIO`）へメモリ上で合成してチューナの SRAM にロードします。
 
 ## プロファイル一覧
 
@@ -55,13 +55,14 @@ pxs1ud-iq stream 435000000 --profile raw12 > stream.iq
 
 取得時間は `--seconds`（秒指定、端数は 1 バンク単位で切り上げ、最大 340 秒）または `--banks`（DMA バンク数）で指定します。`stream` で長さを省略すると `Ctrl-C` で止めるまで出力し続けます。
 
-335 MHz帯は、受信機を接続したホストで次のコマンドで記録できます。
+335 MHz に直接同調して I/Q を記録するには、受信機を接続したホストで次のコマンドを実行します。
 
 ```sh
-pxs1ud-iq harmonic 335000000 iq335 --seconds 2
+pxs1ud-iq capture 335000000 iq335 --profile raw12 --seconds 2
+pxs1ud-iq decode iq335 iq335.npz
 ```
 
-`iq335/rf.sigmf-meta` と `rf.sigmf-data` が、指定RF周波数を中心とする3 Mspsの複素float32 I/Qです。既定はVHF局発の3次混合で、周波数軸の反転を補正します。`--order 5` で別の局発から同じ帯域を確認できます。他の周波数からの混入を見分けるには、次数または `--if-hz`（RF周波数と局発高調波の差）を変え、同じRF周波数に信号が残るか比較します。
+高調波受信と比較するには `pxs1ud-iq harmonic 335000000 iq335-h3 --seconds 2` を使います。VHF 局発の3次混合で得た I/Q の周波数軸を補正し、3 Msps の複素 float32 を SigMF 形式で保存します。`--order 5` または `--if-hz` で局発を変えて比較できます。
 
 ## ネットワーク配信とスペクトラムアナライザ
 
@@ -73,7 +74,7 @@ pxs1ud-iq harmonic 335000000 iq335 --seconds 2
 pxs1ud-rtl-tcp --host 127.0.0.1 --rtl-tcp-port 1234 --iq-port 1235 --iq-unix /run/user/1000/pxs1ud-iq.sock
 ```
 
-- **受信周波数範囲**: `32.05–1,255.5 MHz`（VCO がロックしない `314 MHz` 以上 `356 MHz` 未満はスイープ時に自動スキップ）
+- **受信周波数範囲**: `32.05–1,255.5 MHz`。335 MHz 帯も通常のスイープに含まれます。
 - **`rtl_tcp` ポート**: 符号なし 8 bit のインターリーブ I/Q を出力します。要求されたサンプルレートは最寄りの対応値（1 / 1.2 / 1.5 / 2 / 2.4 / 3 / 6 / 12 / 14.8 Msps）に丸められます。
 
 ### `pxs1ud-specan`

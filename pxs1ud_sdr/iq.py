@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
-"""ISDB-IQ9 overlay image builder, wire-format converters and capture archive decoder."""
+"""ISDB overlay image builder, wire-format converters and capture archive decoder."""
 import ctypes
 from dataclasses import dataclass
 from fractions import Fraction
@@ -17,7 +17,7 @@ BASE = 0x40260
 TAIL = 0x551a4
 LABEL = 0x52d14
 STOCK = b"SMS-ISDBT 07.03.09 RIO"
-VERSION = b"ISDB-IQ9"
+VERSION = b"ISDB-IQ10"
 OLD_STREAMS = tuple(b"ISDB-IQ1" + suffix for suffix in (b"", b"a", b"b", b"c", b"d")) + (
     b"ISDB-IQ2",
     b"ISDB-IQ3",
@@ -26,6 +26,7 @@ OLD_STREAMS = tuple(b"ISDB-IQ1" + suffix for suffix in (b"", b"a", b"b", b"c", b
     b"ISDB-IQ6",
     b"ISDB-IQ7",
     b"ISDB-IQ8",
+    b"ISDB-IQ9",
 )
 FREQ_MIN, FREQ_MAX = 32_050_000, 1_255_500_000
 BAND3_START = 356_000_000
@@ -57,7 +58,8 @@ SEL11_ROWS = ((0x52bac, 0x0003006b), (0x52bd0, 0x0004006b))
 SEL11_SYSCLK_LITERAL = 0x4dc48
 STOCK_SHA256 = "054520642d5d09cb7ab7d08dbd6fd9ba9365de56adf2e7d7d06927f9845ff818"
 HOOKS = ((0x40262, 8), (0x425c2, 6), (0x42692, 6), (0x487f2, 8),
-         (0x4312c, 4), (0x49156, 4), (0x50250, 4), (0x4367a, 4))
+         (0x4312c, 4), (0x49156, 4), (0x50250, 4), (0x4367a, 4),
+         (0x50d4e, 6), (0x440c4, 4))
 DCCM = 0xf68704
 BACKUP = 0xe51000
 TX_BASE = BACKUP + 8192
@@ -131,21 +133,21 @@ SIGNED_INTERLEAVED, OFFSET_PAIRED, SIGNED_PAIRED, SIGNED_ROTATED, XOR24_12BIT = 
 
 
 def profile_for_version(name, version=VERSION):
-    if name == "raw14" and version not in (b"ISDB-IQ7", b"ISDB-IQ8", VERSION):
+    if name == "raw14" and version not in (b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", VERSION):
         return LEGACY_RAW14
-    if name == "raw12" and version != VERSION:
+    if name == "raw12" and version not in (b"ISDB-IQ9", VERSION):
         return LEGACY_RAW12
     return PROFILES[name]
 
 
 def wire_format(profile, shift, version=VERSION):
     if profile == "full12":
-        if version not in (b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", VERSION) or shift != 4:
+        if version not in (b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", VERSION) or shift != 4:
             raise ValueError("full12 requires IQ5 or newer with shift=4")
         return XOR24_12BIT
     if profile == "fir4":
         return OFFSET_PAIRED
-    if version in (b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", VERSION) and shift == 4:
+    if version in (b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", VERSION) and shift == 4:
         return SIGNED_ROTATED
     if version == b"ISDB-IQ3" and shift == 4:
         return SIGNED_PAIRED
@@ -155,7 +157,7 @@ def wire_format(profile, shift, version=VERSION):
 def assembler_profiles():
     """Emit the fixed-width records consumed by the ARC polling loop."""
     lines = [f".equ dccm, {DCCM}", f".equ backup, {BACKUP}", ".global state",
-             f".equ state, {STATE}"]
+             f".equ state, {STATE}", f".equ band3_start, {BAND3_START}"]
     for name, p in PROFILES.items():
         end = p.ring_base + 4 * p.words * p.ring_banks
         limit = DCCM + 8192 if p.ring_base == DCCM else p.slots[0]
@@ -323,7 +325,7 @@ def recording_metadata(directory):
             meta["banks"] != meta["received"] or meta["overrun"] or meta["decim"] not in ratios):
         raise ValueError("incomplete I/Q recording")
     version = meta["version"].encode()
-    if version in (b"ISDB-IQ3", b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", VERSION):
+    if version in (b"ISDB-IQ3", b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", VERSION):
         profile = profile_for_version(meta["profile"], version)
         profile.validate(meta["banks"], meta["decim"], meta["shift"])
         rate = profile.rate(meta["decim"])
