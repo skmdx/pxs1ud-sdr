@@ -763,9 +763,14 @@ def _open_receiver(endpoint, retries=5):
     for attempt in range(retries):
         sock = wire.connect(endpoint)
         reader = sock.makefile("rb")
-        greeting = wire.record(reader)
-        if greeting["event"] == "ready":
-            return sock, reader
+        try:
+            greeting = wire.record(reader)
+            if greeting["event"] == "ready":
+                return sock, reader
+        except BaseException:
+            reader.close()
+            sock.close()
+            raise
         reader.close()
         sock.close()
         if greeting["event"] != "busy" or attempt + 1 == retries:
@@ -2081,6 +2086,14 @@ def print_entropy_report(result, show_rejected=False):
 
 
 def main(argv=None):
+    try:
+        return _scan_cli(argv)
+    except wire.ReceiverPreempted as exc:
+        print(f"pxs1ud-scan: {exc}", file=sys.stderr)
+        return 1
+
+
+def _scan_cli(argv):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("start", help="start frequency (e.g. 76M, 128M, 435000000)")
     ap.add_argument("stop", help="stop frequency (e.g. 108M, 138M, 960M)")

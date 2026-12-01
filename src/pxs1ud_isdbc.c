@@ -160,7 +160,8 @@ static int sr_read_exact(sock_reader *r, uint8_t *dst, size_t n)
         size_t take = r->len - r->pos;
         if (take > n - got)
             take = n - got;
-        memcpy(dst + got, r->buf + r->pos, take);
+        if (dst)
+            memcpy(dst + got, r->buf + r->pos, take);
         r->pos += take;
         got += take;
     }
@@ -273,7 +274,7 @@ static int connect_endpoint(const char *endpoint)
 enum wire_field { ID, HZ, RATE_NUM, RATE_DEN, FORMAT, BANKS, DECIM, SHIFT, LENGTH,
                   RECEIVED, OVERRUN, CODE, WIRE_FIELDS };
 typedef struct {
-    const char *event, *profile;
+    const char *event, *profile, *cause;
     long long value[WIRE_FIELDS];
 } wire_header;
 
@@ -315,7 +316,7 @@ static bool parse_header(char *line, wire_header *h)
         "id", "hz", "rate_num", "rate_den", "format", "banks", "decim", "shift",
         "n", "received", "overrun", "code"
     };
-    h->event = h->profile = NULL;
+    h->event = h->profile = h->cause = NULL;
     for (int i = 0; i < WIRE_FIELDS; i++)
         h->value[i] = -1;
     char *p = skip_space(line);
@@ -333,7 +334,8 @@ static bool parse_header(char *line, wire_header *h)
             if (!s)
                 return false;
             const char **field = !strcmp(key, "event") ? &h->event :
-                                 !strcmp(key, "profile") ? &h->profile : NULL;
+                                 !strcmp(key, "profile") ? &h->profile :
+                                 !strcmp(key, "cause") ? &h->cause : NULL;
             if (field) {
                 if (*field)
                     return false;
@@ -1708,14 +1710,52 @@ static void usage(const char *argv0)
             argv0);
 }
 
+static const char *read_receiver_header(sock_reader *sr, char *line, size_t size, wire_header *h)
+{
+    if (sr_readline(sr, line, size) <= 0 || !parse_header(line, h))
+        return "incomplete or invalid receiver header";
+    if (!strcmp(h->event, "error") && h->cause && !strcmp(h->cause, "preempted"))
+        return "receiver taken over by a newer connection";
+    return NULL;
+}
+
+static const char *request_stream(sock_reader *sr, int id, uint64_t hz, const char *profile,
+                                  uint64_t banks, long long expected_rate)
+{
+    char req[256], line[4097];
+    snprintf(req, sizeof(req),
+             "{\"op\":\"stream\",\"id\":%d,\"hz\":%llu,\"profile\":\"%s\",\"decim\":1,\"shift\":4,\"banks\":%llu}\n",
+             id, (unsigned long long)hz, profile, (unsigned long long)banks);
+    if (write_all(sr->fd, req, strlen(req)))
+        return "failed to request receiver stream";
+    wire_header h;
+    for (;;) {
+        const char *error = read_receiver_header(sr, line, sizeof(line), &h);
+        if (error)
+            return error;
+        if (id == 1 || h.value[ID] != id - 1)
+            break;
+        /* The previous capture can still have complete records in the socket. */
+        if (!strcmp(h.event, "data")) {
+            long long n = h.value[LENGTH];
+            if (n <= 0 || n > 65536 || sr_read_exact(sr, NULL, (size_t)n) <= 0)
+                return "invalid data while draining previous stream";
+        } else if (strcmp(h.event, "terminal") && strcmp(h.event, "end") && strcmp(h.event, "error"))
+            return "unexpected event while draining previous stream";
+    }
+    if (!strcmp(h.event, "start") && h.value[ID] == id && h.profile &&
+        !strcmp(h.profile, profile) && h.value[HZ] == (long long)hz &&
+        h.value[BANKS] == (long long)banks && h.value[DECIM] == 1 && h.value[SHIFT] == 4 &&
+        h.value[RATE_NUM] == expected_rate && h.value[RATE_DEN] == 1 &&
+        h.value[FORMAT] == (!strcmp(profile, "full12") ? 4 : 3))
+        return NULL;
+    return "receiver did not start the requested stream";
+}
+
 static int open_stream(const char *endpoint, uint64_t hz, const char *profile, uint64_t banks,
                        long long expected_rate, sock_reader *sr)
 {
-    const int max_busy_retries = 200; /* up to ~3 s during rapid channel switches */
-    char req[256];
-    snprintf(req, sizeof(req),
-             "{\"op\":\"stream\",\"id\":1,\"hz\":%llu,\"profile\":\"%s\",\"decim\":1,\"shift\":4,\"banks\":%llu}\n",
-             (unsigned long long)hz, profile, (unsigned long long)banks);
+    const int max_busy_retries = 200; /* Older servers can reply busy. */
     char line[4097];
 
     for (int attempt = 0; attempt <= max_busy_retries && !g_stop; attempt++) {
@@ -1727,9 +1767,10 @@ static int open_stream(const char *endpoint, uint64_t hz, const char *profile, u
         sr->pos = sr->len = 0;
         sr->fd = fd;
         wire_header h;
-        if (sr_readline(sr, line, sizeof(line)) <= 0 || !parse_header(line, &h)) {
+        const char *error = read_receiver_header(sr, line, sizeof(line), &h);
+        if (error) {
             close_receiver(fd);
-            fprintf(stderr, "pxs1ud-isdbc: invalid receiver greeting\n");
+            fprintf(stderr, "pxs1ud-isdbc: %s\n", error);
             return -1;
         }
         if (!strcmp(h.event, "busy")) {
@@ -1742,15 +1783,11 @@ static int open_stream(const char *endpoint, uint64_t hz, const char *profile, u
             nanosleep(&ts, NULL);
             continue;
         }
-        if (!strcmp(h.event, "ready") && !write_all(fd, req, strlen(req)) &&
-            sr_readline(sr, line, sizeof(line)) > 0 && parse_header(line, &h) &&
-            !strcmp(h.event, "start") && h.value[ID] == 1 && h.profile &&
-            !strcmp(h.profile, profile) && h.value[HZ] == (long long)hz &&
-            h.value[BANKS] == (long long)banks && h.value[DECIM] == 1 && h.value[SHIFT] == 4 &&
-            h.value[RATE_NUM] == expected_rate && h.value[RATE_DEN] == 1 &&
-            h.value[FORMAT] == (!strcmp(profile, "full12") ? 4 : 3))
+        error = !strcmp(h.event, "ready") ? request_stream(sr, 1, hz, profile, banks, expected_rate)
+                                          : "unexpected receiver greeting";
+        if (!error)
             return fd;
-        fprintf(stderr, "pxs1ud-isdbc: receiver did not start the requested stream\n");
+        fprintf(stderr, "pxs1ud-isdbc: %s\n", error);
         close_receiver(fd);
         return -1;
     }
@@ -1886,11 +1923,11 @@ int main(int argc, char **argv)
     char line[4097];
 
     while (!g_stop && !tsmf.write_err) {
-        int rc = sr_readline(&sr, line, sizeof(line));
         wire_header h;
-        if (rc <= 0 || !parse_header(line, &h) || h.value[ID] != 1) {
+        const char *error = read_receiver_header(&sr, line, sizeof(line), &h);
+        if (error || h.value[ID] != 1 + cal_retries) {
             if (!g_stop) {
-                fprintf(stderr, "pxs1ud-isdbc: incomplete or invalid receiver stream\n");
+                fprintf(stderr, "pxs1ud-isdbc: %s\n", error ? error : "unexpected receiver stream ID");
                 exit_code = 1;
             }
             break;
@@ -1954,9 +1991,10 @@ int main(int argc, char **argv)
                     if (!demod_calibrate(&dem, cal_buf, cal_samples, &p4_snr)) {
                         if (cal_retries < 2 && !g_stop) {
                             cal_retries++;
-                            close_receiver(fd);
-                            fd = open_stream(endpoint, hz, profile, banks, rate_hz, &sr);
-                            if (fd < 0) {
+                            error = request_stream(&sr, 1 + cal_retries, hz, profile, banks, rate_hz);
+                            if (error) {
+                                if (!g_stop)
+                                    fprintf(stderr, "pxs1ud-isdbc: %s\n", error);
                                 exit_code = g_stop ? 0 : 1;
                                 break;
                             }

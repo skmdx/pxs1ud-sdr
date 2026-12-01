@@ -127,6 +127,8 @@ def record(reader):
     if len(head) > MAX_LINE or not head.endswith(b"\n"):
         raise ValueError("invalid native header")
     msg = json.loads(head)
+    if msg["event"] == "error" and msg.get("cause") == "preempted":
+        raise ReceiverPreempted(msg["reason"])
     if msg["event"] == "data":
         n = msg["n"]
         if not 0 < n <= 65536:
@@ -135,3 +137,7 @@ def record(reader):
         if len(msg["data"]) != n:
             raise EOFError("truncated native data")
     return msg
+
+
+class ReceiverPreempted(RuntimeError):
+    """A newer session owns the device. Retrying would interrupt it."""

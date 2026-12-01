@@ -65,7 +65,7 @@ pxs1ud-iq harmonic 335000000 iq335-h3 --seconds 2
 
 ### `pxs1ud-rtl-tcp`
 
-標準の `rtl_tcp` クライアント（SDR++、GQRX など、デフォルト `:1234`）とネイティブ I/Q クライアント（デフォルト `:1235`、`--iq-unix PATH` で Unix ドメインソケットも併用可）向けに待ち受けます。同時接続は 1 クライアントずつの排他制御です。起動時に現行パッチが未適用であれば自動でロードします（ファームウェアのパス指定は `--stock FILE`）。
+標準の `rtl_tcp` クライアント（SDR++、GQRX など、デフォルト `:1234`）とネイティブ I/Q クライアント（デフォルト `:1235`、`--iq-unix PATH` で Unix ドメインソケットも併用可）向けに待ち受けます。最後に受け付けた接続が受信機を使います。SDR を接続すると進行中の ISDB-C 録画はその時点で中断し、逆に `pxs1ud-isdbc` を起動すると使用中の SDR 接続が切れます。サーバーは先の受信処理を停止し、USB 転送の後処理を終えてから次の接続に渡します。起動時に現行パッチが未適用であれば自動でロードします（ファームウェアのパス指定は `--stock FILE`）。
 
 ```sh
 pxs1ud-rtl-tcp --host 127.0.0.1 --rtl-tcp-port 1234 --iq-port 1235 --iq-unix /run/user/1000/pxs1ud-iq.sock
@@ -108,7 +108,7 @@ pxs1ud-scan --entropy --pga 18 --dwell 5 398M 400M
 
 ### ネイティブ I/Q プロトコルとデータ形式
 
-ネイティブポート（デフォルト `:1235` または `--iq-unix`）は 1 行 1 JSON でやり取りします。接続するとまず `ready` または `busy` が返ります。
+ネイティブポート（デフォルト `:1235` または `--iq-unix`）は 1 行 1 JSON でやり取りします。受信機を引き継ぐと `ready` が返ります。次の接続に引き継がれた側は `cause` が `preempted` の `error` を受け取って終了します。
 
 - **リクエスト**: `op` に `stream`（`hz`）、`sweep`（`start_hz`, `stop_hz`, `step_hz`, `banks`）、または `stop`（接続維持のまま現行取得を停止）を指定します。共通項目は `profile`, `decim`, `shift`, `ppm`, `pga`, `id` です。
 - **レスポンス**: `start`（`rate_num / rate_den` に公称レート、`effective_rate_num / effective_rate_den` に選局後の実効レート）、直後に `n` バイトの生データが続く `data`、取得バンク数と終了コードを持つ `terminal`、最後に `end` が返ります（スイープ中のロック失敗時は `skip`、エラー時は `error`）。

@@ -287,12 +287,15 @@ def native_capture(plan, emit, stop):
 
 
 class NativeSender:
-    def __init__(self, client):
+    def __init__(self, client, stopping):
         self.client = client
+        self.stopping = stopping
         self.lock = threading.Lock()
 
     def __call__(self, msg, data=None):
         with self.lock:
+            if self.stopping.is_set():
+                return
             self.client.sendall(wire.line(msg))
             if data is not None:
                 self.client.sendall(data)
@@ -304,7 +307,7 @@ def native_session(client, shutdown, capture):
         # Unix sockets have no TCP receive window. Buffer the incoming I/Q
         # while the client calibrates and replays its first 131072 samples.
         client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * 1024 * 1024)
-    emit = NativeSender(client)
+    emit = NativeSender(client, shutdown)
     stopping = threading.Event()
 
     def run(plan, stop):
@@ -321,6 +324,7 @@ def native_session(client, shutdown, capture):
     emit({"event": "ready"})
     buf = bytearray()
     pending = worker = None
+    last_id = 0
     try:
         with selectors.DefaultSelector() as sel:
             sel.register(client, selectors.EVENT_READ)
@@ -348,6 +352,8 @@ def native_session(client, shutdown, capture):
                         raise ValueError("expected a JSON object")
                     try:
                         pending = None if obj.get("op") == "stop" else wire.Plan.parse(obj)
+                        if pending is not None:
+                            last_id = pending.id
                     except (TypeError, ValueError) as e:
                         emit(dict(event="error", id=obj.get("id"), reason=str(e)))
                         continue
@@ -358,23 +364,28 @@ def native_session(client, shutdown, capture):
         stopping.set()
         if worker is not None:
             worker.join()
+    return last_id
 
 
 def serve(listener, shutdown, capture=receive, native_listener=None, native=native_capture, unix_listener=None):
-    """One session thread owns the device until its final USB drain completes."""
+    """Hand the receiver to the latest accepted connection after the old capture drains."""
 
-    def handle(client, is_native):
+    def handle(client, is_native, stop):
         with client:
             try:
                 if is_native:
-                    native_session(client, shutdown, native)
+                    last_id = native_session(client, stop, native)
+                    if last_id is not None and not shutdown.is_set():
+                        client.sendall(wire.line(dict(event="error", id=last_id, cause="preempted",
+                                                      reason="receiver taken over by a newer connection")))
                 else:
-                    session(client, shutdown, capture)
+                    session(client, stop, capture)
             except (OSError, ValueError) as exc:
                 LOG.info("client closed: %s", exc)
         LOG.info("idle")
 
     owner = None
+    stop = threading.Event()
     with selectors.DefaultSelector() as sel:
         sel.register(listener, selectors.EVENT_READ, (listener, False))
         if native_listener:
@@ -386,18 +397,18 @@ def serve(listener, shutdown, capture=receive, native_listener=None, native=nati
                 for key, _ in sel.select(0.1):
                     port, is_native = key.data
                     client, _ = port.accept()
-                    if owner and owner.is_alive():
-                        with client:
-                            if is_native:
-                                try:
-                                    client.sendall(wire.line(dict(event="busy")))
-                                except OSError:
-                                    pass
-                        continue
-                    owner = threading.Thread(target=handle, args=(client, is_native))
+                    if owner:
+                        stop.set()
+                        owner.join()
+                    if shutdown.is_set():
+                        client.close()
+                        return
+                    stop = threading.Event()
+                    owner = threading.Thread(target=handle, args=(client, is_native, stop))
                     owner.start()
         finally:
             if owner:
+                stop.set()
                 owner.join()
 
 

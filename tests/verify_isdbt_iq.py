@@ -219,6 +219,7 @@ def host(work, isdbc_exe):
         assert executed == [704]
     verify_rtl_dsp()
     verify_rtl_protocol()
+    verify_takeover(work, isdbc_exe)
     verify_spectrum_analyzer(work)
     verify_scanner()
     verify_demodulator()
@@ -340,8 +341,6 @@ def verify_rtl_protocol():
                 c.sendall(burst[:7]); c.sendall(burst[7:])
                 assert events.get(timeout=3)==("tune",334_999_330,2_400_000)
                 assert c.recv(2,socket.MSG_WAITALL)==bytes((128,129))
-                with socket.create_connection(address,timeout=3) as second:
-                    assert second.recv(12)==b""
                 c.sendall(rtl.COMMAND.pack(1,0) + rtl.COMMAND.pack(1,31_000_000))
                 c.sendall(b"".join(rtl.COMMAND.pack(k,0) for k in (8,9,10,14)))
                 time.sleep(.15)
@@ -350,7 +349,10 @@ def verify_rtl_protocol():
                 assert events.get(timeout=3)==("idle",)
                 assert events.get(timeout=3)==("tune",787_998_424,14_800_000)
                 assert c.recv(2,socket.MSG_WAITALL)==bytes((128,129))
-            assert events.get(timeout=3)==("idle",)
+                with socket.create_connection(address,timeout=3) as second:
+                    assert second.recv(12,socket.MSG_WAITALL) == rtl.HEADER
+                    assert c.recv(1) == b""
+                    assert events.get(timeout=3) == ("idle",)
         finally:
             shutdown.set()
             thread.join(4)
@@ -401,6 +403,82 @@ def verify_rtl_protocol():
                 dropped += 1
         assert dropped > 0 and time.monotonic() - t0 < 0.2
     print("rtl_tcp protocol, retune, exclusion and backpressure alignment passed")
+
+
+def verify_takeover(work, isdbc_exe):
+    from contextlib import ExitStack
+    import queue
+    import select
+    import socket
+    import threading
+
+    events = queue.Queue()
+    shutdown = threading.Event()
+    allow_drain = threading.Event()
+
+    def capture(settings, client, stop):
+        events.put("rtl started")
+        stop.wait()
+        events.put("rtl stopping")
+        assert allow_drain.wait(5)
+        events.put("rtl drained")
+
+    def native_capture(plan, emit, stop):
+        emit(plan.header(plan.start))
+        events.put("native started")
+        stop.wait()
+        events.put("native drained")
+
+    with (socket.create_server(("127.0.0.1", 0)) as rtl,
+          socket.create_server(("127.0.0.1", 0)) as iq_port,
+          TemporaryDirectory(dir=work) as directory, socket.socket(socket.AF_UNIX) as local):
+        path = str(Path(directory).resolve() / "iq.sock")
+        local.bind(path)
+        local.listen()
+        thread = threading.Thread(target=rtl_tcp.serve,
+                                  args=(rtl, shutdown, capture, iq_port, native_capture, local))
+        thread.start()
+        try:
+            with ExitStack() as clients:
+                def launch(*args):
+                    proc = clients.enter_context(subprocess.Popen(args, stdout=subprocess.DEVNULL,
+                                                                  stderr=subprocess.PIPE))
+                    clients.callback(proc.kill)
+                    return proc
+
+                first = clients.enter_context(socket.create_connection(rtl.getsockname(), timeout=3))
+                assert first.recv(12, socket.MSG_WAITALL) == rtl_tcp.HEADER
+                assert events.get(timeout=3) == "rtl started"
+                second = clients.enter_context(wire.connect(path))
+                reader = clients.enter_context(second.makefile("rb"))
+                assert events.get(timeout=3) == "rtl stopping"
+                assert not select.select([second], [], [], 0)[0]
+                allow_drain.set()
+                assert wire.record(reader)["event"] == "ready"
+                assert events.get(timeout=3) == "rtl drained" and first.recv(1) == b""
+
+                programs = [launch(sys.executable, "-m", "pxs1ud_sdr.scan", "--entropy",
+                                   "--receiver", path, "410M", "430M")]
+                notice = json.loads(reader.readline())
+                assert (notice["event"], notice["cause"], notice["id"]) == ("error", "preempted", 0)
+                assert events.get(timeout=5) == "native started"
+                if isdbc_exe:
+                    host, port = iq_port.getsockname()
+                    programs.append(launch(isdbc_exe, "--channel", "435", "--endpoint", f"{host}:{port}"))
+                    assert events.get(timeout=3) == "native drained"
+                    assert events.get(timeout=3) == "native started"
+                last = clients.enter_context(socket.create_connection(rtl.getsockname(), timeout=3))
+                assert last.recv(12, socket.MSG_WAITALL) == rtl_tcp.HEADER
+                assert events.get(timeout=3) == "native drained"
+                for proc in programs:
+                    log = proc.communicate(timeout=3)[1]
+                    assert proc.returncode == 1 and b"taken over by a newer connection" in log, log
+                    assert b"Traceback" not in log, log
+        finally:
+            allow_drain.set()
+            shutdown.set()
+            thread.join(5)
+        assert not thread.is_alive()
 
 
 def verify_spectrum_analyzer(work):
@@ -515,15 +593,6 @@ def verify_spectrum_analyzer(work):
                 client.makefile("rb") as reader,
             ):
                 assert wire.record(reader)["event"] == "ready"
-                with wire.connect(local_path) as c, c.makefile("rb") as local_reader:
-                    assert wire.record(local_reader)["event"] == "busy"
-                with socket.create_connection(rtl.getsockname(), timeout=3) as other:
-                    assert other.recv(12) == b""
-                with (
-                    socket.create_connection(address, timeout=3) as other,
-                    other.makefile("rb") as busy,
-                ):
-                    assert wire.record(busy)["event"] == "busy"
 
                 def send(**args):
                     client.sendall(wire.line(args))
@@ -1086,12 +1155,12 @@ def verify_standalone_samples(exe, work, name, samples, expected, multiplex, car
         with subprocess.Popen([exe, "--endpoint", endpoint, "--channel", "435:0x1234" if multiplex else "435",
                                "--profile", name, "--seconds", str(seconds), "--stats"], stdout=out,
                               stderr=subprocess.PIPE) as proc:
-            for attempt in range(1 if carrier else 3):
-                with listener.accept()[0] as client, client.makefile("rb") as reader:
-                    client.settimeout(10)
-                    client.sendall(wire.line(dict(event="ready")))
+            with listener.accept()[0] as client, client.makefile("rb") as reader:
+                client.settimeout(10)
+                client.sendall(wire.line(dict(event="ready")))
+                for attempt in range(1 if carrier else 3):
                     plan = wire.Plan.parse(json.loads(reader.readline()))
-                    assert plan.banks == banks
+                    assert plan.banks == banks and plan.id == 1 + attempt
                     client.sendall(wire.line(plan.header(plan.start)))
                     try:
                         for pos in range(0, len(data), 16001):
