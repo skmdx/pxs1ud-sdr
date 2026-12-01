@@ -14,6 +14,7 @@ import signal
 import queue
 import threading
 import struct
+import tempfile
 import time
 import sys
 
@@ -21,6 +22,7 @@ from .iq import (
     DEFAULT_STOCK,
     FREQ_MIN,
     FREQ_MAX,
+    IQDecimator,
     OLD_STREAMS,
     PROFILES,
     STOCK,
@@ -465,6 +467,75 @@ def acquire(connection, hz, banks, filtering, ratio, shift, settle_ms, output, *
             raise ClockError("receiver did not return to the control loop")
 
 
+def harmonic_capture(hz, order, if_hz, seconds, directory):
+    """Record RF mixed by an odd VHF LO harmonic, with increasing RF on the I/Q axis."""
+    import numpy as np
+
+    profile = PROFILES["fir4"]
+    fs = int(profile.rate(profile.decim))
+    if abs(if_hz) + 1_200_000 >= fs // 2:
+        raise ValueError("IF offset places part of the 2.4 MHz passband outside the input Nyquist interval")
+    lo = round(Fraction(hz - if_hz, order))
+    if not FREQ_MIN <= lo < 314_000_000 or not FREQ_MIN <= hz <= FREQ_MAX:
+        raise ValueError("requested RF needs a lockable VHF LO and an in-range RF frequency")
+    out_rate = fs // 2
+    count = math.ceil(seconds * out_rate)
+    if count <= 0:
+        raise ValueError("duration must be positive")
+    # At 6 Msps this filter passes +/-1.2 MHz and rejects frequencies above 1.5 MHz.
+    t = np.arange(-64, 65)
+    taps = np.sinc(0.45 * t) * np.blackman(len(t))
+    taps = (taps / taps.sum()).astype(np.float32)
+    banks = math.ceil(Fraction(2 * (count - 1) + len(taps), profile.words // profile.decim))
+    profile.validate(banks, profile.decim, 4)
+    shift = hz - order * lo
+    converter = IQDecimator(1)
+    if directory.exists():
+        raise FileExistsError(directory)
+    with tempfile.TemporaryDirectory(dir=directory.parent) as work:
+        recording = Path(work) / "recording"
+        recording.mkdir()
+        data = recording / "rf.sigmf-data"
+        metadata = recording / "rf.sigmf-meta"
+        with tempfile.TemporaryFile(dir=work) as raw:
+            with receiver() as conn:
+                # Qualify the timer before tuning. A long wait after RF lock lets the
+                # stock demodulator search for a different channel before DMA starts.
+                bounds = check_clock(conn[0])
+                meta = acquire(conn, lo, banks, "fir4", profile.decim, 4, 30, raw,
+                               timer=lambda request: bounds)
+            raw.seek(0)
+            tail = np.empty(0, dtype=np.complex64)
+            start = written = 0
+            with data.open("xb") as output:
+                while written < count:
+                    block = raw.read(1 << 19)
+                    if not block:
+                        raise ValueError("incomplete harmonic capture")
+                    z = np.frombuffer(converter.complex_float(block, meta["wire_format"]), dtype=np.complex64)
+                    if order % 4 == 3:
+                        z = z.conj()
+                    phase = ((start * shift) % fs + np.arange(len(z)) * shift) % fs
+                    mixed = z * np.exp((-2j * np.pi / fs) * phase).astype(np.complex64)
+                    start += len(z)
+                    joined = np.concatenate((tail, mixed))
+                    if len(joined) < len(taps):
+                        tail = joined
+                        continue
+                    samples = np.convolve(joined, taps, mode="valid")[::2]
+                    tail = joined[2 * len(samples):].copy()
+                    samples = samples[:count - written]
+                    output.write(samples.astype("<c8", copy=False).tobytes())
+                    written += len(samples)
+        info = {"global": {"core:datatype": "cf32_le", "core:sample_rate": out_rate,
+                           "core:version": "1.2.6", "core:hw": "PX-S1UD",
+                           "core:description": f"VHF LO {lo} Hz, harmonic {order}, RF-normalized complex I/Q. Other mixer responses may overlap."},
+                "captures": [{"core:sample_start": 0, "core:frequency": hz}], "annotations": []}
+        metadata.write_text(json.dumps(info, indent=2) + "\n")
+        directory.mkdir()
+        recording.replace(directory)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -488,7 +559,16 @@ def main():
     decoder = commands.add_parser("decode", help="decode a verified capture directory to complex64 NPZ")
     decoder.add_argument("directory", type=Path)
     decoder.add_argument("output", type=Path)
+    harmonic = commands.add_parser("harmonic", help="record VHF harmonic reception as RF-centered SigMF I/Q (NumPy)")
+    harmonic.add_argument("hz", type=int, help="RF frequency in Hz")
+    harmonic.add_argument("outdir", type=Path)
+    harmonic.add_argument("--order", type=int, choices=(3, 5), default=3)
+    harmonic.add_argument("--if-hz", type=int, default=-750000, help="signed RF minus harmonic LO, in Hz")
+    harmonic.add_argument("--seconds", type=Fraction, default=Fraction(1))
     args = parser.parse_args()
+    if args.command == "harmonic":
+        harmonic_capture(args.hz, args.order, args.if_hz, args.seconds, args.outdir)
+        return
     if args.command == "decode":
         decode(args.directory, args.output)
         return

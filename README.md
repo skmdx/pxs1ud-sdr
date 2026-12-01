@@ -20,7 +20,7 @@ PLEX PX-S1UD（USB ID `3275:0080`、Siano SMS2270 RIO）で広帯域 I/Q キャ�
 
 - **必須**: Meson 1.3 以降、Ninja、C11 コンパイラ、Python 3.10 以降
 - **USB 受信を使う場合**（`-Dusb=auto`、デフォルト）: `pkg-config`、`libusb-1.0`、`/lib/firmware/isdbt_rio.inp`
-- **Web スペクトラムアナライザ・キャプチャデータの変換（`decode`）**: NumPy（`meson test` 実行時は SciPy も必要）
+- **Web スペクトラムアナライザ・キャプチャデータの変換（`decode`）・高調波受信（`harmonic`）**: NumPy（`meson test` 実行時は SciPy も必要）
 
 ```sh
 meson setup build --prefix /usr/local
@@ -54,6 +54,14 @@ pxs1ud-iq stream 435000000 --profile raw12 > stream.iq
 ```
 
 取得時間は `--seconds`（秒指定、端数は 1 バンク単位で切り上げ、最大 340 秒）または `--banks`（DMA バンク数）で指定します。`stream` で長さを省略すると `Ctrl-C` で止めるまで出力し続けます。
+
+335 MHz帯は、受信機を接続したホストで次のコマンドで記録できます。
+
+```sh
+pxs1ud-iq harmonic 335000000 iq335 --seconds 2
+```
+
+`iq335/rf.sigmf-meta` と `rf.sigmf-data` が、指定RF周波数を中心とする3 Mspsの複素float32 I/Qです。既定はVHF局発の3次混合で、周波数軸の反転を補正します。`--order 5` で別の局発から同じ帯域を確認できます。他の周波数からの混入を見分けるには、次数または `--if-hz`（RF周波数と局発高調波の差）を変え、同じRF周波数に信号が残るか比較します。
 
 ## ネットワーク配信とスペクトラムアナライザ
 
