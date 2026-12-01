@@ -47,8 +47,7 @@ class Settings:
         else:
             # Hardware gain and bias controls are optional in rtl_tcp.
             return self
-        if (FREQ_MIN <= updated.frequency <= FREQ_MAX and FREQ_MIN <= updated.tuned <= FREQ_MAX
-                and not any(lo <= f <= hi for f in (updated.frequency, updated.tuned) for lo, hi in wire.GAPS)):
+        if FREQ_MIN <= updated.frequency <= FREQ_MAX and FREQ_MIN <= updated.tuned <= FREQ_MAX:
             return updated
         LOG.warning("ignored unsupported tune (%d Hz, %d ppm)", updated.frequency, updated.ppm)
         return self
@@ -234,9 +233,6 @@ def native_capture(plan, emit, stop):
             if stop.is_set():
                 break
             header = plan.header(hz)
-            if plan.op == "sweep" and any(lo <= header["tuned_hz"] <= hi for lo, hi in wire.GAPS):
-                emit(dict(event="skip", id=plan.id, hz=hz, reason="VCO gap"))
-                continue
             emit(header)
             try:
                 m = acquire(

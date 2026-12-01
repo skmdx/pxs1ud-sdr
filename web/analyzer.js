@@ -6,7 +6,6 @@ const DEFAULT_BW_KHZ = { wfm: 180, nfm: 12, am: 10, usb: 2.7, lsb: 2.7 };
 let appMode = 'live',
   running = null,
   sessionId = null,
-  sweepGaps = [],
   trace = null,
   high = [],
   low = [],
@@ -48,11 +47,11 @@ function clampFreqMhz(mhz) {
 }
 
 function offsetCenterMhz(targetMhz) {
-  // Keep target signal off the center DC spike and avoid the 84-96 MHz sel=8 clock-shift zone when possible.
+  // Keep the demodulated signal away from the DC spike, including at the upper tuning limit.
   const prof = el('profile').value;
   const off = prof === 'fir4' || num('profile') ? 0.35 : 1.0;
   let lo = clampFreqMhz(targetMhz + off);
-  if (Math.abs(lo - targetMhz) < 0.1 || (lo >= 314 && lo < 356)) lo = clampFreqMhz(targetMhz - off);
+  if (Math.abs(lo - targetMhz) < 0.1) lo = clampFreqMhz(targetMhz - off);
   return lo;
 }
 
@@ -377,12 +376,8 @@ function reset() {
   marks = [];
   nextMark = 0;
   historyRows = [];
-  sweepGaps = [];
   renderDetections(null);
   el('markers').textContent = 'A —　 B —';
-  el('gaps').textContent = isBandMode()
-    ? '斜線部は VCO 未ロック区間（自動スキップ）'
-    : 'タップ: 復調移動/マーカ · ピンチ/ホイール: ズーム · ドラッグ: 移動';
   updateZoomUi();
   draw();
 }
@@ -422,7 +417,6 @@ function message(m) {
   if (m.event === 'skip') {
     skipped++;
     el('status').textContent = (m.hz / 1e6).toFixed(3) + ' MHz · ' + m.reason;
-    el('gaps').textContent = '斜線部は VCO 未ロック区間（自動スキップ）';
     return;
   }
   if (m.event === 'terminal') acquired++;
@@ -574,10 +568,6 @@ async function start(jumping = false) {
             continue;
           }
           if (m.event === 'end') ended = true;
-          if (m.event === 'gaps') {
-            sweepGaps = m.ranges;
-            continue;
-          }
           message(m);
         }
       }
@@ -769,26 +759,6 @@ function draw() {
   g.beginPath();
   g.rect(left, top, pw, ph);
   g.clip();
-  if (isBandMode())
-    for (const [a, b] of sweepGaps) {
-      const l = xFreq(a),
-        r = xFreq(b);
-      if (r < left || l > w - right) continue;
-      g.fillStyle = '#9e705b40';
-      g.fillRect(l, top, r - l, ph);
-      g.save();
-      g.beginPath();
-      g.rect(l, top, r - l, ph);
-      g.clip();
-      g.strokeStyle = '#805e50';
-      for (let p = Math.max(left, l) - ph; p < Math.min(w, r); p += 10) {
-        g.beginPath();
-        g.moveTo(p, bottom);
-        g.lineTo(p + ph, top);
-        g.stroke();
-      }
-      g.restore();
-    }
   // Draw demodulation passband overlay in live mode.
   if (!isBandMode()) {
     const df = num('demodHz') * 1e6,

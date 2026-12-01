@@ -182,12 +182,10 @@ def _clean_sweep(endpoint, options):
         raise ValueError("invalid dwell_s")
 
     segments = scan.split_profile_ranges(start_hz, stop_hz, profile)
-    if not segments:
-        raise ValueError("frequency range lies entirely inside VCO gap")
 
     bins = min(2048, max(64, int((stop_hz - start_hz) // 1_500)))
     preview = Stitch(start_hz, stop_hz, bins)
-    yield dict(event="gaps", ranges=wire.GAPS)
+    yield dict(event="gaps", ranges=[])
 
     seg_results = []
     all_dets = []
@@ -353,8 +351,6 @@ def _entropy_sweep(endpoint, options):
     include_single_lo = bool(options.get("include_single_lo", True))
 
     segments = scan.split_profile_ranges(start_hz, stop_hz, eff_profile)
-    if not segments:
-        raise ValueError("frequency range lies entirely inside VCO gap")
 
     planned = []
     total_steps = 0
@@ -384,7 +380,7 @@ def _entropy_sweep(endpoint, options):
 
     bins = min(2048, max(64, int((stop_hz - start_hz) // 1_500)))
     preview = PeakBinGrid(start_hz, stop_hz, bins)
-    yield dict(event="gaps", ranges=wire.GAPS)
+    yield dict(event="gaps", ranges=[])
 
     seg_grids = []
     all_dets = []
@@ -636,7 +632,7 @@ def measure(endpoint, options):
                     else:
                         sock.sendall(wire.line(wire_opts))
                         if sweep:
-                            yield dict(event="gaps", ranges=wire.GAPS)
+                            yield dict(event="gaps", ranges=[])
                         for msg in iter(lambda: wire.record(reader), None):
                             e = msg["event"]
                             if e == "start":

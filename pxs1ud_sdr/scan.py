@@ -134,22 +134,14 @@ def hw_band(hz):
     return len(HW_BAND_EDGES)
 
 
-def valid_subranges(start_hz, stop_hz):
+def _receiver_range(start_hz, stop_hz):
     if start_hz > stop_hz:
         raise ValueError("start frequency must not exceed stop frequency")
-    ranges = [(max(start_hz, wire.FREQ_MIN), min(stop_hz, wire.FREQ_MAX))]
-    for gap_lo, gap_hi in wire.GAPS:
-        nxt = []
-        for a, b in ranges:
-            if b < gap_lo or a > gap_hi:
-                nxt.append((a, b))
-            else:
-                if a < gap_lo:
-                    nxt.append((a, gap_lo - 1))
-                if b > gap_hi:
-                    nxt.append((gap_hi + 1, b))
-        ranges = nxt
-    return [(a, b) for a, b in ranges if a <= b]
+    lo = max(start_hz, wire.FREQ_MIN)
+    hi = min(stop_hz, wire.FREQ_MAX)
+    if lo > hi:
+        raise ValueError("frequency range outside receiver limits")
+    return lo, hi
 
 
 def in_sel8_shift(lo_hz, hi_hz=None):
@@ -160,27 +152,22 @@ def in_sel8_shift(lo_hz, hi_hz=None):
 
 def split_profile_ranges(start_hz, stop_hz, profile):
     """Split [start_hz, stop_hz] into (sub_start, sub_stop, concrete_profile) segments."""
+    cur, stop_hz = _receiver_range(start_hz, stop_hz)
     if profile != "auto":
-        return [(a, b, profile) for a, b in valid_subranges(start_hz, stop_hz)]
+        return [(cur, stop_hz, profile)]
     segments = []
-    for a, b in valid_subranges(start_hz, stop_hz):
-        cur = a
-        for s_lo, s_hi in SEL8_SHIFT_RANGES:
-            if s_hi < cur:
-                continue
-            if s_lo > b:
-                break
-            if cur < s_lo:
-                segments.append((cur, s_lo - 1, "raw12"))
-            ov_lo = max(cur, s_lo)
-            ov_hi = min(b, s_hi)
-            if ov_lo <= ov_hi:
-                segments.append((ov_lo, ov_hi, "raw14"))
-            cur = ov_hi + 1
-            if cur > b:
-                break
-        if cur <= b:
-            segments.append((cur, b, "raw12"))
+    for s_lo, s_hi in SEL8_SHIFT_RANGES:
+        if s_hi < cur:
+            continue
+        if s_lo > stop_hz:
+            break
+        if cur < s_lo:
+            segments.append((cur, s_lo - 1, "raw12"))
+        end = min(stop_hz, s_hi)
+        segments.append((max(cur, s_lo), end, "raw14"))
+        cur = end + 1
+    if cur <= stop_hz:
+        segments.append((cur, stop_hz, "raw12"))
     return segments
 
 
@@ -192,8 +179,6 @@ def grid_quantum(fs, nfft):
 
 def _lo_allowed(hz, profile=None):
     if not wire.FREQ_MIN <= hz <= wire.FREQ_MAX:
-        return False
-    if any(lo <= hz <= hi for lo, hi in wire.GAPS):
         return False
     if profile in ("raw12", "fir4") and in_sel8_shift(hz):
         return False
@@ -221,59 +206,40 @@ def plan_centers(start_hz, stop_hz, fs, nfft, passband_hz, dc_mask_hz=DC_MASK_HZ
     half_q = _prev_prime(max(2, step_q // 2))
     half_hz = half_q * quantum_hz
 
-    forbidden = list(wire.GAPS)
+    start_hz, stop_hz = _receiver_range(start_hz, stop_hz)
+    seg_lo, seg_hi = wire.FREQ_MIN, wire.FREQ_MAX
     if profile in ("raw12", "fir4"):
-        forbidden.extend(SEL8_SHIFT_RANGES)
-
-    centers = set()
-    for a, b in valid_subranges(start_hz, stop_hz):
-        seg_lo = wire.FREQ_MIN
-        seg_hi = wire.FREQ_MAX
-        for g_lo, g_hi in forbidden:
-            if b < g_lo:
+        for g_lo, g_hi in SEL8_SHIFT_RANGES:
+            if stop_hz < g_lo:
                 seg_hi = min(seg_hi, g_lo - 1)
-            elif a > g_hi:
+            elif start_hz > g_hi:
                 seg_lo = max(seg_lo, g_hi + 1)
 
-        first_q = math.ceil(max(seg_lo, a - step_hz) / quantum_hz)
-        last_q = math.floor(min(seg_hi, b + step_hz) / quantum_hz)
-        c = first_q * quantum_hz
-        seg_centers = []
-        while c <= last_q * quantum_hz:
-            if _lo_allowed(c, profile):
-                seg_centers.append(c)
-            c += step_hz
-        if last_q * quantum_hz >= first_q * quantum_hz:
-            end_c = last_q * quantum_hz
-            if _lo_allowed(end_c, profile) and (not seg_centers or end_c - seg_centers[-1] >= quantum_hz):
-                seg_centers.append(end_c)
+    first = math.ceil(max(seg_lo, start_hz - step_hz) / quantum_hz) * quantum_hz
+    last = math.floor(min(seg_hi, stop_hz + step_hz) / quantum_hz) * quantum_hz
+    centers = {hz for hz in range(first, last + 1, step_hz) if _lo_allowed(hz, profile)}
+    if first <= last and _lo_allowed(last, profile):
+        centers.add(last)
 
-        # Guarantee >=2 DC-free LO observations at every sample point including tight edges.
-        probes = sorted({a, b, (a + b) // 2, *range(a, b + 1, max(quantum_hz, half_hz // 2))})
-        for f in probes:
-            cov = [lo for lo in seg_centers if dc_mask_hz <= abs(f - lo) <= passband_hz]
-            if len(cov) < 2:
-                deltas = (
-                    half_hz,
-                    -half_hz,
-                    step_hz - half_hz,
-                    -(step_hz - half_hz),
-                    2 * quantum_hz,
-                    -2 * quantum_hz,
-                )
-                for delta in deltas:
-                    cand = round((f + delta) / quantum_hz) * quantum_hz
-                    if (
-                        seg_lo <= cand <= seg_hi
-                        and _lo_allowed(cand, profile)
-                        and dc_mask_hz <= abs(f - cand) <= passband_hz
-                        and all(abs(cand - lo) >= 250_000 for lo in cov)
-                    ):
-                        seg_centers.append(cand)
-                        cov.append(cand)
-                        if len(cov) >= 2:
-                            break
-        centers.update(seg_centers)
+    # Guarantee >=2 DC-free LO observations at every sample point including tight edges.
+    probes = sorted({start_hz, stop_hz, (start_hz + stop_hz) // 2,
+                     *range(start_hz, stop_hz + 1, max(quantum_hz, half_hz // 2))})
+    for f in probes:
+        cov = [lo for lo in centers if dc_mask_hz <= abs(f - lo) <= passband_hz]
+        if len(cov) >= 2:
+            continue
+        for delta in (half_hz, -half_hz, step_hz - half_hz, half_hz - step_hz, 2 * quantum_hz, -2 * quantum_hz):
+            cand = round((f + delta) / quantum_hz) * quantum_hz
+            if (
+                seg_lo <= cand <= seg_hi
+                and _lo_allowed(cand, profile)
+                and dc_mask_hz <= abs(f - cand) <= passband_hz
+                and all(abs(cand - lo) >= 250_000 for lo in cov)
+            ):
+                centers.add(cand)
+                cov.append(cand)
+                if len(cov) >= 2:
+                    break
 
     ordered = sorted(centers)
     if len(ordered) < 2:
@@ -977,8 +943,6 @@ def scan_band(
     if profile != "auto" and profile not in PROFILE_PASSBAND_HZ:
         raise ValueError(f"unsupported profile: {profile}")
     segments = split_profile_ranges(start_hz, stop_hz, profile)
-    if not segments:
-        raise ValueError("requested frequency range lies entirely inside VCO gap")
 
     t0 = time.monotonic()
     all_dets = []
@@ -1919,8 +1883,6 @@ def scan_entropy_band(
     # sel=8 k*90 MHz clock shifts), 13-bank DCCM ring (no continuous overruns), and 25% wider passband.
     eff_profile = "raw14" if profile == "auto" else profile
     segments = split_profile_ranges(start_hz, stop_hz, eff_profile)
-    if not segments:
-        raise ValueError("requested frequency range lies entirely inside VCO gap")
 
     planned = []
     total_steps = 0

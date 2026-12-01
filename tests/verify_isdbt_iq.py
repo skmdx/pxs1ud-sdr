@@ -332,9 +332,9 @@ def verify_rtl_protocol():
             with socket.create_connection(address,timeout=3) as c:
                 assert c.recv(12,socket.MSG_WAITALL) == struct.pack(">4sII",b"RTL0",5,0)
                 burst = b"".join(rtl.COMMAND.pack(k,v) for k,v in
-                                 [(2,2_390_000),(1,435_000_000),(5,0xfffffffe),(3,1),(4,12)])
+                                 [(2,2_390_000),(1,335_000_000),(5,0xfffffffe),(3,1),(4,12)])
                 c.sendall(burst[:7]); c.sendall(burst[7:])
-                assert events.get(timeout=3)==("tune",434_999_130,2_400_000)
+                assert events.get(timeout=3)==("tune",334_999_330,2_400_000)
                 assert c.recv(2,socket.MSG_WAITALL)==bytes((128,129))
                 with socket.create_connection(address,timeout=3) as second:
                     assert second.recv(12)==b""
@@ -576,7 +576,8 @@ def verify_spectrum_analyzer(work):
                 )
             )
             ev_names = [e["event"] for e in ent_events]
-            assert ev_names[0] == "gaps" and ev_names[-1] == "end" and ent_events[-1].get("entropy"), ev_names
+            assert ent_events[0] == {"event": "gaps", "ranges": []}
+            assert ev_names[-1] == "end" and ent_events[-1].get("entropy"), ev_names
             assert any(e["event"] == "start" and e.get("entropy") and e["profile"] == "raw14" for e in ent_events)
             final_spec = [e for e in ent_events if e["event"] == "spectrum" and e.get("clean") and not e.get("provisional")]
             assert len(final_spec) == 1 and final_spec[0]["unit"] == "sigma", final_spec
@@ -685,7 +686,7 @@ def verify_spectrum_analyzer(work):
         {"op": "sweep", "profile": "raw12", "start_hz": 115_000_000, "stop_hz": 123_000_000, "step_hz": 4_000_000, "banks": 32, "fft": 4096},
     )
     assert conns_sw == 1 and not any(e["event"] == "recover" for e in evs_sw) and evs_sw[-1]["event"] == "error"
-    print("native profiles, live switch, shared exclusion, sweep gaps, FIR, entropy UI, auto-recovery and spectral calibration passed")
+    print("native profiles, live switch, shared exclusion, sweep lock reporting, FIR, entropy UI, auto-recovery and spectral calibration passed")
 
 
 def verify_scanner():
