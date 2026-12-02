@@ -17,7 +17,8 @@ BASE = 0x40260
 TAIL = 0x551a4
 LABEL = 0x52d14
 STOCK = b"SMS-ISDBT 07.03.09 RIO"
-VERSION = b"ISDB-IQ11"
+VERSION = b"ISDB-IQ12"
+TUNED_RATE_VERSIONS = (b"ISDB-IQ11", VERSION)
 OLD_STREAMS = tuple(b"ISDB-IQ1" + suffix for suffix in (b"", b"a", b"b", b"c", b"d")) + (
     b"ISDB-IQ2",
     b"ISDB-IQ3",
@@ -28,6 +29,7 @@ OLD_STREAMS = tuple(b"ISDB-IQ1" + suffix for suffix in (b"", b"a", b"b", b"c", b
     b"ISDB-IQ8",
     b"ISDB-IQ9",
     b"ISDB-IQ10",
+    b"ISDB-IQ11",
 )
 
 
@@ -129,6 +131,7 @@ PROFILES = {
     "raw12": Profile(2, 8, 180000000, 204, 10, DCCM, RAW_SLOTS, 1),
     "raw14": Profile(3, 11, 222000000, 156, 13, DCCM, RAW_SLOTS, 1),
     "full12": Profile(4, 8, 180000000, 340, 6, DCCM, RAW_SLOTS, 1, 3),
+    "raw16": Profile(5, 12, 244000000, 156, 13, DCCM, RAW_SLOTS, 1),
 }
 
 
@@ -142,21 +145,23 @@ def validate_pga(code):
 
 
 def profile_for_version(name, version=VERSION):
-    if name == "raw14" and version not in (b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", b"ISDB-IQ10", VERSION):
+    if name == "raw16" and version != VERSION:
+        raise ValueError("raw16 requires ISDB-IQ12")
+    if name == "raw14" and version not in (b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", b"ISDB-IQ10", *TUNED_RATE_VERSIONS):
         return LEGACY_RAW14
-    if name == "raw12" and version not in (b"ISDB-IQ9", b"ISDB-IQ10", VERSION):
+    if name == "raw12" and version not in (b"ISDB-IQ9", b"ISDB-IQ10", *TUNED_RATE_VERSIONS):
         return LEGACY_RAW12
     return PROFILES[name]
 
 
 def wire_format(profile, shift, version=VERSION):
     if profile == "full12":
-        if version not in (b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", b"ISDB-IQ10", VERSION) or shift != 4:
+        if version not in (b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", b"ISDB-IQ10", *TUNED_RATE_VERSIONS) or shift != 4:
             raise ValueError("full12 requires IQ5 or newer with shift=4")
         return XOR24_12BIT
     if profile == "fir4":
         return OFFSET_PAIRED
-    if version in (b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", b"ISDB-IQ10", VERSION) and shift == 4:
+    if version in (b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", b"ISDB-IQ10", *TUNED_RATE_VERSIONS) and shift == 4:
         return SIGNED_ROTATED
     if version == b"ISDB-IQ3" and shift == 4:
         return SIGNED_PAIRED
@@ -314,7 +319,17 @@ def build(stock):
         start = 12 + address - BASE
         image[start:start + size] = patch[pos:pos + size]
         pos += size
-    tail = patch[pos:]
+    # raw16_clocks follows the assembled overlay. Only raw16 passes these two
+    # rows to set_clock. Stock users of selector 12 keep their original PLL1.
+    tail = bytearray(patch[pos:])
+    for address in (0x52c18, 0x52c3c):  # stock selector 12, 12/16 MHz crystal
+        row = list(struct.unpack_from("<9I", stock, 12 + address - BASE))
+        bus_mhz = 212
+        row[1] = 0x00040000 | bus_mhz
+        row[2] = 0x02000000 | bus_mhz
+        row[4] = (50 * bus_mhz << 16) | (row[4] & 0xffff)
+        row[6] = 0x01000101 | (bus_mhz << 16)
+        tail.extend(struct.pack("<9I", *row))
     if not tail or len(tail) % 4 or TAIL + len(tail) > 0x5a000:
         raise ValueError("invalid overlay extent")
     image.extend(tail)
@@ -334,10 +349,10 @@ def recording_metadata(directory):
             meta["banks"] != meta["received"] or meta["overrun"] or meta["decim"] not in ratios):
         raise ValueError("incomplete I/Q recording")
     version = meta["version"].encode()
-    if version in (b"ISDB-IQ3", b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", b"ISDB-IQ10", VERSION):
+    if version in (b"ISDB-IQ3", b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", b"ISDB-IQ10", *TUNED_RATE_VERSIONS):
         profile = profile_for_version(meta["profile"], version)
         profile.validate(meta["banks"], meta["decim"], meta["shift"])
-        clock = meta["effective_sysclk_hz"] if version == VERSION else profile.sysclk
+        clock = meta["effective_sysclk_hz"] if version in TUNED_RATE_VERSIONS else profile.sysclk
         rate = Fraction(clock, 15 * meta["decim"])
         if (meta["rate_num"], meta["rate_den"]) != (rate.numerator, rate.denominator):
             raise ValueError("recording rate disagrees with profile")
@@ -360,7 +375,7 @@ def decode(directory, output):
     profile = meta["profile"]
     p = profile_for_version(profile, meta["version"].encode())
     nominal = p.rate(meta["decim"])
-    rate = Fraction(meta["rate_num"], meta["rate_den"]) if meta["version"].encode() == VERSION else nominal
+    rate = Fraction(meta["rate_num"], meta["rate_den"]) if meta["version"].encode() in TUNED_RATE_VERSIONS else nominal
     data = unpack_iq((directory / p.filename).read_bytes(), meta["wire_format"])
     raw = np.frombuffer(data, dtype="<i2" if p.bit_depth == 12 else "i1")
     lanes = raw.reshape(-1, 2).astype(np.float32)

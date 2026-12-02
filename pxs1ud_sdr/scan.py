@@ -21,6 +21,7 @@ PROFILE_PASSBAND_HZ = {
     "raw12": 4_000_000,
     "fir4": 2_000_000,
     "raw14": 5_000_000,
+    "raw16": 5_000_000,
 }
 DC_MASK_HZ = 60_000
 # Hardware band edges on SMS2270 (Band 0 <84M, Band 1 84..150M, Band 2 150..356M, Band 3 >=356M).
@@ -173,7 +174,9 @@ def split_profile_ranges(start_hz, stop_hz, profile):
 
 def grid_quantum(fs, nfft):
     """Return exact integer-Hz stride (quantum_hz, quantum_bins) matching the FFT bin grid."""
-    df = Fraction(int(round(fs)), nfft)
+    # The DMA sample clock is SYSclk / 15. Keep its fractional Hz when
+    # callers supply a float (244 MHz / 15 for raw16).
+    df = Fraction(fs).limit_denominator(15) / nfft
     return df.numerator, df.denominator
 
 

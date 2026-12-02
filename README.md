@@ -2,13 +2,14 @@
 
 PLEX PX-S1UD（USB ID `3275:0080`、Siano SMS2270 RIO）で広帯域 I/Q キャプチャ・ネットワーク配信を行うツールと、J.83 Annex C（ISDB-C）64-QAM 復調器の実装です。
 
-リポジトリには純正ファームウェアやビルド済みバイナリを含めていません。ビルド時にソースからアセンブルした RAM パッチ（`ISDB-IQ11`）を、実行環境の `/lib/firmware/isdbt_rio.inp`（`SMS-ISDBT 07.03.09 RIO`）へメモリ上で合成してチューナの SRAM にロードします。受信周波数範囲は **`32.05–1,255.5 MHz`** です。
+リポジトリには純正ファームウェアやビルド済みバイナリを含めていません。ビルド時にソースからアセンブルした RAM パッチ（`ISDB-IQ12`）を、実行環境の `/lib/firmware/isdbt_rio.inp`（`SMS-ISDBT 07.03.09 RIO`）へメモリ上で合成してチューナの SRAM にロードします。受信周波数範囲は **`32.05–1,255.5 MHz`** です。
 
 ## プロファイル一覧
 
 | プロファイル | 公称サンプルレート | ビット幅 | USB 転送レート | 主な用途 |
 |---|---:|---:|---:|---|
-| `raw14` | 14.8 Msps | 8 bit | 29.6 MB/s | 最大帯域幅（隣接 2 波の同時受信・広帯域観測向け。取得中のみ `PLL2` を 222 MHz で駆動） |
+| `raw16` | 16.2667 Msps（48,800,000/3 Hz） | 8 bit | 32.53 MB/s | 最高レートの連続取得。取得中はバス 212 MHz、サンプル側 244 MHz |
+| `raw14` | 14.8 Msps | 8 bit | 29.6 MB/s | 通常のバスクロックでの広帯域観測。取得中はサンプル側 222 MHz |
 | `full12` | 12.0 Msps | 12 bit | 36.0 MB/s | ADC 12 bit の可逆パック取得（`XOR24` 形式、`stream` 出力時は 16 bit 展開で 48 MB/s） |
 | `raw12` | 12.0 Msps | 8 bit | 24.0 MB/s | ストリーミング配信・1 チャンネル復調のデフォルト |
 | `fir4` | 6.0 Msps | 8 bit | 12.0 MB/s | チューナ側の 4 タップ対称 FIR フィルタによる 1/2 間引き |
@@ -46,7 +47,7 @@ meson install -C build
 pxs1ud-iq load
 
 # 生 I/Q データのファイル保存（capture.json 付き）と complex64 NPZ への変換
-pxs1ud-iq capture 435000000 iq_out --profile raw14 --seconds 5
+pxs1ud-iq capture 435000000 iq_out --profile raw16 --seconds 5
 pxs1ud-iq decode iq_out iq_out.npz
 
 # インターリーブ形式の符号付き I/Q（full12 は int16 LE、それ以外は int8）を標準出力へ出力
@@ -71,7 +72,7 @@ pxs1ud-iq harmonic 335000000 iq335-h3 --seconds 2
 pxs1ud-rtl-tcp --host 127.0.0.1 --rtl-tcp-port 1234 --iq-port 1235 --iq-unix /run/user/1000/pxs1ud-iq.sock
 ```
 
-- **`rtl_tcp` ポート**: 符号なし 8 bit のインターリーブ I/Q を出力します。要求サンプルレートは最寄りの対応値（`1 / 1.2 / 1.5 / 2 / 2.4 / 3 / 6 / 12 / 14.8 Msps`）に丸められます。手動ゲインモードでは相対 dB またはゲインインデックスで PGA（`6..89`）を調整でき、自動に戻すと純正 AGC に復帰します。
+- **`rtl_tcp` ポート**: 符号なし 8 bit のインターリーブ I/Q を出力します。要求サンプルレートは最寄りの対応値（`1 / 1.2 / 1.5 / 2 / 2.4 / 3 / 6 / 12 / 14.8 / 16.2667 Msps`）に丸められます。手動ゲインモードでは相対 dB またはゲインインデックスで PGA（`6..89`）を調整でき、自動に戻すと純正 AGC に復帰します。
 
 ### `pxs1ud-specan`
 
@@ -118,12 +119,12 @@ pxs1ud-scan --entropy --pga 18 --dwell 5 398M 400M
 | `0` | `stride`（`shift` 0–3） | 符号付き 8 bit `I0 Q0 I1 Q1` |
 | `1` | `fir4` | オフセットバイナリ 8 bit `I0 I1 Q0 Q1` |
 | `2` | 旧版互換（`ISDB-IQ3` 録画復号用） | 符号付き 8 bit `I0 I1 Q0 Q1` |
-| `3` | `raw12`、`raw14`、`stride`（`shift=4`） | 32 bit LE ワードを 4 bit 右ローテートすると符号付き `I0 I1 Q0 Q1` |
+| `3` | `raw12`、`raw14`、`raw16`、`stride`（`shift=4`） | 32 bit LE ワードを 4 bit 右ローテートすると符号付き `I0 I1 Q0 Q1` |
 | `4` | `full12` | `XOR24`（I/Q 4 サンプル分＝96 bit を 32 bit LE × 3 ワードへ可逆パック） |
 
 ## ISDB-C 復調と `mirakc` 連携（`pxs1ud-isdbc`）
 
-`pxs1ud-isdbc` はネイティブ I/Q ポートから `raw12`（デフォルト）、`raw14`、または `full12` ストリームを受け取り、J.83 Annex C（5.274 MBd・64-QAM）復調と TSMF（JCTEA STD-007、PID `0x002F`）の指定 TS 抽出を行って 188 バイトの MPEG-2 TS を標準出力へ書き出します。
+`pxs1ud-isdbc` はネイティブ I/Q ポートから `raw12`（デフォルト）、`raw14`、`raw16`、または `full12` ストリームを受け取り、J.83 Annex C（5.274 MBd・64-QAM）復調と TSMF（JCTEA STD-007、PID `0x002F`）の指定 TS 抽出を行って 188 バイトの MPEG-2 TS を標準出力へ書き出します。
 
 ```sh
 pxs1ud-isdbc --endpoint auto --channel 435:0x1234 --b25 --seconds 10 --stats > output.ts

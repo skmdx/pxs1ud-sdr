@@ -204,7 +204,7 @@ valid_pga:
     cmp r0,0
     beq invalid
     ld r0,[r14,16]
-    cmp r0,profile_full12
+    cmp r0,profile_raw16
     bhi invalid
     asl r0,r0,6
     add r16,r0,profiles
@@ -926,8 +926,8 @@ flush_or_drop_tx:
     st r0,[descs+\off]
     .endr
     ld r0,[r16,16]
-    cmp r0,11
-    bne release_owner
+    cmp r0,8
+    beq release_owner
     b start_wait_tx
 drain_queued_tx:
     bl try_kick_hif
@@ -938,8 +938,8 @@ drain_queued_tx:
     breq r1,2,start_wait_tx
     breq r2,2,start_wait_tx
     ld r0,[r16,16]
-    cmp r0,11
-    bne release_owner
+    cmp r0,8
+    beq release_owner
 start_wait_tx:
     /* Completion callbacks run with interrupts enabled. Keep the USB clock
        unchanged until every submitted descriptor has been returned. */
@@ -956,17 +956,17 @@ wait_tx:
     ld r0,[descs+28]
     ld r1,[descs+60]
     ld r2,[descs+92]
-    breq r19,0,wait_all_if_11
+    breq r19,0,wait_all
     or r0,r0,r1
     or.f r0,r0,r2
     bnz wait_tx
     b after_wait_tx
-wait_all_if_11:
+wait_all:
     breq r0,2,wait_tx
     breq r1,2,wait_tx
     breq r2,2,wait_tx
     ld r3,[r16,16]
-    brne r3,11,release_owner
+    breq r3,8,release_owner
     or r0,r0,r1
     or.f r0,r0,r2
     bnz wait_tx
@@ -1012,6 +1012,10 @@ change_clock:
     push_s r0
     mov r1,0x52990
     mov r2,21
+    brne r0,12,apply_clock
+    mov r1,raw16_clocks
+    mov r2,2
+apply_clock:
     bl set_clock
     pop_s r1
     cmp r0,1
@@ -1021,9 +1025,9 @@ change_clock:
        and latches it with the 4, 0, 1 sequence at 0x840258. */
     bl frontend_mode
     ld r0,[0xf6cc50]
-    cmp r0,11
-    mov.eq r1,1
-    mov.ne r1,11
+    cmp r0,8
+    mov.eq r1,11
+    mov.ne r1,1
     ld.di r0,[0x8400e0]
     cmp r0,r1
     mov.eq r0,1
@@ -1093,4 +1097,5 @@ vco_table_ready:
     .balign 4
 code_end:
     .include "profiles.inc"
+raw16_clocks:
     .global dccm,backup

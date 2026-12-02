@@ -49,8 +49,8 @@ def verify_source_tree():
         (ROOT / "overlay/isdbt_iq.ld").read_text(),
         iq.assembler_profiles(),
     )
-    assert built == assembled and len(built) == 5214
-    assert iq.sha256(built).hexdigest() == "aa44c82de3a906303c9f5c0aeb124ada94840b0cda08b131956e56fc520bc724"
+    assert built == assembled and len(built) == 5294
+    assert iq.sha256(built).hexdigest() == "eb5519322d8eefc19825a70565615067716d40701b44a9440e85c9b9a1372730"
     assert data_path("web", "index.html").is_file() and data_path("web", "analyzer.js").is_file()
 
 
@@ -99,7 +99,7 @@ def host(work, isdbc_exe):
     hz, token = 778000000, 7
     for name, shift, wire, counts in (("stride", 2, 0, [4,4,1]), ("stride", 4, 3, [4,4,1]),
             ("fir4", 4, 1, [4,4,1]), ("raw12", 4, 3, [80,80,80,2]), ("raw14", 4, 3, [104,104,5]),
-            ("full12", 4, 4, [32,32,3])):
+            ("raw16", 4, 3, [104,104,5]), ("full12", 4, 4, [32,32,3])):
         p = iq.PROFILES[name]
         ratio, banks = p.decim or 2, sum(counts)
         settings = pack(probe.STREAM, token, p.number, banks, ratio, shift, hz, 0)
@@ -234,7 +234,8 @@ def verify_archives(work):
                                ("ISDB-IQ5", "full12", 4), ("ISDB-IQ7", "raw14", 3),
                                ("ISDB-IQ8", "raw12", 3), ("ISDB-IQ8", "raw14", 3),
                                ("ISDB-IQ9", "raw12", 3), ("ISDB-IQ9", "raw14", 3),
-                               ("ISDB-IQ10", "raw12", 3), ("ISDB-IQ11", "full12", 4)):
+                               ("ISDB-IQ10", "raw12", 3), ("ISDB-IQ11", "full12", 4),
+                               ("ISDB-IQ12", "raw16", 3)):
         p = iq.profile_for_version(name, version.encode())
         decim = p.decim or 1
         limit = 1 << (p.bit_depth - 1)
@@ -256,6 +257,9 @@ def verify_archives(work):
                         rate_num=rate.numerator, rate_den=rate.denominator)
             if version == "ISDB-IQ11":
                 meta.update(effective_sysclk_hz=184000000, rate_num=36800000, rate_den=3)
+            elif version == "ISDB-IQ12":
+                meta.update(effective_sysclk_hz=p.sysclk)
+                assert (rate.numerator, rate.denominator) == (48800000, 3)
             manifest = directory/"capture.json"
             manifest.write_text(json.dumps(meta))
             archive = directory/"decoded.npz"
@@ -1279,7 +1283,8 @@ def transmit_qam(exe, work, multiplex):
     pulse[other] = (np.sin(np.pi*u*(1-alpha)) + 4*alpha*u*np.cos(np.pi*u*(1+alpha))) / (
         np.pi*u*(1-(4*alpha*u)**2))
     pulse[~other] = 1+alpha*(4/np.pi-1)
-    for fs_nom, names in ((12000000, ("raw12", "full12")), (14800000, ("raw14",))):
+    for fs_nom, names in ((12000000, ("raw12", "full12")), (14800000, ("raw14",)),
+                          (48800000 / 3, ("raw16",))):
         length = round(len(values)*fs_nom/5274000)
         up[::4] = values
         center = np.asarray(resample(lfilter(pulse, [1.], up), length))
@@ -1732,7 +1737,15 @@ def firmware(language, image, syms):
             if sel == 8:
                 assert not pending and settled_at is not None
                 assert (settled_at-m.word(timer)) & 0xffffffff >= 2000
-            assert (m.reg("r1"),m.reg("r2")) == (0x52990,21)
+            if sel == 12:
+                assert (m.reg("r1"),m.reg("r2")) == (syms["raw16_clocks"],2)
+                for i, xtal in enumerate((1200, 1600)):
+                    row = struct.unpack("<9I", m.read(m.reg("r1") + i * 36, 36))
+                    assert row[0] & 0xffffff == (12 << 16 | xtal)
+                    assert (row[1], row[2], row[3] & 0xffff, row[4], row[6]) == (
+                        0x400d4, 0x20000d4, 122, 10600 << 16 | 244, 0x1d40101)
+            else:
+                assert (m.reg("r1"),m.reg("r2")) == (0x52990,21)
             selectors.append(sel)
             reject = (fault=="apply" and sel==11) or (fault=="restore" and sel==8)
             m.reg("r0", int(not reject))
@@ -1892,8 +1905,8 @@ def firmware(language, image, syms):
         code,stage,packed,submitted,frames,done,ticks,first,low,high,total,cursor,prod,clk,multiplier = probe.TERMINAL.unpack(reply[len(prefix):])
         assert submitted==sent and frames==len(slot_sequence) and done==frames-len(pending)
         assert m.read(iq.DCCM-4,8200)==b"left"+original+b"rght"
-        if code==0 and p.selector==11:
-            assert frontend==[(11,1),(8,11)] and m.word(0x8400e0)==11
+        if code==0 and p.selector!=8:
+            assert frontend==[(p.selector,1),(8,11)] and m.word(0x8400e0)==11
         assert all(m.word(reg)==value for reg,value in saved.items())
         if code==0:
             assert packed==sent==banks and prod==max(banks,seen) and clk==p.sysclk and 0 < first <= ticks
@@ -1904,8 +1917,8 @@ def firmware(language, image, syms):
         if fault=="stuck_tx":
             assert selectors==[11] and m.word(0xf6cc50)==11 and settled_at is None and pending
         elif selectors:
-            assert selectors==[11,8] and m.word(0xf6cc50)==(11 if fault=="restore" else 8)
-        elif p.selector==11 and code not in (3,7):
+            assert selectors==[p.selector,8] and m.word(0xf6cc50)==(p.selector if fault=="restore" else 8)
+        elif p.selector!=8 and code not in (3,7):
             raise AssertionError("missing profile switch")
         assert m.word(state)==(7 if code==7 else 0)
         assert m.request(503)==iq.VERSION
@@ -1926,7 +1939,8 @@ def firmware(language, image, syms):
         assert burst("stride",1,2,shift)==(0,0)
         assert burst("stride",1,2,shift,"clip")== (0,0)
     for name, banks, ratio, shift in (("stride",4,3,2),("stride",1,1,0),
-                                      ("fir4",5,2,4),("raw12",241,1,4),("raw14",106,1,4),("full12",98,1,4)):
+                                      ("fir4",5,2,4),("raw12",241,1,4),("raw14",106,1,4),
+                                      ("raw16",106,1,4),("full12",98,1,4)):
         assert burst(name,banks,ratio,shift)==(0,0)
     for fault,expected_status in (("old_tx",(3,0)),("diagnostic",(3,0)),("stall",(1,1)),
                                  ("lap",(2,2)),("align",(2,3)),("back",(2,5))):
@@ -1934,6 +1948,7 @@ def firmware(language, image, syms):
             assert burst(name,3,1,4,fault)==expected_status, (name,fault)
     assert burst("raw12",241,1,4,"queue")== (5,0)
     assert burst("raw14",313,1,4,"queue")== (5,0)
+    assert burst("raw16",313,1,4,"queue")== (5,0)
     assert burst("full12",97,1,4,"queue")== (5,0)
     assert burst("raw14",209,1,4,"delayed_tx")== (0,0)
     for name in ("raw12","raw14"):

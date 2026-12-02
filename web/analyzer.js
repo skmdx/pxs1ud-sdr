@@ -344,7 +344,7 @@ function updateAdvMeta() {
   const sel = el('profile');
   const prof = sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].textContent : sel.value;
   if (isEntropy()) {
-    const entProf = sel.value === 'fir4' ? 'fir4 · 6M' : 'raw14 (自動)';
+    const entProf = ['fir4', 'raw16'].includes(sel.value) ? prof : 'raw14 (自動)';
     const entFft = Math.max(8192, num('fft'));
     el('advMeta').textContent =
       entProf +
@@ -501,7 +501,7 @@ async function start(jumping = false) {
   if (ent) {
     cmd = {
       op: 'entropy',
-      profile: profile === 'fir4' ? 'fir4' : 'auto',
+      profile: ['fir4', 'raw16'].includes(profile) ? profile : 'auto',
       fft: Math.max(8192, num('fft')),
       start_hz: Math.round(num('lo') * 1e6),
       stop_hz: Math.round(num('hi') * 1e6),
