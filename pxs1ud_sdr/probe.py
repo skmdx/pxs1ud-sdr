@@ -152,7 +152,7 @@ class ClockError(ValueError):
     """The timer reference or the firmware that supplied it is no longer valid."""
 
 
-def check_clock(request):
+def check_clock(request, minimum=900000):
     def sample():
         before = time.monotonic()
         body = request(503, pack(CLOCK, 0))
@@ -169,9 +169,9 @@ def check_clock(request):
         ticks = (first - last) & 0xffffffff
         lower = max(lower, ticks / (d - a))
         upper = min(upper, ticks / (c - b))
-        if 900000 <= lower <= upper <= 1100000:
+        if minimum <= lower <= upper <= 1100000:
             return lower, upper
-        if lower > upper or upper < 900000 or lower > 1100000:
+        if lower > upper or upper < minimum or lower > 1100000:
             break
     raise ClockError(f"RIO timer could not be qualified: {lower:.0f}..{upper:.0f} Hz")
 
@@ -444,7 +444,8 @@ def acquire(connection, hz, banks, filtering, ratio, shift, settle_ms, output, *
             meta["interrupted"] = True
             meta["status"] = "stopped"
             return meta
-        meta["timer_hz_bounds"] = timer(request)
+        meta["timer_hz_bounds"] = (check_clock(request, profile.timer_floor)
+                                   if profile.timer_floor > 900000 else timer(request))
         if on_start is not None:
             on_start(rate)
         if streaming:

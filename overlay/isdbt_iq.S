@@ -26,6 +26,10 @@
     .equ producer,112
     .equ sysclk,120
     .equ pll2_m,124
+    /* Capture-private state above the saved PGA register. */
+    .equ hold_banks,100
+    .equ saved_irq,104
+    .equ loan_word,108
     .section .entry,"ax"
     jl start
     .section .ts,"ax"
@@ -204,7 +208,7 @@ valid_pga:
     cmp r0,0
     beq invalid
     ld r0,[r14,16]
-    cmp r0,profile_raw16
+    cmp r0,profile_raw19
     bhi invalid
     asl r0,r0,6
     add r16,r0,profiles
@@ -303,6 +307,29 @@ claim:
     ld r18,[r16,8]
     cmp r18,dccm
     bne configure
+    cmp r16,profiles+64*profile_raw19
+    bne save_full_loan
+    /* raw19 uses the backup SRAM for TX. A single word must reproduce
+       the entire borrowed diagnostic buffer before changing any hardware. */
+    mov r0,dccm
+    ld.di r1,[r0]
+    mov r4,0
+    mov lp_count,2048
+check_loan_loop:
+    lp checked_loan
+    ld.ab.di r2,[r0,4]
+    xor r2,r2,r1
+    or r4,r4,r2
+checked_loan:
+    breq r4,0,save_uniform_loan
+    mov r19,4
+    mov r0,10
+    st r0,[r14,stage]
+    b release_owner
+save_uniform_loan:
+    st r1,[r13,loan_word]
+    b configure
+save_full_loan:
     mov r0,dccm
     mov r1,backup
     bl copy_pages
@@ -314,14 +341,29 @@ configure:
     cmp r0,1
     bne clock_error
 read_clock:
+    cmp r16,profiles+64*profile_raw19
+    bne stock_clock_report
+    /* get_clock returns a fixed 244 MHz for selector 12. set_clock records
+       the selected PLL2 multiplier and the crystal-derived bus frequency. */
+    ld r0,[0xf6ac6c]
+    cmp r0,255000000
+    bne clock_error
+    ld r1,[0xf67890]
+    cmp r1,146
+    bne clock_error
+    ld r0,[r16,20]
+    st r0,[0xf6cc58]
+    b report_clocks
+stock_clock_report:
     bl get_clock
     ld r0,[0xf6cc58]
+    ldw r1,[0xf6ccb8]
+report_clocks:
     st r0,[r14,sysclk]
-    ld r1,[r16,20]
-    cmp r0,r1
+    ld r2,[r16,20]
+    cmp r0,r2
     bne clock_error
-    ldw r0,[0xf6ccb8]
-    st r0,[r14,pll2_m]
+    st r1,[r14,pll2_m]
     /* Override only the PGA during DMA ownership. Stock AGC chose the
        other gain stages at tune time; preserve their fields on restore. */
     ld r0,[r14,pga_code]
@@ -391,9 +433,11 @@ init_slots:
     mov r0,0
     st r0,[r13,52]
     st r0,[r13,72]
+    st r0,[r13,hold_banks]
     mov r19,r18
     mov r21,0
     mov r22,0
+    mov r23,0                /* raw19: complete frames still awaiting submission */
     mov r25,0
     ld.di r24,[timer]
     st r24,[r13,84]          /* time of last observed cursor progress */
@@ -405,7 +449,32 @@ init_slots:
     ld r26,[r16,8]
     ld r27,[r16,12]
 next_bank:
-    mov r23,32768
+    cmp r16,profiles+64*profile_raw19
+    bne service_bank
+    /* At six unread banks, give the producer at most five packed banks
+       without USB interrupts. Release before polling or opening a TX slot. */
+    ld r0,[r13,hold_banks]
+    breq r0,0,can_hold_irqs
+    sub.f r0,r0,1
+    bz end_hold
+    cmp r22,r17
+    blo end_hold
+    breq r25,0,end_hold
+    st r0,[r13,hold_banks]
+    b service_bank
+end_hold:
+    bl end_irq_hold
+    b service_bank
+can_hold_irqs:
+    breq r25,0,service_bank
+    cmp r22,24*profile_raw19_words
+    blo service_bank
+    bl irq_lock
+    st r0,[r13,saved_irq]
+    mov r0,5
+    st r0,[r13,hold_banks]
+service_bank:
+    mov r10,32768
     cmp r22,r17
     bhs bank_ready
 poll:
@@ -417,7 +486,7 @@ poll:
     ld r1,[r16,24]
     cmp r0,r1
     bhs no_progress
-    sub.f r23,r23,1
+    sub.f r10,r10,1
     bnz poll
 no_progress:
     mov r9,1
@@ -443,7 +512,26 @@ have_first_ready:
     add r3,r0,descs
     ld r0,[r3,28]
     cmp r0,0
+    beq slot_ready
+    cmp r16,profiles+64*profile_raw19
     bne queue_full
+    /* A completion can release this slot within the remaining input
+       headroom. Bound the wait even if DMA makes no further progress. */
+    mov r10,r24
+wait_raw19_slot:
+    bl observe
+    sub r0,r10,r24
+    ld r1,[r16,24]
+    cmp r0,r1
+    bhs queue_full
+    cmp r22,64*profile_raw19_words
+    bhs queue_full
+    ld r2,[r13,72]
+    asl r0,r2,5
+    add r3,r0,descs
+    ld r0,[r3,28]
+    brne r0,0,wait_raw19_slot
+slot_ready:
     st r3,[r13,76]
     add2 r1,r16,r2
     ld r4,[r1,40]
@@ -473,6 +561,13 @@ frame_banks_ready:
 append_bank:
     mov r2,r25
     mov r1,r18
+    cmp r16,profiles+64*profile_raw19
+    bne select_packer
+    mov r12,4
+    mov lp_count,profile_raw19_words/4-1
+    mov r7,0x0ff00ff0
+    b load_quartet
+select_packer:
     cmp r16,profiles+64*profile_full12
     beq xor24_setup
     cmp r16,profiles+64*profile_stride
@@ -487,6 +582,7 @@ full_range_setup:
     mov r7,0x0ff00ff0
     ld.di r23,[timer]
     mov.f r23,r23
+load_quartet:
     ld.ab.di r0,[r1,r12]
     ld.ab.di r3,[r1,r12]
     ld.ab.di r4,[r1,r12]
@@ -701,6 +797,8 @@ packed:
     add r18,r18,r17
     cmp r18,r27
     mov.eq r18,r26
+    cmp r16,profiles+64*profile_raw19
+    beq bank_accounted
     sub r23,r23,r24
     ld r1,[r14,pack_min]
     breq r1,0,store_pack_min
@@ -716,9 +814,14 @@ keep_pack_min:
     st r23,[r14,pack_max]
 keep_pack_max:
     inc64 r14,pack_sum,r23
+bank_accounted:
     add r21,r21,1
     sub.f r20,r20,1
     bz submit_frame
+    cmp r16,profiles+64*profile_raw19
+    bne check_pending_slot
+    breq r23,0,check_mid_elapsed
+check_pending_slot:
     asl r0,r17,1
     cmp r22,r0
     bhi check_mid_elapsed
@@ -727,6 +830,8 @@ keep_pack_max:
     add r3,r0,descs
     ld r0,[r3,28]
     brne r0,2,check_mid_elapsed
+    ld r0,[r13,hold_banks]
+    brne r0,0,check_mid_elapsed
     bl try_kick_hif
     bl observe
 check_mid_elapsed:
@@ -755,6 +860,11 @@ submit_frame:
     cmp r2,r0
     mov.eq r2,0
     st r2,[r13,72]
+    cmp r16,profiles+64*profile_raw19
+    bne kick_after_frame
+    add r23,r23,1
+    b submit_after_kick
+kick_after_frame:
     asl r0,r17,1
     cmp r22,r0
     bhi submit_after_kick
@@ -771,6 +881,11 @@ after_submit:
 stream_done:
     mov r0,0
     b stop
+end_irq_hold:
+    mov r0,0
+    st r0,[r13,hold_banks]
+    ld r0,[r13,saved_irq]
+    b irq_unlock
 /* Keep USB hardware double-buffered (<= 2 descriptors in HIF) so msg_submit
    never collides with two back-to-back HIF completion interrupts. */
 try_kick_hif:
@@ -789,6 +904,10 @@ try_kick_hif:
     add r0,r0,r4
     cmp r0,2
     bhs kick_done
+    cmp r16,profiles+64*profile_raw19
+    bne submit_descriptor
+    sub r23,r23,1
+submit_descriptor:
     push_s blink
     mov_s r0,1
     st r0,[r3,28]
@@ -833,7 +952,16 @@ observe:
     /* At the fastest profile and slowest qualified timer, <16 words/tick.
        Allow two tick edges and a DMA burst at the observation boundary. */
     add r4,r4,3
+    cmp r16,profiles+64*profile_raw19
+    bne ordinary_slope
+    /* ceil(4 * 292 MHz / (15 * 990 kHz)) = 79 bytes per tick. */
+    add2 r0,r4,r4
+    asl r0,r0,4
+    sub r4,r0,r4
+    b check_slope
+ordinary_slope:
     asl r4,r4,6
+check_slope:
     mov r9,5
     cmp r5,r4
     bhi lost
@@ -851,6 +979,10 @@ queue_full:
 stop:
     st r19,[r14,cursor]
     mov r19,r0
+    ld r0,[r13,hold_banks]
+    breq r0,0,irqs_restored
+    bl end_irq_hold
+irqs_restored:
     breq r21,0,flushed_packed
     inc64 r14,packed_count,r21
 flushed_packed:
@@ -914,6 +1046,17 @@ return_loan:
     ld r0,[r16,8]
     cmp r0,dccm
     bne flush_or_drop_tx
+    cmp r16,profiles+64*profile_raw19
+    bne restore_full_loan
+    ld r0,[r13,loan_word]
+    mov r1,dccm
+    mov lp_count,2048
+restore_loan_loop:
+    lp restored_loan
+    st.ab.di r0,[r1,4]
+restored_loan:
+    b flush_or_drop_tx
+restore_full_loan:
     mov r0,backup
     mov r1,dccm
     bl copy_pages
@@ -1014,6 +1157,8 @@ change_clock:
     mov r2,21
     brne r0,12,apply_clock
     mov r1,raw16_clocks
+    cmp r16,profiles+64*profile_raw19
+    mov.eq r1,raw16_clocks+72
     mov r2,2
 apply_clock:
     bl set_clock

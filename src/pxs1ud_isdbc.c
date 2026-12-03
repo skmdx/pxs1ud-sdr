@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
 /* Standalone real-time ISDB-C (J.83 Annex C 64-QAM + TSMF) receiver for pxs1ud-rtl-tcp.
- * Connects to the native wire-I/Q endpoint, demodulates raw12, raw14, raw16,
+ * Connects to the native wire-I/Q endpoint, demodulates raw12, raw14, raw16, raw19,
  * or full12 (12 Msps, 12-bit), separates the requested TSMF TSID (JCTEA STD-007, PID 0x002F),
  * and writes 188B TS packets to stdout.
  */
@@ -1703,7 +1703,7 @@ static void usage(const char *argv0)
             "Usage: %s --channel <MHz|Hz|Cnn>[:<tsid>] [options]\n"
             "  --endpoint <host:port|/path|auto> native receiver (auto: local socket, then TCP)\n"
             "  --b25                    decode selected TS using the local B-CAS card\n"
-            "  --profile <raw12|raw14|raw16|full12> wire profile (default: raw12)\n"
+            "  --profile <raw12|raw14|raw16|raw19|full12> wire profile (default: raw12)\n"
             "  --tsid <hex|dec>         override TSMF TSID filter (0 = auto)\n"
             "  --seconds <sec>          stop after N seconds (default: 0 = indefinite)\n"
             "  --stats                  print summary metrics to stderr on exit\n",
@@ -1729,6 +1729,7 @@ static const capture_profile capture_profiles[] = {
     {"raw12", 204, 12000000, 1, 3},
     {"raw14", 156, 14800000, 1, 3},
     {"raw16", 156, 48800000, 3, 3},
+    {"raw19", 120, 58400000, 3, 3},
     {"full12", 340, 12000000, 1, 4},
 };
 

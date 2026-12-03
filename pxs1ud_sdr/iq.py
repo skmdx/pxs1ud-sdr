@@ -17,8 +17,8 @@ BASE = 0x40260
 TAIL = 0x551a4
 LABEL = 0x52d14
 STOCK = b"SMS-ISDBT 07.03.09 RIO"
-VERSION = b"ISDB-IQ12"
-TUNED_RATE_VERSIONS = (b"ISDB-IQ11", VERSION)
+VERSION = b"ISDB-IQ13"
+TUNED_RATE_VERSIONS = (b"ISDB-IQ11", b"ISDB-IQ12", VERSION)
 OLD_STREAMS = tuple(b"ISDB-IQ1" + suffix for suffix in (b"", b"a", b"b", b"c", b"d")) + (
     b"ISDB-IQ2",
     b"ISDB-IQ3",
@@ -30,6 +30,7 @@ OLD_STREAMS = tuple(b"ISDB-IQ1" + suffix for suffix in (b"", b"a", b"b", b"c", b
     b"ISDB-IQ9",
     b"ISDB-IQ10",
     b"ISDB-IQ11",
+    b"ISDB-IQ12",
 )
 
 
@@ -82,6 +83,8 @@ class Profile:
     slot_sizes: tuple[int, ...]
     decim: int
     sample_bytes: int = 2
+    timer_floor: int = 900000
+    slot_base: int | None = None
 
     @property
     def bit_depth(self):
@@ -104,6 +107,8 @@ class Profile:
     @property
     def slots(self):
         addr = TX_BASE if self.ring_base == DCCM else 0xe5d000
+        if self.slot_base is not None:
+            addr = self.slot_base
         result = []
         for size in self.slot_sizes:
             result.append(addr)
@@ -132,6 +137,8 @@ PROFILES = {
     "raw14": Profile(3, 11, 222000000, 156, 13, DCCM, RAW_SLOTS, 1),
     "full12": Profile(4, 8, 180000000, 340, 6, DCCM, RAW_SLOTS, 1, 3),
     "raw16": Profile(5, 12, 244000000, 156, 13, DCCM, RAW_SLOTS, 1),
+    "raw19": Profile(6, 12, 292000000, 120, 17, DCCM, (69 * 512,) * 3, 1,
+                     timer_floor=990000, slot_base=BACKUP),
 }
 
 
@@ -145,7 +152,9 @@ def validate_pga(code):
 
 
 def profile_for_version(name, version=VERSION):
-    if name == "raw16" and version != VERSION:
+    if name == "raw19" and version != VERSION:
+        raise ValueError("raw19 requires ISDB-IQ13")
+    if name == "raw16" and version not in (b"ISDB-IQ12", VERSION):
         raise ValueError("raw16 requires ISDB-IQ12")
     if name == "raw14" and version not in (b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", b"ISDB-IQ10", *TUNED_RATE_VERSIONS):
         return LEGACY_RAW14
@@ -183,8 +192,8 @@ def assembler_profiles():
             lines.extend([f".global {prefix}_{key}",f".equ {prefix}_{key}, {value}"])
     lines.append("profiles:")
     for p in PROFILES.values():
-        # 64 bytes. Timer qualification allows 0.9..1.1 MHz.
-        lap_ticks = 900000 * 15 * p.words * p.ring_banks // p.sysclk
+        # 64 bytes. The host qualifies the same timer floor before acquisition.
+        lap_ticks = p.timer_floor * 15 * p.words * p.ring_banks // p.sysclk
         starts = p.slots + [0] * (3-len(p.slots))
         caps = [p.frame_banks(i, 1) for i in range(len(p.slots))] + [0] * (3-len(p.slots))
         values = (p.words, p.ring_banks, p.ring_base, p.ring_base+4*p.words*p.ring_banks,
@@ -319,17 +328,18 @@ def build(stock):
         start = 12 + address - BASE
         image[start:start + size] = patch[pos:pos + size]
         pos += size
-    # raw16_clocks follows the assembled overlay. Only raw16 passes these two
-    # rows to set_clock. Stock users of selector 12 keep their original PLL1.
+    # Private selector-12 tables follow the overlay, two crystal rows per profile.
     tail = bytearray(patch[pos:])
-    for address in (0x52c18, 0x52c3c):  # stock selector 12, 12/16 MHz crystal
-        row = list(struct.unpack_from("<9I", stock, 12 + address - BASE))
-        bus_mhz = 212
-        row[1] = 0x00040000 | bus_mhz
-        row[2] = 0x02000000 | bus_mhz
-        row[4] = (50 * bus_mhz << 16) | (row[4] & 0xffff)
-        row[6] = 0x01000101 | (bus_mhz << 16)
-        tail.extend(struct.pack("<9I", *row))
+    for name, bus_mhz in (("raw16", 212), ("raw19", 255)):
+        sample_mhz = PROFILES[name].sysclk // 1000000
+        for address in (0x52c18, 0x52c3c):  # 12/16 MHz crystal
+            row = list(struct.unpack_from("<9I", stock, 12 + address - BASE))
+            row[1] = 0x00040000 | bus_mhz
+            row[2] = 0x02000000 | bus_mhz
+            row[3] = (row[3] & 0xffff0000) | (sample_mhz // 2)
+            row[4] = (50 * bus_mhz << 16) | sample_mhz
+            row[6] = 0x01000101 | (bus_mhz << 16)
+            tail.extend(struct.pack("<9I", *row))
     if not tail or len(tail) % 4 or TAIL + len(tail) > 0x5a000:
         raise ValueError("invalid overlay extent")
     image.extend(tail)

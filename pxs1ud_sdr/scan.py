@@ -22,6 +22,7 @@ PROFILE_PASSBAND_HZ = {
     "fir4": 2_000_000,
     "raw14": 5_000_000,
     "raw16": 5_000_000,
+    "raw19": 5_000_000,
 }
 DC_MASK_HZ = 60_000
 # Hardware band edges on SMS2270 (Band 0 <84M, Band 1 84..150M, Band 2 150..356M, Band 3 >=356M).
