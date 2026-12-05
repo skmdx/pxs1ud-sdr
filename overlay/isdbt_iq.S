@@ -10,8 +10,9 @@
     .equ rfclock_tag, 0x31435142
     .equ block_tag, 0x33425149
     /* Request/terminal offsets include the eight-byte Siano header. */
-    .equ gains,36              /* PGA in bits 7:0, 1-based LNA stage above */
+    .equ gains,36              /* low to high bytes: PGA, LNA, mixer, zero */
     .equ rf_gain,0x852000
+    .equ rf40,0x852040
     .equ status,40
     .equ stage,44
     .equ packed_count,48
@@ -32,6 +33,8 @@
     .equ saved_irq,104
     .equ loan_word,108
     .equ gain_mask,112
+    .equ rf40_mask,116
+    .equ saved_rf40,120
     .section .entry,"ax"
     jl start
     .section .ts,"ax"
@@ -63,6 +66,7 @@ start:
     st r0,[state]
     st r0,[state+4]
     st r0,[state+gain_mask]
+    st r0,[state+rf40_mask]
     st r0,[full_vco_table]
     mov r1,descs+28
     mov_s r2,3
@@ -204,7 +208,10 @@ stream:
     st r0,[r14,\off]
     .endr
     ld r0,[r14,gains]
-    lsr r1,r0,8
+    lsr r1,r0,16             /* Also rejects nonzero reserved high byte. */
+    cmp r1,7
+    bhi invalid
+    ldb r1,[r14,gains+1]
     cmp r1,5
     bhi invalid
     and r0,r0,255
@@ -373,10 +380,26 @@ report_clocks:
     cmp r0,r2
     bne clock_error
     st r1,[r14,pll2_m]
-    ld r0,[r14,gains]
-    breq r0,0,gains_ready
+    ld r19,[r14,gains]
+    breq r19,0,gains_ready
     bl irq_lock
     mov r17,r0
+    ldb r0,[r14,gains+1]
+    breq r0,0,apply_main_gain
+    ld r1,[r14,32]
+    cmp r1,band3_start
+    bhs apply_main_gain
+    ld.di r1,[rf40]
+    st r1,[r13,saved_rf40]
+    sub r0,r0,1
+    mov r1,vhf_lna_codes
+    ldb r0,[r1,r0]
+    bl stock_set_vhf_coupling
+    mov r0,0x7e00
+    st r0,[r13,rf40_mask]
+    bic.f r19,r19,0xff00     /* The LNA request was fulfilled on RF40. */
+    bz gains_unlock
+apply_main_gain:
     ld.di r1,[rf_gain]
     st r1,[r13,saved_gain]
     mov r20,0
@@ -385,16 +408,30 @@ report_clocks:
     bl stock_set_pga
     mov r20,0x7fc00
 apply_lna:
-    ldb r0,[r14,gains+1]
-    breq r0,0,hold_gains
+    lsr r0,r19,8
+    and r0,r0,255
+    breq r0,0,apply_mixer
     sub r0,r0,1
     mov r1,stock_lna_table
     add2 r1,r1,r0
     ld r0,[r1]
     bl stock_set_lna
     or r20,r20,0x3f
+apply_mixer:
+    ldb r0,[r14,gains+2]
+    breq r0,0,hold_gains
+    sub r0,r0,1
+    mov r1,stock_mixer_table
+    add2 r1,r1,r0
+    ld r2,[r1]
+    asl r2,r2,6
+    mov r1,0x3c0
+    mov r0,rf_gain
+    bl stock_masked_write
+    or r20,r20,0x3c0
 hold_gains:
     st r20,[r13,gain_mask]
+gains_unlock:
     mov r0,r17
     bl irq_unlock
 gains_ready:
@@ -1057,16 +1094,25 @@ producer_done:
     ld r0,[r13,32]
     st.di r0,[tap]
     ld r1,[r13,gain_mask]
-    breq r1,0,return_loan
+    ld r2,[r13,rf40_mask]
+    or.f r1,r1,r2
+    bz return_loan
     bl irq_lock
     mov r17,r0
-    ld r1,[r13,gain_mask]
+    .macro restore_gain reg,mask,saved,skip
+    ld r1,[r13,\mask]
+    breq r1,0,\skip
     mov r0,0
-    st r0,[r13,gain_mask]
-    ld r2,[r13,saved_gain]
+    st r0,[r13,\mask]
+    ld r2,[r13,\saved]
     and r2,r2,r1
-    mov r0,rf_gain
+    mov r0,\reg
     bl stock_masked_write
+    .endm
+    restore_gain rf_gain,gain_mask,saved_gain,restore_rf40
+restore_rf40:
+    restore_gain rf40,rf40_mask,saved_rf40,restored_gains
+restored_gains:
     mov r0,r17
     bl irq_unlock
     b return_loan
@@ -1277,15 +1323,22 @@ vco_table_ready:
    the caller's interrupt enables and flags, including inside irq_lock. */
 guard_gain_write:
     breq r0,rf_gain,write_rf_gain
+    breq r0,rf40,write_rf40
     ld.di r3,[r0]
     b stock_merge_fields
 write_rf_gain:
+    mov r3,state+gain_mask
+    b write_rf_fields
+write_rf40:
+    mov r3,state+rf40_mask
+write_rf_fields:
     push r4
     push_s r1
     lr r4,[status32]
-    bic r3,r4,6
-    flag r3
-    ld r3,[state+gain_mask]
+    bic r1,r4,6
+    flag r1
+    ld r1,[sp]
+    ld r3,[r3]
     bic r1,r1,r3
     bic r2,r2,r3
     ld.di r3,[r0]
@@ -1298,6 +1351,9 @@ write_rf_gain:
     j_s [blink]
     .balign 4
 code_end:
+vhf_lna_codes:
+    .byte 0x00,0x20,0x38,0x3e,0x3f
+    .balign 4
     .include "profiles.inc"
 raw16_clocks:
     .global dccm,backup

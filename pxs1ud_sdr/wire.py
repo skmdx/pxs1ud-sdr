@@ -38,6 +38,7 @@ class Plan:
     step: int
     pga: int = 0
     lna: int = 0
+    mixer: int = 0
 
     @classmethod
     def parse(cls, obj):
@@ -74,7 +75,8 @@ class Plan:
         if sweep and not banks:
             raise ValueError("sweep requires finite banks")
         return cls(op, integer("id", 0), name, decim, shift, banks, ppm, start, end, step,
-                   iq.validate_pga(integer("pga", 0)), iq.validate_lna(integer("lna", 0)))
+                   iq.validate_pga(integer("pga", 0)), iq.validate_lna(integer("lna", 0)),
+                   iq.validate_mixer(integer("mixer", 0)))
 
     def centers(self):
         yield from range(self.start, self.stop + 1, self.step)
@@ -93,6 +95,7 @@ class Plan:
             shift=self.shift,
             pga=self.pga,
             lna=self.lna,
+            mixer=self.mixer,
             format=iq.wire_format(self.profile, self.shift),
             rate_num=rate.numerator,
             rate_den=rate.denominator,

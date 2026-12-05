@@ -173,6 +173,7 @@ def dbfs(power):
 def _clean_sweep(endpoint, options):
     pga = iq.validate_pga(options.get("pga", 0))
     lna = iq.validate_lna(options.get("lna", 0))
+    mixer = iq.validate_mixer(options.get("mixer", 0))
     start_hz = options.get("start_hz")
     stop_hz = options.get("stop_hz")
     if type(start_hz) is not int or type(stop_hz) is not int:
@@ -224,6 +225,7 @@ def _clean_sweep(endpoint, options):
                         profile=seg_prof,
                         pga=pga,
                         lna=lna,
+                        mixer=mixer,
                         decim=p.decim or 2,
                         shift=4,
                         banks=banks,
@@ -351,6 +353,7 @@ def _clean_sweep(endpoint, options):
 def _entropy_sweep(endpoint, options):
     pga = iq.validate_pga(options.get("pga", 0))
     lna = iq.validate_lna(options.get("lna", 0))
+    mixer = iq.validate_mixer(options.get("mixer", 0))
     start_hz = options.get("start_hz")
     stop_hz = options.get("stop_hz")
     if type(start_hz) is not int or type(stop_hz) is not int:
@@ -426,6 +429,7 @@ def _entropy_sweep(endpoint, options):
                 session=session,
                 pga=pga,
                 lna=lna,
+                mixer=mixer,
                 step_offset=done_steps,
                 total_steps=total_steps,
                 progress_interval_s=0.4,
@@ -616,7 +620,7 @@ def measure(endpoint, options):
         # Send only the native wire fields so receiver protocol stays strict.
         wire_opts = {
             k: options[k]
-            for k in ("op", "id", "profile", "decim", "shift", "banks", "ppm", "pga", "lna", "hz", "start_hz", "stop_hz", "step_hz")
+            for k in ("op", "id", "profile", "decim", "shift", "banks", "ppm", "pga", "lna", "mixer", "hz", "start_hz", "stop_hz", "step_hz")
             if k in options
         }
         powers = deque(maxlen=avg)
