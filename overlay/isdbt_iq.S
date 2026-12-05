@@ -231,7 +231,9 @@ retune_check_current:
     ld_s r1,[r14,12]
     st r1,[0xf6b258]
     st r1,[0xf6cd1c]          /* also 0xf6ccd8 + 0x44 */
+    st r1,[0xf6cb8c]          /* also 0xf6cb48 + 0x44 (stats & re-acq) */
     mov_s r1,0
+    st r1,[0xf6d0c0]          /* drop stale ISDB-T AFC override */
     b retune_release
 retune_unlocked:
     mov_s r1,3
@@ -1292,7 +1294,10 @@ settle_tx:
     bl get_clock
     ld r0,[0xf6cc58]
     cmp r0,180000000
-    beq release_owner
+    bne restore_failed
+    mov r0,90
+    stw r0,[0xf6ccb8]
+    b release_owner
 restore_failed:
     mov r19,7
     mov r0,9

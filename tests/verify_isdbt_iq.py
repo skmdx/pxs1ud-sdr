@@ -49,8 +49,8 @@ def verify_source_tree():
         (ROOT / "overlay/isdbt_iq.ld").read_text(),
         iq.assembler_profiles(),
     )
-    assert built == assembled and len(built) == 6726
-    assert iq.sha256(built).hexdigest() == "a19afcfd97fca17031d0151ba74bbcf833a3a48334aa420a2d8b7db41e66dfef"
+    assert built == assembled and len(built) == 6758
+    assert iq.sha256(built).hexdigest() == "1421dbdcbe11fbe7506c9f5c4a9801ea514ee8713aaab0c2303b1e0de464b269"
     assert data_path("web", "index.html").is_file() and data_path("web", "analyzer.js").is_file()
 
 
@@ -290,7 +290,8 @@ def verify_archives(work):
                                ("ISDB-IQ12", "raw16", 3), ("ISDB-IQ13", "raw19", 3),
                                ("ISDB-IQ14", "raw16", 3), ("ISDB-IQ14", "raw19", 3),
                                ("ISDB-IQ15", "raw16", 3), ("ISDB-IQ15", "raw19", 3),
-                               ("ISDB-IQ16", "raw16", 3), ("ISDB-IQ16", "raw19", 3)):
+                               ("ISDB-IQ16", "raw16", 3), ("ISDB-IQ16", "raw19", 3),
+                               ("ISDB-IQ17", "raw16", 3), ("ISDB-IQ17", "raw19", 3)):
         p = iq.profile_for_version(name, version.encode())
         decim = p.decim or 1
         limit = 1 << (p.bit_depth - 1)
@@ -312,7 +313,7 @@ def verify_archives(work):
                         rate_num=rate.numerator, rate_den=rate.denominator)
             if version == "ISDB-IQ11":
                 meta.update(effective_sysclk_hz=184000000, rate_num=36800000, rate_den=3)
-            elif version in ("ISDB-IQ12", "ISDB-IQ13", "ISDB-IQ14", "ISDB-IQ15", "ISDB-IQ16"):
+            elif version in ("ISDB-IQ12", "ISDB-IQ13", "ISDB-IQ14", "ISDB-IQ15", "ISDB-IQ16", "ISDB-IQ17"):
                 meta.update(effective_sysclk_hz=p.sysclk)
                 assert (rate.numerator, rate.denominator) == (48800000 if name == "raw16" else 58400000, 3)
             manifest = directory/"capture.json"
@@ -1798,6 +1799,8 @@ def firmware(language, image, syms):
         m.word(state+4, diagnostic)
         m.word(0xf6b258, cur)
         m.word(0xf6cd1c, cur)
+        m.word(0xf6cb8c, cur)
+        m.word(0xf6d0c0, 1)
         m.word(0x852014, int(lock) << 30)
         visits = []
         def entered():
@@ -1813,9 +1816,11 @@ def firmware(language, image, syms):
         assert (0x852008 in writes) == bool(visits)
         if status in (1, 2):
             assert not writes
-        for addr in (0xf6b258, 0xf6cd1c):
+        for addr in (0xf6b258, 0xf6cd1c, 0xf6cb8c):
             assert m.word(addr) == (target if status == 0 else cur)
             assert writes.count(addr) == int(status == 0)
+        assert m.word(0xf6d0c0) == (0 if status == 0 else 1)
+        assert writes.count(0xf6d0c0) == int(status == 0)
         assert (m.word(state), m.word(state+4)) == (owner, diagnostic)
 
     m.word(0x40240, 16_000_000)
@@ -2201,6 +2206,13 @@ def firmware(language, image, syms):
     assert burst("raw12",241,1,4,"queue",lna=5) == (5,0)
     assert burst("full12",1,1,4,stock_update=True) == (0,0)
     assert burst("raw14",1,1,4,"readback",lna=2) == (6,8)
+    m.word(0xf6ccb8, 0x12340066)
+    assert burst("raw12", 1, 1, 4) == (0, 0)
+    assert m.word(0xf6ccb8) == 0x12340066
+    assert m.request(503, pack(probe.RF_CLOCK, 0)) == pack(probe.RF_CLOCK, 102)
+    assert burst("raw14", 1, 1, 4) == (0, 0)
+    assert m.word(0xf6ccb8) == 0x1234005a
+    assert m.request(503, pack(probe.RF_CLOCK, 0)) == pack(probe.RF_CLOCK, 90)
     for code in range(1,8):
         assert burst("full12",1,1,4,lpf=code,stock_update=True) == (0,0)
     assert burst("full12",1,1,4,lpf=1) == (0,0)
