@@ -10,12 +10,15 @@
     .equ clock_tag, 0x31545142
     .equ rfclock_tag, 0x31435142
     .equ retune_tag, 0x31525142
+    .equ filter_tag, 0x31465142
     .equ block_tag, 0x33425149
     /* Request/terminal offsets include the eight-byte Siano header. */
     .equ gains,36              /* low to high bytes: PGA, LNA, mixer, LPF */
     .equ rf_gain,0x852000
     .equ rf04,0x852004
+    .equ rf2c,0x85202c
     .equ rf40,0x852040
+    .equ stock_lpf_ram,0xf6cddc
     .equ status,40
     .equ stage,44
     .equ packed_count,48
@@ -171,7 +174,10 @@ select_503:
     ld_s r0,[r14,8]
     breq r0,clock_tag,clock
     breq r0,rfclock_tag,rfclock
-    breq r0,retune_tag,retune
+    cmp r0,filter_tag
+    beq filter
+    cmp r0,retune_tag
+    beq retune
     brne r0,stream_tag,version
     cmp r13,128
     bne version
@@ -191,10 +197,64 @@ rfclock:
 version:
     b stock_version
 
+/* Pre-apply or restore the ultra-narrow analog LPF (rf40[30] + rf04[5:3])
+   while idle so stock periodic AGC settles against the narrowband signal
+   before BQS3 starts DMA. Code 0 restores wideband; 8..11 enable narrowband. */
+filter:
+    cmp r13,16
+    bne version
+    bl irq_lock
+    push_s r0
+    ld r1,[state]
+    ld r2,[state+4]
+    or.f r1,r1,r2
+    bnz filter_busy
+    ld_s r3,[r14,12]
+    breq r3,0,filter_restore
+    sub r2,r3,8
+    cmp r2,3
+    bhi filter_invalid
+    mov r1,narrow_lpf_codes
+    ldb r2,[r1,r2]
+    asl r2,r2,3
+    mov r1,0x38
+    mov r0,rf04
+    bl stock_masked_write
+    mov r0,rf40
+    mov r1,0x40000000
+    mov r2,0
+    bl stock_masked_write
+    mov_s r1,0
+    b filter_reply
+filter_restore:
+    ld r2,[stock_lpf_ram]
+    and r2,r2,7
+    asl r2,r2,3
+    mov r1,0x38
+    mov r0,rf04
+    bl stock_masked_write
+    mov r0,rf40
+    mov r1,0x40000000
+    mov r2,0x40000000
+    bl stock_masked_write
+    mov_s r1,0
+    b filter_reply
+filter_busy:
+    mov_s r1,2
+    b filter_reply
+filter_invalid:
+    mov_s r1,1
+filter_reply:
+    st_s r1,[r14,12]
+    pop_s r0
+    bl irq_unlock
+    b stock_reply
+
 /* Claim the diagnostic exclusion word across the stock RF call. The PLL
    runs with normal interrupts; only admission and publication are atomic. */
 retune:
-    brne r13,16,version
+    cmp r13,16
+    bne version
     bl irq_lock
     ld r1,[state]
     ld r2,[state+4]
@@ -232,6 +292,9 @@ retune_check_current:
     st r1,[0xf6b258]
     st r1,[0xf6cd1c]          /* also 0xf6ccd8 + 0x44 */
     st r1,[0xf6cb8c]          /* also 0xf6cb48 + 0x44 (stats & re-acq) */
+    push_s r0
+    bl set_rf2c_notch
+    pop_s r0
     mov_s r1,0
     st r1,[0xf6d0c0]          /* drop stale ISDB-T AFC override */
     b retune_release
@@ -275,7 +338,7 @@ stream:
     .endr
     ld r0,[r14,gains]
     lsr r1,r0,24
-    cmp r1,7
+    cmp r1,11
     bhi invalid
     ldb r1,[r14,gains+2]
     cmp r1,7
@@ -455,7 +518,10 @@ report_clocks:
     bl irq_lock
     mov r17,r0
     lsr r2,r19,24
-    breq r2,0,apply_rf_lna
+    cmp r2,0
+    beq apply_rf_lna
+    cmp r2,8
+    bhs apply_narrow_lpf
     ld.di r1,[rf04]
     st r1,[r13,saved_rf04]
     asl r2,r2,3
@@ -464,6 +530,31 @@ report_clocks:
     bl stock_masked_write
     mov r1,0x38
     st r1,[r13,rf04_mask]
+    b lpf_applied
+apply_narrow_lpf:
+    ld r1,[stock_lpf_ram]
+    and r1,r1,7
+    asl r1,r1,3
+    st r1,[r13,saved_rf04]
+    sub r2,r2,8
+    mov r1,narrow_lpf_codes
+    ldb r2,[r1,r2]
+    asl r2,r2,3
+    mov r1,0x38
+    mov r0,rf04
+    bl stock_masked_write
+    mov r1,0x38
+    st r1,[r13,rf04_mask]
+    ld.di r1,[rf40]
+    or r1,r1,0x40000000
+    st r1,[r13,saved_rf40]
+    mov r0,rf40
+    mov r1,0x40000000
+    mov r2,0
+    bl stock_masked_write
+    mov r1,0x40000000
+    st r1,[r13,rf40_mask]
+lpf_applied:
     bic.f r19,r19,0xff000000
     bz gains_unlock
 apply_rf_lna:
@@ -472,13 +563,17 @@ apply_rf_lna:
     ld r1,[r14,32]
     cmp r1,band3_start
     bhs apply_main_gain
+    ld r2,[r13,rf40_mask]
+    brne r2,0,apply_rf_lna_write
     ld.di r1,[rf40]
     st r1,[r13,saved_rf40]
+apply_rf_lna_write:
     sub r0,r0,1
     mov r1,vhf_lna_codes
     ldb r0,[r1,r0]
     bl stock_set_vhf_coupling
-    mov r0,0x7e00
+    ld r0,[r13,rf40_mask]
+    or r0,r0,0x7e00
     st r0,[r13,rf40_mask]
     bic.f r19,r19,0xff00     /* The LNA request was fulfilled on RF40. */
     bz gains_unlock
@@ -1378,10 +1473,38 @@ finish:
     .endr
     pop_s blink
     j_s [blink]
+/* Band 1 (84..150 MHz) RF-stage harmonic filter (0x85202c[27:20]):
+   0x90 in 94.2..97.2 MHz suppresses 5x ISDB-T and 9x 800 MHz LTE without
+   hurting fundamental sensitivity; 0x00 elsewhere preserves 9x 700 MHz rejection.
+   Input: r1 = tuned frequency in Hz. Clobbers r0..r3; preserves r13..r27. */
+    .balign 4
+set_rf2c_notch:
+    cmp r1,84000000
+    blo rf2c_notch_done
+    cmp r1,150000000
+    bhs rf2c_notch_done
+    mov r2,0
+    cmp r1,94200000
+    blo rf2c_notch_write
+    cmp r1,97200000
+    bhi rf2c_notch_write
+    mov r2,0x09000000
+rf2c_notch_write:
+    mov r0,rf2c
+    mov r1,0x0ff00000
+    b stock_masked_write
+rf2c_notch_done:
+    j_s [blink]
 /* Stock calibration measures three 12-bit values per capacitor row, then
    clears the third value in all 64 rows. Keep it for upper VHF. On either
    boundary crossing run the stock calibration pulse before programming M/SD. */
 select_vco_table:
+    push_s blink
+    push_s r0
+    mov r1,r16
+    bl set_rf2c_notch
+    pop_s r0
+    pop_s blink
     mov r1,0
     cmp r16,vco_high_start
     blo vco_policy
@@ -1447,6 +1570,9 @@ write_rf_fields:
 code_end:
 vhf_lna_codes:
     .byte 0x00,0x20,0x38,0x3e,0x3f
+    .balign 4
+narrow_lpf_codes:
+    .byte 1,5,6,7
     .balign 4
     .include "profiles.inc"
 retune_limits:

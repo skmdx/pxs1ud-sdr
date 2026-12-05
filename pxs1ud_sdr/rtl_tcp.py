@@ -428,7 +428,8 @@ def main():
     parser.add_argument("--iq-port", type=int, default=1235)
     parser.add_argument("--lna", type=int, choices=range(6), default=0, help="RF LNA stage for rtl_tcp clients (0: stock AGC)")
     parser.add_argument("--mixer", type=int, choices=range(8), default=0, help="RF mixer stage for rtl_tcp clients (0: stock AGC)")
-    parser.add_argument("--lpf", type=int, choices=range(8), default=0, help="Analog LPF code for rtl_tcp clients (0: automatic)")
+    parser.add_argument("--lpf", type=int, choices=range(12), default=0,
+                        help="Analog LPF code for rtl_tcp clients, 1..7 wideband or 8..11 narrowband (0: automatic)")
     parser.add_argument("--iq-unix", type=Path, help="also listen on this native Unix socket")
     parser.add_argument("--stock", type=Path, default=iq.DEFAULT_STOCK, help="load the current I/Q overlay if required")
     args = parser.parse_args()

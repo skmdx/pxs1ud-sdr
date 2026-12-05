@@ -87,7 +87,7 @@ details.adv[open] summary::before{transform:rotate(90deg)}
   input[type=number]{-moz-appearance:textfield;appearance:textfield}
   input[type=number]::-webkit-inner-spin-button,input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
   .card{padding:6px 8px}
-  .tune-row{flex-wrap:nowrap;gap:4px}
+  .tune-row{flex-wrap:wrap;gap:4px}
   .tune-row label{gap:3px;font-size:11px}
   #hz{width:6.4em;flex:1 1 auto;min-width:5.4em}
   #increment{width:3.6em}
@@ -130,6 +130,7 @@ details.adv[open] summary::before{transform:rotate(90deg)}
     <label>中心<input id="hz" type="number" inputmode="decimal" min="32.05" max="1255.5" step="any" value="81.0"></label>
     <div class="seg"><button id="down" aria-label="周波数を下げる">−</button><button id="up" aria-label="周波数を上げる">＋</button></div>
     <button id="autoLo" title="復調周波数の周辺でBQR1高速プローブを行い妨害最小のInteger-N LOを自動選択">最適LO</button>
+    <button id="narrowRx" aria-pressed="false" title="SMS2270 狭帯域アナログLPF (280–490 kHz)＋最適IFオフセットで単局受信の耐妨害性を最大化">単局狭帯域</button>
     <label>幅<input id="increment" class="short" type="number" inputmode="decimal" min=".001" step="any" value="1"></label>
   </div>
   <div class="presets" id="stations"></div>
@@ -206,7 +207,7 @@ details.adv[open] summary::before{transform:rotate(90deg)}
     <label title="空欄は自動ゲイン。6〜89でアナログベースバンドのゲインを固定">PGA<input class="short" id="pga" type="number" min="6" max="89" step="1" placeholder="自動"></label>
     <label title="空欄または0で自動（VHFは高感度既定）。1〜5でRF LNA/VHF結合を固定（強電界時は1〜4で減衰）">RF LNA<input class="short" id="lna" type="number" min="0" max="5" step="1" placeholder="自動"></label>
     <label title="空欄または0で純正AGC。1〜7でRFミキサ段を固定">Mixer<input class="short" id="mixer" type="number" min="0" max="7" step="1" placeholder="自動"></label>
-    <label title="アナログベースバンドの −3 dB 全帯域幅（自動は狭帯域FIR選択時に帯域幅へ自動追従）">LPF<select id="lpf"><option value="0">自動</option><option value="1">1.8 MHz</option><option value="2">3.4 MHz</option><option value="3">5.0 MHz</option><option value="4">7.2 MHz</option><option value="5">10.0 MHz</option><option value="6">10.8 MHz</option><option value="7">11.4 MHz</option></select></label>
+    <label title="アナログベースバンドの −3 dB 全帯域幅（自動は狭帯域FIR選択時に帯域幅へ自動追従、狭帯域 280–490 kHz は単局受信向け）">LPF<select id="lpf"><option value="0">自動</option><option value="1">1.8 MHz</option><option value="2">3.4 MHz</option><option value="3">5.0 MHz</option><option value="4">7.2 MHz</option><option value="5">10.0 MHz</option><option value="6">10.8 MHz</option><option value="7">11.4 MHz</option><optgroup label="単局狭帯域"><option value="8">狭帯域 280 kHz (AM/NFM)</option><option value="9">狭帯域 350 kHz (FM標準)</option><option value="10">狭帯域 390 kHz</option><option value="11">狭帯域 490 kHz (WFM推奨)</option></optgroup></select></label>
     <label id="decimWrap" hidden>間引き<select id="decim" disabled><option>1</option><option selected>2</option><option>3</option><option>4</option></select></label>
     <label id="shiftWrap" hidden>シフト<select id="shift" disabled><option>0</option><option>1</option><option selected>2</option><option>3</option><option>4</option></select></label>
     <label>FFT<select id="fft"><option>1024</option><option>2048</option><option selected>4096</option><option>8192</option><option>16384</option></select></label>

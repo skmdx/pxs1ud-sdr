@@ -588,7 +588,7 @@ def _probe_lo_candidates(target_hz, initial_lo_hz, profile, span_hz, mode="am", 
     zone = _bqr1_zone(initial_lo_hz)
     grid = _integer_n_grid_hz(initial_lo_hz)
     selector = iq.PROFILES[profile].selector
-    min_off = max(400_000 if mode == "wfm" else 250_000, int(0.05 * span_hz))
+    min_off = 350_000 if mode == "wfm" else max(250_000, int(0.05 * span_hz))
     max_off = int(0.42 * span_hz)
     if max_off <= min_off:
         return cands
@@ -612,15 +612,16 @@ def _probe_lo_candidates(target_hz, initial_lo_hz, profile, span_hz, mode="am", 
     if not pool:
         return cands
     # Prefer well-separated LOs on both sides of target_hz (avoiding extreme IF rolloff when possible).
-    ideal_off = min(0.28 * span_hz, max(1_100_000.0, 1.5 * grid))
+    ideal_off = 900_000.0 if mode == "wfm" else min(0.28 * span_hz, max(1_100_000.0, 1.5 * grid))
     below = sorted((lo for lo in pool if lo < target_hz), key=lambda lo: abs(abs(lo - target_hz) - ideal_off))
     above = sorted((lo for lo in pool if lo > target_hz), key=lambda lo: abs(abs(lo - target_hz) - ideal_off))
+    first, second = (above, below) if initial_lo_hz < target_hz else (below, above)
     ordered = []
-    for i in range(max(len(below), len(above))):
-        if i < len(below):
-            ordered.append(below[i])
-        if i < len(above):
-            ordered.append(above[i])
+    for i in range(max(len(first), len(second))):
+        if i < len(first):
+            ordered.append(first[i])
+        if i < len(second):
+            ordered.append(second[i])
     for lo in ordered:
         if len(cands) >= max_candidates:
             break
@@ -866,6 +867,7 @@ def measure(endpoint, options):
                             and recoveries == 0
                             and bool(options.get("auto_lo", False))
                             and demod_cfg.freq_hz
+                            and plan.lpf < 8
                         ):
                             best_hz, preempted = _probe_best_lo(
                                 sock, reader, wire_opts, plan, demod_cfg.freq_hz, fs, demod_cfg.mode

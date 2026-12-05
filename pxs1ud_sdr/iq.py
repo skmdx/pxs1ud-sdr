@@ -17,10 +17,11 @@ BASE = 0x40260
 TAIL = 0x551a4
 LABEL = 0x52d14
 STOCK = b"SMS-ISDBT 07.03.09 RIO"
-VERSION = b"ISDB-IQ19"
+VERSION = b"ISDB-IQ20"
 TUNED_RATE_VERSIONS = (
     b"ISDB-IQ11", b"ISDB-IQ12", b"ISDB-IQ13", b"ISDB-IQ14",
-    b"ISDB-IQ15", b"ISDB-IQ16", b"ISDB-IQ17", b"ISDB-IQ18", VERSION,
+    b"ISDB-IQ15", b"ISDB-IQ16", b"ISDB-IQ17", b"ISDB-IQ18",
+    b"ISDB-IQ19", VERSION,
 )
 OLD_STREAMS = tuple(b"ISDB-IQ1" + suffix for suffix in (b"", b"a", b"b", b"c", b"d")) + (
     b"ISDB-IQ2",
@@ -40,6 +41,7 @@ OLD_STREAMS = tuple(b"ISDB-IQ1" + suffix for suffix in (b"", b"a", b"b", b"c", b
     b"ISDB-IQ16",
     b"ISDB-IQ17",
     b"ISDB-IQ18",
+    b"ISDB-IQ19",
 )
 
 
@@ -176,15 +178,15 @@ def validate_mixer(stage):
 
 
 def validate_lpf(stage):
-    if type(stage) is not int or not 0 <= stage <= 7:
-        raise ValueError("LPF code must be 0 (automatic) or 1..7")
+    if type(stage) is not int or not 0 <= stage <= 11:
+        raise ValueError("LPF code must be 0 (automatic), 1..7 (wideband), or 8..11 (narrowband)")
     return stage
 
 
 def profile_for_version(name, version=VERSION):
-    if name == "raw19" and version not in (b"ISDB-IQ13", b"ISDB-IQ14", b"ISDB-IQ15", b"ISDB-IQ16", b"ISDB-IQ17", b"ISDB-IQ18", VERSION):
+    if name == "raw19" and version not in (b"ISDB-IQ13", b"ISDB-IQ14", b"ISDB-IQ15", b"ISDB-IQ16", b"ISDB-IQ17", b"ISDB-IQ18", b"ISDB-IQ19", VERSION):
         raise ValueError("raw19 requires ISDB-IQ13")
-    if name == "raw16" and version not in (b"ISDB-IQ12", b"ISDB-IQ13", b"ISDB-IQ14", b"ISDB-IQ15", b"ISDB-IQ16", b"ISDB-IQ17", b"ISDB-IQ18", VERSION):
+    if name == "raw16" and version not in (b"ISDB-IQ12", b"ISDB-IQ13", b"ISDB-IQ14", b"ISDB-IQ15", b"ISDB-IQ16", b"ISDB-IQ17", b"ISDB-IQ18", b"ISDB-IQ19", VERSION):
         raise ValueError("raw16 requires ISDB-IQ12")
     if name == "raw14" and version not in (b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", b"ISDB-IQ10", *TUNED_RATE_VERSIONS):
         return LEGACY_RAW14

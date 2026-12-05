@@ -47,6 +47,7 @@ RESULT = ("ok", "dma_timeout", "overrun", "busy", "invalid_request", "usb_queue_
 DATA = struct.Struct("<IIQIII")
 RF_CLOCK = int.from_bytes(b"BQC1", "little")
 RETUNE = int.from_bytes(b"BQR1", "little")
+FILTER = int.from_bytes(b"BQF1", "little")
 TERMINAL = struct.Struct("<IIQQQQQIIIQIQII")
 
 
@@ -437,6 +438,18 @@ def fast_retune(request, hz):
     return status == 0
 
 
+def set_narrow_lpf(request, lpf):
+    for attempt in range(10):
+        tag, status = struct.unpack("<II", request(503, pack(FILTER, lpf)))
+        if tag != FILTER:
+            raise ValueError("invalid narrow LPF reply")
+        if status == 0:
+            return
+        if status != 2 or attempt == 9:
+            raise ValueError(f"narrow LPF request rejected (status {status})")
+        time.sleep(0.005)
+
+
 def tuned_rate(request, profile, decim):
     if profile.selector != 8:
         return profile.rate(decim)
@@ -460,6 +473,7 @@ def acquire(connection, hz, banks, filtering, ratio, shift, settle_ms, output, *
                 received=0, status="incomplete")
     if request(503) != VERSION:
         raise ClockError(f"expected {VERSION.decode()}")
+    narrow_preapplied = False
     try:
         if stop and stop():
             meta["interrupted"] = True
@@ -480,6 +494,16 @@ def acquire(connection, hz, banks, filtering, ratio, shift, settle_ms, output, *
             return meta
         meta["timer_hz_bounds"] = (check_clock(request, profile.timer_floor)
                                    if profile.timer_floor > 900000 else timer(request))
+        if meta["lpf"] >= 8 and meta["pga"] == 0:
+            set_narrow_lpf(request, meta["lpf"])
+            narrow_preapplied = True
+            deadline = time.monotonic() + 0.18
+            while time.monotonic() < deadline:
+                if stop and stop():
+                    meta["interrupted"] = True
+                    meta["status"] = "stopped"
+                    return meta
+                time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
         if on_start is not None:
             on_start(rate)
         if streaming:
@@ -518,6 +542,11 @@ def acquire(connection, hz, banks, filtering, ratio, shift, settle_ms, output, *
         return meta
     finally:
         try:
+            if narrow_preapplied and meta.get("status_code") not in (0, 1, 2, 5, 7):
+                try:
+                    set_narrow_lpf(request, 0)
+                except (OSError, TimeoutError, ValueError):
+                    pass
             meta["version_after"] = request(503).decode()
         finally:
             if metadata is not None:
@@ -629,7 +658,8 @@ def main():
         command.add_argument("--pga", type=int, default=0, help="analog baseband PGA code, 6..89 (0: stock AGC)")
         command.add_argument("--lna", type=int, choices=range(6), default=0, help="RF LNA stage, 1..5 (0: stock AGC)")
         command.add_argument("--mixer", type=int, choices=range(8), default=0, help="RF mixer stage, 1..7 (0: stock AGC)")
-        command.add_argument("--lpf", type=int, choices=range(8), default=0, help="Analog baseband LPF code, 1..7 (0: automatic)")
+        command.add_argument("--lpf", type=int, choices=range(12), default=0,
+                             help="Analog baseband LPF code, 1..7 wideband (1.8..11.4 MHz) or 8..11 narrowband (280..490 kHz; 0: automatic)")
     args = parser.parse_args()
     if hasattr(args, "pga"):
         try:

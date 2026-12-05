@@ -2152,7 +2152,8 @@ def _scan_cli(argv):
     ap.add_argument("--pga", type=int, default=0, help="analog baseband PGA code, 6..89 (0: stock AGC)")
     ap.add_argument("--lna", type=int, choices=range(6), default=0, help="RF LNA stage, 1..5 (0: stock AGC)")
     ap.add_argument("--mixer", type=int, choices=range(8), default=0, help="RF mixer stage, 1..7 (0: stock AGC)")
-    ap.add_argument("--lpf", type=int, choices=range(8), default=0, help="Analog baseband LPF code, 1..7 (0: automatic)")
+    ap.add_argument("--lpf", type=int, choices=range(12), default=0,
+                    help="Analog baseband LPF code, 1..7 wideband or 8..11 narrowband (0: automatic)")
     ap.add_argument("--fast-tune", action="store_true", help="Also try RF-only retunes with automatic PGA")
     ap.add_argument("--entropy", action="store_true", help="multi-second STFT temporal-entropy scan mode")
     ap.add_argument("--banks", type=int, default=None, help="DMA banks per LO step (overrides --dwell)")

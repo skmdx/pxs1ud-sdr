@@ -28,7 +28,8 @@ let audioEnabled = false,
   activeSources = [],
   demodSyncTimer = null;
 let view = null,
-  suppressClickUntil = 0;
+  suppressClickUntil = 0,
+  prevWideLpf = 0;
 
 const presets = [
   ['Full', Number(el('hz').min), Number(el('hz').max)],
@@ -72,7 +73,39 @@ function inSel8HarmonicCollision(mhz) {
   return (mhz >= 58.2 && mhz <= 61.8) || (mhz >= 117.8 && mhz <= 122.2);
 }
 
+function isNarrowLpf() {
+  return num('lpf') >= 8;
+}
+
+function defaultNarrowLpf(dmode = el('demodMode').value) {
+  return dmode === 'wfm' ? 11 : 8;
+}
+
+function narrowIfOffsetMhz(dmode = el('demodMode').value) {
+  return dmode === 'wfm' ? 0.1 : 0.08;
+}
+
+function syncNarrowLpfForMode(dmode) {
+  if (!isNarrowLpf()) return;
+  const cur = num('lpf');
+  if (dmode === 'wfm' && cur === 8) el('lpf').value = '11';
+  else if (dmode !== 'wfm' && cur === 11) el('lpf').value = '8';
+}
+
+function updateNarrowUi() {
+  const on = isNarrowLpf();
+  el('narrowRx').setAttribute('aria-pressed', String(on));
+  el('autoLo').disabled = on;
+}
+
 function offsetCenterMhz(targetMhz, preferredLoMhz = null) {
+  // In ultra-narrow analog LPF mode (280..490 kHz), place the station at +80/+100 kHz IF.
+  if (isNarrowLpf()) {
+    const off = narrowIfOffsetMhz();
+    let lo = clampFreqMhz(targetMhz - off);
+    if (Math.abs(lo - targetMhz) < 0.05) lo = clampFreqMhz(targetMhz + off);
+    return lo;
+  }
   // Keep the demodulated signal away from the DC spike, avoid sel=8 3*LO=m*180 MHz clock-harmonic
   // collision bands, and snap to the SMS2270 Integer-N PLL grid (SD=0) when in passband.
   const span = activeSpanMhz();
@@ -142,6 +175,8 @@ function guessMode(mhz, bwHz) {
 function applyDemodMode(m) {
   el('demodMode').value = m;
   el('demodBw').value = DEFAULT_BW_KHZ[m] || 12;
+  syncNarrowLpfForMode(m);
+  updateNarrowUi();
 }
 
 function setCenter(mhz, autoLo = false) {
@@ -150,8 +185,13 @@ function setCenter(mhz, autoLo = false) {
 }
 
 for (const [label, mhz, dmode, desc, prefLo] of [
+  ['FM COCOLO', 76.5, 'wfm', 'FM COCOLO'],
   ['FM802', 80.2, 'wfm', 'FM802'],
+  ['FM大阪', 85.1, 'wfm', 'FM大阪'],
   ['NHK-FM', 88.1, 'wfm', 'NHK-FM 大阪'],
+  ['MBS', 90.6, 'wfm', 'MBSラジオ (ワイドFM)'],
+  ['OBC', 91.9, 'wfm', 'ラジオ大阪 OBC (ワイドFM · クリーンLO 92.25 MHz)', 92.25],
+  ['ABC', 93.3, 'wfm', 'ABCラジオ (ワイドFM · クリーンLO 92.25 MHz)', 92.25],
   ['伊丹 ATIS', 128.6, 'am', '伊丹空港 ATIS (高調波回避 LO 133.5 MHz)', 133.5],
   ['関空 ATIS', 127.85, 'am', '関西空港 ATIS'],
   ['伊丹 TWR', 118.1, 'am', '大阪(伊丹)タワー'],
@@ -172,17 +212,31 @@ for (const [label, mhz, dmode, desc, prefLo] of [
   b.onclick = () => {
     applyDemodMode(dmode);
     el('demodHz').value = mhz.toFixed(4);
+    updateAdvMeta();
     if (audioEnabled) ensureAudio();
-    setCenter(offsetCenterMhz(mhz, prefLo ?? null), true);
+    setCenter(offsetCenterMhz(mhz, prefLo ?? null), !isNarrowLpf());
   };
   el('stations').append(b);
 }
 el('down').onclick = () => setCenter(num('hz') - num('increment'));
 el('up').onclick = () => setCenter(num('hz') + num('increment'));
 el('autoLo').onclick = () => {
+  if (isNarrowLpf()) return;
   const target = num('demodHz');
   el('hz').value = offsetCenterMhz(target).toFixed(6);
   start(Boolean(running), true);
+};
+el('narrowRx').onclick = () => {
+  const target = num('demodHz');
+  if (isNarrowLpf()) {
+    el('lpf').value = String(prevWideLpf);
+  } else {
+    prevWideLpf = num('lpf');
+    el('lpf').value = String(defaultNarrowLpf());
+  }
+  updateNarrowUi();
+  updateAdvMeta();
+  setCenter(offsetCenterMhz(target), !isNarrowLpf());
 };
 for (const [label, a, b] of presets) {
   const button = document.createElement('button');
@@ -260,8 +314,13 @@ async function syncDemod() {
   const f = num('demodHz') * 1e6;
   if (trace && audioEnabled) {
     const span = trace.df * (trace.db.length - 1);
-    if (f < trace.lo + 0.03 * span || f > trace.lo + 0.97 * span) {
-      setCenter(offsetCenterMhz(f / 1e6));
+    const loHz = num('hz') * 1e6;
+    const narrow = isNarrowLpf();
+    const outOfPassband = narrow
+      ? Math.abs(f - loHz) > 140_000 || Math.abs(f - loHz) < 40_000
+      : f < trace.lo + 0.15 * span || f > trace.lo + 0.85 * span;
+    if (outOfPassband) {
+      setCenter(offsetCenterMhz(f / 1e6), !narrow);
       return;
     }
   }
@@ -336,6 +395,10 @@ function mode(next) {
   el('clear').hidden = nextEntropy;
   el('subspans').disabled = band;
   if (band && num('profile')) el('profile').value = 'raw12';
+  if (band && isNarrowLpf()) {
+    el('lpf').value = String(prevWideLpf);
+    updateNarrowUi();
+  }
   el('liveMode').setAttribute('aria-pressed', String(next === 'live'));
   el('sweepMode').setAttribute('aria-pressed', String(next === 'sweep'));
   el('entropyMode').setAttribute('aria-pressed', String(nextEntropy));
@@ -425,11 +488,17 @@ function jumpToListen(mhz, bwHz) {
 function updateAdvMeta() {
   const sel = el('profile');
   const prof = sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].textContent : sel.value;
+  const lpfSel = el('lpf');
+  const lpfTag =
+    num('lpf') > 0 && lpfSel.options[lpfSel.selectedIndex]
+      ? ' · LPF ' + lpfSel.options[lpfSel.selectedIndex].textContent
+      : '';
   if (isEntropy()) {
     const entProf = ['fir4', 'raw16', 'raw19'].includes(sel.value) ? prof : 'raw14 (自動)';
     const entFft = Math.max(8192, num('fft'));
     el('advMeta').textContent =
       entProf +
+      lpfTag +
       ' · FFT ' +
       entFft +
       ' · 滞在 ' +
@@ -443,7 +512,17 @@ function updateAdvMeta() {
       ' σ';
   } else {
     el('advMeta').textContent =
-      prof + ' · FFT ' + el('fft').value + ' · 平均 ' + el('avg').value + ' · ' + el('ref').value + '/' + el('range').value + ' dB';
+      prof +
+      lpfTag +
+      ' · FFT ' +
+      el('fft').value +
+      ' · 平均 ' +
+      el('avg').value +
+      ' · ' +
+      el('ref').value +
+      '/' +
+      el('range').value +
+      ' dB';
   }
   const isStride = sel.value === 'stride' && !isEntropy();
   el('decim').disabled = el('shift').disabled = !isStride;
@@ -607,7 +686,7 @@ async function start(jumping = false, autoLo = false) {
       sessionId = 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
       cmd.session = sessionId;
       cmd.demod = demodPayload();
-      if (autoLo) cmd.auto_lo = true;
+      if (autoLo && !isNarrowLpf()) cmd.auto_lo = true;
       if (num('profile')) cmd.subspan = num('profile');
     }
     if (profile === 'stride' && !(swp && clean)) {
@@ -1211,7 +1290,19 @@ el('audioToggle').onclick = () => {
   }
 };
 el('demodMode').onchange = () => {
-  el('demodBw').value = DEFAULT_BW_KHZ[el('demodMode').value] || 12;
+  const dmode = el('demodMode').value;
+  el('demodBw').value = DEFAULT_BW_KHZ[dmode] || 12;
+  const prevLpf = num('lpf');
+  syncNarrowLpfForMode(dmode);
+  updateNarrowUi();
+  updateAdvMeta();
+  if (isNarrowLpf()) {
+    const wantLo = offsetCenterMhz(num('demodHz'));
+    if (num('lpf') !== prevLpf || Math.abs(wantLo - num('hz')) > 0.01) {
+      setCenter(wantLo, false);
+      return;
+    }
+  }
   syncDemod();
 };
 el('demodHz').onchange = syncDemod;
@@ -1248,13 +1339,29 @@ for (const id of ['ref', 'range', 'showLive', 'showMax', 'showMin'])
     updateAdvMeta();
     draw();
   };
-for (const id of ['hz', 'profile', 'pga', 'lna', 'mixer', 'lpf', 'decim', 'shift', 'fft', 'avg', 'corr', 'lo', 'hi', 'step', 'banks', 'dwell', 'zThresh', 'singleLo'])
+el('lpf').onchange = () => {
+  const cur = num('lpf');
+  if (cur < 8) {
+    prevWideLpf = cur;
+  } else if (!isBandMode()) {
+    const target = num('demodHz');
+    const dist = Math.abs(target - num('hz'));
+    if (dist > 0.14 || dist < 0.04) {
+      el('hz').value = offsetCenterMhz(target).toFixed(6);
+    }
+  }
+  updateNarrowUi();
+  updateAdvMeta();
+  if (running) start();
+};
+for (const id of ['hz', 'profile', 'pga', 'lna', 'mixer', 'decim', 'shift', 'fft', 'avg', 'corr', 'lo', 'hi', 'step', 'banks', 'dwell', 'zThresh', 'singleLo'])
   el(id).onchange = () => {
     updateAdvMeta();
     if (running) start();
   };
 window.addEventListener('resize', draw);
 updateSweepUi();
+updateNarrowUi();
 updateAdvMeta();
 updateZoomUi();
 draw();
