@@ -291,7 +291,8 @@ def verify_archives(work):
                                ("ISDB-IQ14", "raw16", 3), ("ISDB-IQ14", "raw19", 3),
                                ("ISDB-IQ15", "raw16", 3), ("ISDB-IQ15", "raw19", 3),
                                ("ISDB-IQ16", "raw16", 3), ("ISDB-IQ16", "raw19", 3),
-                               ("ISDB-IQ17", "raw16", 3), ("ISDB-IQ17", "raw19", 3)):
+                               ("ISDB-IQ17", "raw16", 3), ("ISDB-IQ17", "raw19", 3),
+                               ("ISDB-IQ18", "raw16", 3), ("ISDB-IQ18", "raw19", 3)):
         p = iq.profile_for_version(name, version.encode())
         decim = p.decim or 1
         limit = 1 << (p.bit_depth - 1)
@@ -313,7 +314,7 @@ def verify_archives(work):
                         rate_num=rate.numerator, rate_den=rate.denominator)
             if version == "ISDB-IQ11":
                 meta.update(effective_sysclk_hz=184000000, rate_num=36800000, rate_den=3)
-            elif version in ("ISDB-IQ12", "ISDB-IQ13", "ISDB-IQ14", "ISDB-IQ15", "ISDB-IQ16", "ISDB-IQ17"):
+            elif version in ("ISDB-IQ12", "ISDB-IQ13", "ISDB-IQ14", "ISDB-IQ15", "ISDB-IQ16", "ISDB-IQ17", "ISDB-IQ18"):
                 meta.update(effective_sysclk_hz=p.sysclk)
                 assert (rate.numerator, rate.denominator) == (48800000 if name == "raw16" else 58400000, 3)
             manifest = directory/"capture.json"
@@ -1232,10 +1233,16 @@ def verify_demodulator():
     for hz_shift in (89_100_000, 178_640_625, 270_000_000, 360_000_000, 450_000_000, 720_000_000, 1_080_000_000):
         _, pl_s, fac_s, _, _ = analyzer._resolve_measure_plan(dict(op="stream", profile="raw12", hz=hz_shift))
         assert pl_s.profile == "raw14" and pl_s.decim == 1 and fac_s == 1, (hz_shift, pl_s)
-    _, plan_sub, fac_sub, _, _ = analyzer._resolve_measure_plan(dict(op="stream", profile="raw12", subspan=2_400_000, hz=89_100_000))
-    assert plan_sub.profile == "raw14" and fac_sub == 6
+    opts_sub, plan_sub, fac_sub, _, _ = analyzer._resolve_measure_plan(dict(op="stream", profile="raw12", subspan=2_400_000, hz=89_100_000))
+    assert plan_sub.profile == "raw14" and fac_sub == 6 and plan_sub.lpf == 2 and opts_sub["lpf"] == 2
+    opts_1m, plan_1m, fac_1m, _, _ = analyzer._resolve_measure_plan(dict(op="stream", profile="raw12", subspan=1_200_000, hz=81_200_000))
+    assert fac_1m == 5 and plan_1m.lpf == 1 and opts_1m["lpf"] == 1
+    opts_fir, plan_fir, _, _, _ = analyzer._resolve_measure_plan(dict(op="stream", profile="fir4", hz=81_200_000))
+    assert plan_fir.profile == "fir4" and plan_fir.lpf == 4 and opts_fir["lpf"] == 4
+    opts_ov, plan_ov, _, _, _ = analyzer._resolve_measure_plan(dict(op="stream", profile="raw12", subspan=1_200_000, hz=81_200_000, lpf=5))
+    assert plan_ov.lpf == 5 and opts_ov["lpf"] == 5
     _, plan_ok, fac_ok, _, _ = analyzer._resolve_measure_plan(dict(op="stream", profile="raw12", hz=81_200_000))
-    assert plan_ok.profile == "raw12" and fac_ok == 1
+    assert plan_ok.profile == "raw12" and fac_ok == 1 and plan_ok.lpf == 0
     _, plan_sw, _, _, _ = analyzer._resolve_measure_plan(dict(op="sweep", profile="raw12", start_hz=76_000_000, stop_hz=108_000_000, step_hz=4_000_000, banks=32, fft=4096))
     assert plan_sw.profile == "raw14" and plan_sw.banks >= 27
     # Full-band auto split never schedules any raw12 LO inside any stock sel=8 clock-shift zone.
@@ -1726,7 +1733,7 @@ def firmware(language, image, syms):
         m.reg("r16", hz)
         m.until(0x44dd0)
         assert m.reg("r0") == band
-    # Verify patched 0x44dd0 routes VHF bands (0/1/2) through the UHF LNA (Pin A10) with cap=0x00,
+    # Verify patched 0x44dd0 routes VHF bands (0/1/2) through the UHF LNA (Pin A10) keeping stock cap=0x3f,
     # while leaving Band 3 (UHF) on its stock front-end path.
     m.word(0xf6b1e8 + 0x4c, 1)
     m.word(0xf6b1e8 + 0x50, 1)
@@ -1740,7 +1747,7 @@ def firmware(language, image, syms):
         assert (r00 >> 19) & 1 == 1, (band, hex(r00))
         assert (r40 >> 8) & 1 == 0 and (r40 >> 7) & 1 == 0 and (r40 >> 6) & 1 == 1, (band, hex(r40))
         if band < 3:
-            assert (r40 >> 9) & 0x3f == 0x00, (band, hex(r40))
+            assert (r40 >> 9) & 0x3f == 0x3f, (band, hex(r40))
             assert r40 & 1 == 1 and (r04 >> 7) & 1 == 0, (band, hex(r40), hex(r04))
         else:
             assert (r40 >> 9) & 0x3f == 0x17, (band, hex(r40))

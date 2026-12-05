@@ -203,9 +203,9 @@ details.adv[open] summary::before{transform:rotate(90deg)}
   <div class="adv-body">
     <label>帯域<select id="profile"><option value="raw12" selected>raw12 · 12M</option><option value="raw14">raw14 · 14.8M</option><option value="raw16">raw16 · 16.27M</option><option value="raw19">raw19 · 19.47M</option><option value="full12">full12 · 12bit</option><option value="fir4">fir4 · 6M</option><option>stride</option><optgroup id="subspans" label="狭帯域 FIR"></optgroup></select></label>
     <label title="空欄は自動ゲイン。6〜89でアナログベースバンドのゲインを固定">PGA<input class="short" id="pga" type="number" min="6" max="89" step="1" placeholder="自動"></label>
-    <label title="空欄または0で純正AGC。1〜5でRF入力のLNA段を固定">RF LNA<input class="short" id="lna" type="number" min="0" max="5" step="1" placeholder="自動"></label>
+    <label title="空欄または0で自動（VHFは高感度既定）。1〜5でRF LNA/VHF結合を固定（強電界時は1〜4で減衰）">RF LNA<input class="short" id="lna" type="number" min="0" max="5" step="1" placeholder="自動"></label>
     <label title="空欄または0で純正AGC。1〜7でRFミキサ段を固定">Mixer<input class="short" id="mixer" type="number" min="0" max="7" step="1" placeholder="自動"></label>
-    <label title="アナログベースバンドの −3 dB 全帯域幅">LPF<select id="lpf"><option value="0">自動</option><option value="1">1.8 MHz</option><option value="2">3.4 MHz</option><option value="3">5.0 MHz</option><option value="4">7.2 MHz</option><option value="5">10.0 MHz</option><option value="6">10.8 MHz</option><option value="7">11.4 MHz</option></select></label>
+    <label title="アナログベースバンドの −3 dB 全帯域幅（自動は狭帯域FIR選択時に帯域幅へ自動追従）">LPF<select id="lpf"><option value="0">自動</option><option value="1">1.8 MHz</option><option value="2">3.4 MHz</option><option value="3">5.0 MHz</option><option value="4">7.2 MHz</option><option value="5">10.0 MHz</option><option value="6">10.8 MHz</option><option value="7">11.4 MHz</option></select></label>
     <label id="decimWrap" hidden>間引き<select id="decim" disabled><option>1</option><option selected>2</option><option>3</option><option>4</option></select></label>
     <label id="shiftWrap" hidden>シフト<select id="shift" disabled><option>0</option><option>1</option><option selected>2</option><option>3</option><option>4</option></select></label>
     <label>FFT<select id="fft"><option>1024</option><option>2048</option><option selected>4096</option><option>8192</option><option>16384</option></select></label>

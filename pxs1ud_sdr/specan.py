@@ -547,6 +547,19 @@ def _entropy_sweep(endpoint, options):
     yield dict(event="end", clean=True, entropy=True)
 
 
+def _auto_narrow_lpf(profile, fs, subspan):
+    """Match hardware analog LPF to narrowband FIR display spans when LPF is automatic."""
+    if not subspan and profile != "fir4":
+        return 0
+    if fs <= 1_500_000:
+        return 1
+    if fs <= 3_000_000:
+        return 2
+    if fs <= 6_000_000:
+        return 4
+    return 0
+
+
 def _resolve_measure_plan(options):
     """Parse stream/sweep options, switching sel=8 profiles to raw14 in stock k*90 MHz clock-shift bands."""
     factor = 1
@@ -582,6 +595,12 @@ def _resolve_measure_plan(options):
             factor = 1
         options = patched
         plan = wire.Plan.parse(options)
+    if plan.lpf == 0:
+        eff_fs = float(iq.PROFILES[plan.profile].rate(plan.decim)) / factor
+        auto_lpf = _auto_narrow_lpf(plan.profile, eff_fs, subspan)
+        if auto_lpf:
+            options = dict(options, lpf=auto_lpf)
+            plan = wire.Plan.parse(options)
     return options, plan, factor, n, avg
 
 
