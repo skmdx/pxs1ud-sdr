@@ -34,6 +34,7 @@ class Settings:
     ppm: int = 0
     manual_gain: bool = False
     gain_code: int = 6
+    lna: int = 0
 
     @property
     def tuned(self):
@@ -149,7 +150,7 @@ def receive(settings, client, stop, sender=None):
     try:
         with probe.receiver() as connection:
             acquire(connection, settings.tuned, 0, name, profile.decim, 4, 100, Output(),
-                    stop=stop.is_set, pga=settings.gain_code if settings.manual_gain else 0)
+                    stop=stop.is_set, pga=settings.gain_code if settings.manual_gain else 0, lna=settings.lna)
     except probe.TuneUnlocked as error:
         LOG.warning("tune unlocked at %d Hz: %s", settings.tuned, error)
         silence = b"\x80\x80" * max(512, settings.rate // 50)
@@ -157,8 +158,8 @@ def receive(settings, client, stop, sender=None):
             tx.send_frame(lambda: silence)
 
 
-def session(client, shutdown, capture):
-    desired = Settings()
+def session(client, shutdown, capture, lna=0):
+    desired = Settings(lna=lna)
     partial = bytearray()
     delay = 0.10
     deadline = time.monotonic() + delay
@@ -263,6 +264,7 @@ def native_capture(plan, emit, stop):
                     stop=stop.is_set,
                     socket_output=output if plan.op == "stream" else None,
                     pga=plan.pga,
+                    lna=plan.lna,
                     on_start=started,
                 )
             except probe.TuneUnlocked:
@@ -367,7 +369,7 @@ def native_session(client, shutdown, capture):
     return last_id
 
 
-def serve(listener, shutdown, capture=receive, native_listener=None, native=native_capture, unix_listener=None):
+def serve(listener, shutdown, capture=receive, native_listener=None, native=native_capture, unix_listener=None, rtl_lna=0):
     """Hand the receiver to the latest accepted connection after the old capture drains."""
 
     def handle(client, is_native, stop):
@@ -379,7 +381,7 @@ def serve(listener, shutdown, capture=receive, native_listener=None, native=nati
                         client.sendall(wire.line(dict(event="error", id=last_id, cause="preempted",
                                                       reason="receiver taken over by a newer connection")))
                 else:
-                    session(client, stop, capture)
+                    session(client, stop, capture, rtl_lna)
             except (OSError, ValueError) as exc:
                 LOG.info("client closed: %s", exc)
         LOG.info("idle")
@@ -417,6 +419,7 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--rtl-tcp-port", "--port", type=int, default=1234)
     parser.add_argument("--iq-port", type=int, default=1235)
+    parser.add_argument("--lna", type=int, choices=range(6), default=0, help="RF LNA stage for rtl_tcp clients (0: stock AGC)")
     parser.add_argument("--iq-unix", type=Path, help="also listen on this native Unix socket")
     parser.add_argument("--stock", type=Path, default=iq.DEFAULT_STOCK, help="load the current I/Q overlay if required")
     args = parser.parse_args()
@@ -439,7 +442,7 @@ def main():
             current = probe.probe_version(request)
             if current != iq.VERSION:
                 probe.reload_firmware(request, send, iq.build(args.stock.read_bytes()), previous=current)
-        serve(listener, shutdown, native_listener=iq_listener, unix_listener=unix_listener)
+        serve(listener, shutdown, native_listener=iq_listener, unix_listener=unix_listener, rtl_lna=args.lna)
 
 
 if __name__ == "__main__":

@@ -49,8 +49,8 @@ def verify_source_tree():
         (ROOT / "overlay/isdbt_iq.ld").read_text(),
         iq.assembler_profiles(),
     )
-    assert built == assembled and len(built) == 5894
-    assert iq.sha256(built).hexdigest() == "01453daa6d80ea6b441b8e577fa964df01b36faae24a2d6d3d8a5053c044387b"
+    assert built == assembled and len(built) == 6094
+    assert iq.sha256(built).hexdigest() == "003df60043a5e2dc552298af1f384e43ce47c1c88e3ae62ce94631c4e9d3f5df"
     assert data_path("web", "index.html").is_file() and data_path("web", "analyzer.js").is_file()
 
 
@@ -102,10 +102,10 @@ def host(work, isdbc_exe):
             ("raw16", 4, 3, [104,104,5]), ("raw19", 4, 3, [147,147,5]), ("full12", 4, 4, [32,32,3])):
         p = iq.PROFILES[name]
         ratio, banks = p.decim or 2, sum(counts)
-        settings = pack(probe.STREAM, token, p.number, banks, ratio, shift, hz, 0)
+        settings = pack(probe.STREAM, token, p.number, banks, ratio, shift, hz, 0x051f)
         rate = p.rate(ratio)
         meta = dict(id=token, profile=name, hz=hz, banks=banks, decim=ratio, shift=shift,
-                    received=0, rate_num=rate.numerator, rate_den=rate.denominator)
+                    lna=5, pga=31, received=0, rate_num=rate.numerator, rate_den=rate.denominator)
         packets = []
         seq = 1
         for count in counts:
@@ -256,7 +256,8 @@ def verify_archives(work):
                                ("ISDB-IQ8", "raw12", 3), ("ISDB-IQ8", "raw14", 3),
                                ("ISDB-IQ9", "raw12", 3), ("ISDB-IQ9", "raw14", 3),
                                ("ISDB-IQ10", "raw12", 3), ("ISDB-IQ11", "full12", 4),
-                               ("ISDB-IQ12", "raw16", 3), ("ISDB-IQ13", "raw19", 3)):
+                               ("ISDB-IQ12", "raw16", 3), ("ISDB-IQ13", "raw19", 3),
+                               ("ISDB-IQ14", "raw19", 3)):
         p = iq.profile_for_version(name, version.encode())
         decim = p.decim or 1
         limit = 1 << (p.bit_depth - 1)
@@ -278,7 +279,7 @@ def verify_archives(work):
                         rate_num=rate.numerator, rate_den=rate.denominator)
             if version == "ISDB-IQ11":
                 meta.update(effective_sysclk_hz=184000000, rate_num=36800000, rate_den=3)
-            elif version in ("ISDB-IQ12", "ISDB-IQ13"):
+            elif version in ("ISDB-IQ12", "ISDB-IQ13", "ISDB-IQ14"):
                 meta.update(effective_sysclk_hz=p.sysclk)
                 assert (rate.numerator, rate.denominator) == (48800000 if name == "raw16" else 58400000, 3)
             manifest = directory/"capture.json"
@@ -349,6 +350,7 @@ def verify_rtl_protocol():
     events = queue.Queue()
     shutdown = threading.Event()
     def capture(config, client, stop):
+        assert config.lna == 2
         events.put(("tune", config.tuned, config.rate))
         client.sendall(bytes((128,129)))
         stop.wait()
@@ -356,7 +358,7 @@ def verify_rtl_protocol():
 
     with socket.create_server(("127.0.0.1",0)) as listener:
         address = listener.getsockname()
-        thread = threading.Thread(target=rtl.serve, args=(listener,shutdown,capture))
+        thread = threading.Thread(target=rtl.serve, args=(listener,shutdown,capture), kwargs={"rtl_lna": 2})
         thread.start()
         try:
             with socket.create_connection(address,timeout=3) as c:
@@ -556,7 +558,9 @@ def verify_spectrum_analyzer(work):
                 raise AssertionError("clock error did not propagate")
         assert server.qualified_clock(None) == (3, 4) and clock.call_count == 2
 
-    def acquire(conn, hz, banks, name, ratio, shift, settle, out, *, stop, timer, socket_output, pga, on_start):
+    def acquire(conn, hz, banks, name, ratio, shift, settle, out, *, stop, timer, socket_output, pga, lna, on_start):
+        if hz == 435000000:
+            assert (lna, pga) == (3, 31)
         if socket_output is not None:
             assert socket_output is out and json.loads(out.header(128))["n"] == 128
         calls.append((name, ratio, shift, hz))
@@ -566,6 +570,7 @@ def verify_spectrum_analyzer(work):
         on_start(profile.rate(ratio))
         if not banks:
             if name == "raw14" and 120_000_000 <= hz <= 140_000_000:
+                assert lna == 4
                 fs_ent = float(profile.rate(ratio))
                 slice_n = max(4, round(0.011 * fs_ent / 4096)) * 4096
                 noise_lanes = np.clip(np.rint(rng.standard_normal((slice_n, 2)) * 8.0), -127, 127).astype("i1")
@@ -635,9 +640,10 @@ def verify_spectrum_analyzer(work):
                         else [(profile.decim, 4)]
                     )
                     for d, s in settings:
-                        send(op="stream", profile=name, decim=d, shift=s, hz=435000000, banks=1)
+                        send(op="stream", profile=name, decim=d, shift=s, hz=435000000, banks=1, lna=3, pga=31)
                         start, data, terminal, _ = records()
                         assert start["format"] == iq.wire_format(name, s)
+                        assert (start["lna"], start["pga"]) == (3, 31)
                         assert len(data["data"]) == profile.bank_bytes(d) and terminal["received"] == 1
                 send(op="stream", profile="raw14", hz=411000000, id=1)
                 assert wire.record(reader)["event"] == "start"
@@ -667,6 +673,7 @@ def verify_spectrum_analyzer(work):
                     {
                         "op": "entropy",
                         "start_hz": 128_000_000,
+                        "lna": 4,
                         "stop_hz": 132_000_000,
                         "fft": 4096,
                         "dwell_s": 0.15,
@@ -725,6 +732,17 @@ def verify_spectrum_analyzer(work):
             return list(analyzer.measure("dummy:1235", opts)), idx
 
     start_header = wire.Plan.parse(dict(op="stream", profile="raw12", hz=119_100_000)).header(119_100_000)
+    assert start_header["lna"] == 0
+    for stage in (0, 1, 2, 3, 4, 5):
+        assert iq.validate_lna(stage) == stage
+    for bad in (-1, 6, True, 1.0, "2", None):
+        for parse in (iq.validate_lna, lambda v: wire.Plan.parse(dict(op="stream", hz=119_100_000, lna=v))):
+            try:
+                parse(bad)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"accepted invalid LNA stage {bad!r}")
     iq_chunk = bytes(4096 * 2)
     live_opts = {"op": "stream", "profile": "raw12", "hz": 119_100_000, "fft": 4096, "session_id": "rec-test"}
     evs, conns = run_recovery_case(
@@ -1365,7 +1383,7 @@ def disassemble(fd, image, symbols):
     hooks = (("JL", "start"), ("B.", "ts_geometry"), ("MOV_S r0", "tx_done"),
              ("JL", "diag_gate"), ("B.", "fixed_ts_size"), ("B.", "demod_guard"),
              ("BEQ.", "select_503"), ("B.", "demod_tick"),
-             ("B.", "select_vco_table"), ("B.", "trim_vco_table"))
+             ("B.", "select_vco_table"), ("B.", "trim_vco_table"), ("B.", "guard_gain_write"))
     for (pc, size), (name, target) in zip(iq.HOOKS, hooks, strict=True):
         op = instructions(pc, size)[pc]
         assert op.startswith(name) and int(op.split("0x")[-1], 16) == symbols[target], (hex(pc), op)
@@ -1388,7 +1406,7 @@ def disassemble(fd, image, symbols):
             dest = int(target[1], 16)
             if dest not in tail:
                 externals.add(dest)
-    assert externals == {0x445f0, 0x425c8, 0x505e4, 0x509c6, 0xb64, 0xb94, 0x9260, 0x4f4c0, 0x46068, 0x4c564, 0x4dbf8, 0x47194, 0x4915a, 0x491b6, 0x4367e, 0x50d62, 0x50d54, 0x50da0, 0x440c8, 0x451d4, 0x454ac}, externals
+    assert externals == {0x445f0, 0x425c8, 0x505e4, 0x509c6, 0xb64, 0xb94, 0x9260, 0x4f4c0, 0x46068, 0x4c564, 0x4dbf8, 0x47194, 0x4915a, 0x491b6, 0x4367e, 0x50d62, 0x50d54, 0x50da0, 0x440c8, 0x451d4, 0x451a8, 0x454ac, 0x454b0}, externals
 
 
 LOOPS = (("pack_checked", "pack_checked_end"), ("pack_full_range", "full_range_last"),
@@ -1496,13 +1514,15 @@ class Rio:
             self.thread.stepInstruction()
         raise AssertionError(f"CPU instruction budget exhausted at {self.thread.getCounter().getOffset():#x}")
 
-    def callback(self, pc, descriptor=0):
+    def callback(self, pc, descriptor=0, *, r0=0, r2=0):
         main = self.thread
         self.thread = self.interrupt
         try:
             self.enter(pc)
             self.reg("sp", STACK + 0x8000)
+            self.reg("r0", r0)
             self.reg("r1", descriptor)
+            self.reg("r2", r2)
             self.until(RETURN)
         finally:
             self.thread = main
@@ -1588,6 +1608,7 @@ def firmware(language, image, syms):
     pack = probe.pack
     state, desc = syms["state"], syms["descs"]
     m.word(state, 13)
+    m.word(state + syms["gain_mask"], 0xffffffff)
     policy = syms["full_vco_table"]
     m.word(policy, 1)
     m.write(desc, b"\xaa" * 128)
@@ -1596,6 +1617,7 @@ def firmware(language, image, syms):
     assert m.word(state) == 0 and all(m.word(desc + i * 32 + 28) == 0 for i in range(3))
     assert m.request(503) == iq.VERSION
     assert m.word(policy) == 0
+    assert m.word(state + syms["gain_mask"]) == 0
     for hz, cached, target, keep in (
         (312999999, 0, 0x50d54, 0), (313000000, 1, 0x50d62, 1),
         (335000000, 1, 0x50da0, 1), (355999999, 0, 0x50d54, 1),
@@ -1732,13 +1754,14 @@ def firmware(language, image, syms):
     # The adjacent low word is the stock periodic worker state; run it separately above.
     pending = {}
 
-    def burst(name, banks, decim, shift, fault="", pga=0):
+    def burst(name, banks, decim, shift, fault="", pga=0, lna=0, stock_update=False):
         p = iq.PROFILES[name]
         loan = b"keep" * 2048 if name == "raw19" and fault != "nonuniform" else original
         m.write(iq.DCCM, loan)
-        prefix = pack(probe.STREAM,27,p.number,banks,decim,shift,hz,pga)
+        prefix = pack(probe.STREAM,27,p.number,banks,decim,shift,hz,pga | lna << 8)
         original_gain = 0xa5a01234
         m.word(0x852000, original_gain)
+        restored_gain = original_gain
         history = np.zeros((2,2),dtype=np.int32)
         seen = 0
         sent = 0
@@ -1823,10 +1846,27 @@ def firmware(language, image, syms):
         deferred_submit = False
 
         def advance():
-            nonlocal backlog_pending
+            nonlocal backlog_pending, restored_gain
+            during = original_gain
+            owned = 0
             if pga:
                 coarse, fine = divmod(pga - 6, 12)
-                assert m.word(0x852000) == (original_gain & ~0x7fc00) | coarse << 10 | fine << 15
+                during = (during & ~0x7fc00) | coarse << 10 | fine << 15
+                owned |= 0x7fc00
+            if lna:
+                during = (during & ~63) | m.word(syms["stock_lna_table"] + 4*(lna-1))
+                owned |= 63
+            if stock_update:
+                # An already-posted AGC update uses the combined RF writer.
+                # Also exercise the calibration writer's wider mask.
+                m.callback(0x451bc, 7, r0=32)
+                expected_lna = (during & 63) if lna else 32
+                assert m.word(0x852000) & 1023 == (7 << 6 | expected_lna)
+                m.callback(0x454ac, 0x7ffff, r0=0x852000, r2=0x25158)
+                other = 0x7ffff & ~owned
+                during = (during & ~other) | (0x25158 & other)
+                restored_gain = (original_gain & ~other) | (0x25158 & other)
+            assert m.word(0x852000) == during
             assert m.word(DMA+0x40)&0x400 == 0
             assert (m.word(DMA+0x14),m.word(DMA+0x18),m.word(DMA+0x30)) == (base,base+size*p.ring_banks,p.words)
             assert m.word(MUX)==1 and m.word(TAP)==0
@@ -1932,13 +1972,17 @@ def firmware(language, image, syms):
             m.hooks[syms["poll"]] = lambda: m.word(timer,(m.word(timer)-3)&0xffffffff)
         if fault=="submit_backlog":
             m.hooks[syms["submit_after_kick"]] = on_submit_after_kick
-        m.capture_writes = [] if fault in ("old_tx","diagnostic","locked") else None
+        m.capture_writes = [] if fault in ("old_tx","diagnostic","locked","auto") else None
         reply = m.request(503,prefix+bytes(probe.TERMINAL.size))
-        if m.capture_writes is not None: assert not m.capture_writes, m.capture_writes
+        if m.capture_writes is not None:
+            if fault == "auto":
+                assert 0x852000 not in m.capture_writes
+            else:
+                assert not m.capture_writes, m.capture_writes
         m.capture_writes = None
         m.hooks = {}
         assert reply.startswith(prefix)
-        assert m.word(0x852000) == original_gain
+        assert m.word(0x852000) == restored_gain and m.word(state + syms["gain_mask"]) == 0
         code,stage,packed,submitted,frames,done,ticks,first,low,high,total,cursor,prod,clk,multiplier = probe.TERMINAL.unpack(reply[len(prefix):])
         assert submitted==sent and frames==len(slot_sequence) and done==frames-len(pending)
         assert m.read(iq.DCCM-4,8200)==b"left"+loan+b"rght"
@@ -1971,8 +2015,36 @@ def firmware(language, image, syms):
         return code,stage
     for ratio in range(1,5):
         assert burst("stride",1,ratio,4)==(0,0)
-    assert burst("full12",1,1,4,pga=31)==(0,0)
+    assert burst("full12",1,1,4,"auto")== (0,0)
+    assert burst("full12",1,1,4,pga=31,stock_update=True)==(0,0)
     assert burst("full12",3,1,4,"stall",pga=89)==(1,1)
+    for hz, codes in ((80_200_000, [5,24,25,28,31]), (399_999_999, [5,24,25,28,31]),
+                      (400_000_000, [15,32,50,58,62])):
+        m.word(0xf6b258,hz)
+        m.word(0xf6cd1c,hz)
+        m.enter(0x41c40)  # Stock tune-time table selection and initialization.
+        m.reg("r13",hz)
+        m.until(0x41cea)
+        assert m.read(syms["stock_lna_table"],20) == pack(*codes)
+        for stage in range(1,6):
+            assert burst("full12",1,1,4,lna=stage,stock_update=True) == (0,0)
+    m.enter(0x4452a)  # Stock AGC's alternate first-stage code.
+    m.reg("r0",0xf6ce4c)
+    m.until(0x4452e)
+    assert m.word(syms["stock_lna_table"]) == 1
+    assert burst("full12",3,1,4,"stall",pga=31,lna=1,stock_update=True) == (1,1)
+    m.callback(0x451a8, r0=62)
+    assert m.word(0x852000) & 63 == 62  # Pure stock writes resume after cleanup.
+    assert burst("raw12",241,1,4,"queue",lna=5) == (5,0)
+    assert burst("full12",1,1,4,stock_update=True) == (0,0)
+    assert burst("raw14",1,1,4,"readback",lna=2) == (6,8)
+    for invalid in (6 << 8, 0x80000000, 5 << 8 | 90):
+        body = pack(probe.STREAM,27,4,1,1,4,hz,invalid)
+        m.capture_writes = []
+        reply = m.request(503,body+bytes(probe.TERMINAL.size))
+        assert reply == body + pack(4) + bytes(probe.TERMINAL.size-4)
+        assert not m.capture_writes
+        m.capture_writes = None
     for shift in range(4):
         assert burst("stride",3,2,shift,"all_levels")== (0,0)
         assert burst("stride",1,2,shift)==(0,0)
@@ -2007,9 +2079,9 @@ def firmware(language, image, syms):
     assert burst("raw14",1,1,4,"restore_divider")== (7,9)
     assert burst("raw14",1,1,4,"locked")== (7,9)
     m.word(state,0)
-    assert burst("raw14",1,1,4,"stop")== (7,7)
+    assert burst("raw14",1,1,4,"stop",pga=89,lna=5)== (7,7)
     m.word(state,0)
-    assert burst("raw14",1,1,4,"stuck_tx")== (7,9)
+    assert burst("raw14",1,1,4,"stuck_tx",lna=1)== (7,9)
     assert burst("raw14",1,1,4,"locked")== (7,9)
     m.enter(0x455ec)
     m.until(0x0394)

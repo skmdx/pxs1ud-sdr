@@ -17,8 +17,8 @@ BASE = 0x40260
 TAIL = 0x551a4
 LABEL = 0x52d14
 STOCK = b"SMS-ISDBT 07.03.09 RIO"
-VERSION = b"ISDB-IQ13"
-TUNED_RATE_VERSIONS = (b"ISDB-IQ11", b"ISDB-IQ12", VERSION)
+VERSION = b"ISDB-IQ14"
+TUNED_RATE_VERSIONS = (b"ISDB-IQ11", b"ISDB-IQ12", b"ISDB-IQ13", VERSION)
 OLD_STREAMS = tuple(b"ISDB-IQ1" + suffix for suffix in (b"", b"a", b"b", b"c", b"d")) + (
     b"ISDB-IQ2",
     b"ISDB-IQ3",
@@ -31,6 +31,7 @@ OLD_STREAMS = tuple(b"ISDB-IQ1" + suffix for suffix in (b"", b"a", b"b", b"c", b
     b"ISDB-IQ10",
     b"ISDB-IQ11",
     b"ISDB-IQ12",
+    b"ISDB-IQ13",
 )
 
 
@@ -65,7 +66,7 @@ SEL11_SYSCLK_LITERAL = 0x4dc48
 STOCK_SHA256 = "054520642d5d09cb7ab7d08dbd6fd9ba9365de56adf2e7d7d06927f9845ff818"
 HOOKS = ((0x40262, 8), (0x425c2, 6), (0x42692, 6), (0x487f2, 8),
          (0x4312c, 4), (0x49156, 4), (0x50250, 4), (0x4367a, 4),
-         (0x50d4e, 6), (0x440c4, 4))
+         (0x50d4e, 6), (0x440c4, 4), (0x454ac, 4))
 DCCM = 0xf68704
 BACKUP = 0xe51000
 TX_BASE = BACKUP + 8192
@@ -151,10 +152,16 @@ def validate_pga(code):
     return code
 
 
+def validate_lna(stage):
+    if type(stage) is not int or not 0 <= stage <= 5:
+        raise ValueError("LNA stage must be 0 (automatic) or 1..5")
+    return stage
+
+
 def profile_for_version(name, version=VERSION):
-    if name == "raw19" and version != VERSION:
+    if name == "raw19" and version not in (b"ISDB-IQ13", VERSION):
         raise ValueError("raw19 requires ISDB-IQ13")
-    if name == "raw16" and version not in (b"ISDB-IQ12", VERSION):
+    if name == "raw16" and version not in (b"ISDB-IQ12", b"ISDB-IQ13", VERSION):
         raise ValueError("raw16 requires ISDB-IQ12")
     if name == "raw14" and version not in (b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", b"ISDB-IQ10", *TUNED_RATE_VERSIONS):
         return LEGACY_RAW14

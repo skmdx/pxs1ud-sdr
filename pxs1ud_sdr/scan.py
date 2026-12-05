@@ -783,7 +783,7 @@ def _open_receiver(endpoint, retries=5):
     raise RuntimeError("receiver busy")
 
 
-def _capture_centers(endpoint, centers, profile, banks, nfft, win, scale, pga=0):
+def _capture_centers(endpoint, centers, profile, banks, nfft, win, scale, pga=0, lna=0):
     p = iq.PROFILES[profile]
     dec = iq.IQDecimator(1)
     results = []
@@ -802,6 +802,7 @@ def _capture_centers(endpoint, centers, profile, banks, nfft, win, scale, pga=0)
                     shift=4,
                     banks=banks,
                     pga=pga,
+                    lna=lna,
                     start_hz=int(hz),
                     stop_hz=int(hz),
                     step_hz=1_000_000,
@@ -864,7 +865,7 @@ def _capture_centers(endpoint, centers, profile, banks, nfft, win, scale, pga=0)
     return results, skipped
 
 
-def _probe_subharmonics(endpoint, detections, covered_ranges, profile, dwell_s, banks_override, nfft, threshold_db, keep_cw, pga):
+def _probe_subharmonics(endpoint, detections, covered_ranges, profile, dwell_s, banks_override, nfft, threshold_db, keep_cw, pga, lna):
     """Dual-LO verify f/2 and f/3 outside the scanned range to catch LNA/TX harmonics cleanly."""
     # Group needed out-of-band subharmonic intervals [f_sub - span, f_sub + span].
     probe_targets = []
@@ -901,7 +902,7 @@ def _probe_subharmonics(endpoint, detections, covered_ranges, profile, dwell_s, 
             pb = PROFILE_PASSBAND_HZ[seg_prof]
             centers = plan_centers(seg_lo, seg_hi, fs, nfft, pb, profile=seg_prof if profile == "auto" else None)
             _, win, scale = if_scale(nfft, fs, seg_prof)
-            caps, _ = _capture_centers(endpoint, centers, seg_prof, banks, nfft, win, scale, pga)
+            caps, _ = _capture_centers(endpoint, centers, seg_prof, banks, nfft, win, scale, pga, lna)
             if caps:
                 sub_dets, _ = analyze_captures(
                     caps,
@@ -966,8 +967,10 @@ def scan_band(
     keep_cw=False,
     probe_subharmonics=True,
     pga=0,
+    lna=0,
 ):
     iq.validate_pga(pga)
+    iq.validate_lna(lna)
     if profile != "auto" and profile not in PROFILE_PASSBAND_HZ:
         raise ValueError(f"unsupported profile: {profile}")
     segments = split_profile_ranges(start_hz, stop_hz, profile)
@@ -990,7 +993,7 @@ def scan_band(
         pb = PROFILE_PASSBAND_HZ[seg_prof]
         centers = plan_centers(seg_lo, seg_hi, fs, nfft, pb, profile=seg_prof if profile == "auto" else None)
         _, win, scale = if_scale(nfft, fs, seg_prof)
-        caps, skipped = _capture_centers(endpoint, centers, seg_prof, seg_banks, nfft, win, scale, pga)
+        caps, skipped = _capture_centers(endpoint, centers, seg_prof, seg_banks, nfft, win, scale, pga, lna)
         dets, rej = analyze_captures(
             caps,
             seg_lo,
@@ -1016,7 +1019,7 @@ def scan_band(
     if probe_subharmonics and all_dets:
         covered = [(a, b) for a, b, _ in segments]
         all_dets, extra = _probe_subharmonics(
-            endpoint, all_dets, covered, profile, dwell_s, banks, nfft, threshold_db, keep_cw, pga
+            endpoint, all_dets, covered, profile, dwell_s, banks, nfft, threshold_db, keep_cw, pga, lna
         )
         all_rej.extend(extra)
 
@@ -1031,6 +1034,7 @@ def scan_band(
         "dwell_s": dwell_s,
         "threshold_db": threshold_db,
         "pga": pga,
+        "lna": lna,
         "lo_steps": total_steps,
         "skipped": all_skipped,
         "elapsed_s": elapsed,
@@ -1727,6 +1731,7 @@ def iter_entropy_centers(
     total_steps=0,
     progress_interval_s=0.4,
     pga=0,
+    lna=0,
 ):
     """Stream multi-second STFT entropy captures across LO centers, yielding step/progress/capture/skip events."""
     p = iq.PROFILES[profile]
@@ -1762,6 +1767,7 @@ def iter_entropy_centers(
                         id=req_id,
                         profile=profile,
                         pga=pga,
+                        lna=lna,
                         decim=p.decim or 2,
                         shift=4,
                         hz=int(hz),
@@ -1873,6 +1879,7 @@ def _capture_entropy_centers(
     step_offset=0,
     total_steps=0,
     pga=0,
+    lna=0,
 ):
     results = []
     skipped = []
@@ -1890,6 +1897,7 @@ def _capture_entropy_centers(
         total_steps=total_steps,
         progress_interval_s=0.0,
         pga=pga,
+        lna=lna,
     ):
         kind = event[0]
         if kind == "step_start" and progress:
@@ -1916,9 +1924,11 @@ def scan_entropy_band(
     include_single_lo=True,
     progress=False,
     pga=0,
+    lna=0,
 ):
     """Multi-second STFT temporal-entropy scan across overlapping LO/IF offsets."""
     iq.validate_pga(pga)
+    iq.validate_lna(lna)
     if profile != "auto" and profile not in PROFILE_PASSBAND_HZ:
         raise ValueError(f"unsupported profile: {profile}")
     # Continuous multi-second streaming defaults to raw14: explicit 222 MHz clock (immune to all
@@ -1958,6 +1968,7 @@ def scan_entropy_band(
                 pb,
                 session=session,
                 pga=pga,
+                lna=lna,
                 progress=progress,
                 step_offset=done_steps,
                 total_steps=total_steps,
@@ -2002,6 +2013,7 @@ def scan_entropy_band(
         "dwell_s": dwell_s,
         "z_threshold": z_threshold,
         "pga": pga,
+        "lna": lna,
         "lo_steps": total_steps,
         "skipped": all_skipped,
         "elapsed_s": elapsed,
@@ -2104,6 +2116,7 @@ def _scan_cli(argv):
     ap.add_argument("--receiver", default="127.0.0.1:1235", help="native I/Q host:port or unix socket")
     ap.add_argument("--profile", choices=("auto", *PROFILE_PASSBAND_HZ), default="auto")
     ap.add_argument("--pga", type=int, default=0, help="analog baseband PGA code, 6..89 (0: stock AGC)")
+    ap.add_argument("--lna", type=int, choices=range(6), default=0, help="RF LNA stage, 1..5 (0: stock AGC)")
     ap.add_argument("--entropy", action="store_true", help="multi-second STFT temporal-entropy scan mode")
     ap.add_argument("--banks", type=int, default=None, help="DMA banks per LO step (overrides --dwell)")
     ap.add_argument(
@@ -2163,6 +2176,7 @@ def _scan_cli(argv):
             nfft=nfft,
             z_threshold=args.z_threshold,
             pga=args.pga,
+            lna=args.lna,
             include_single_lo=not args.no_single_lo_bursts,
             progress=(not args.quiet) and args.json_path != "-",
         )
@@ -2181,6 +2195,7 @@ def _scan_cli(argv):
             nfft=nfft,
             threshold_db=args.threshold,
             pga=args.pga,
+            lna=args.lna,
             keep_cw=args.keep_cw,
             probe_subharmonics=not args.no_subharmonic_probe,
         )

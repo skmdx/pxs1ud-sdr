@@ -119,6 +119,10 @@ def instruction(line, pc, names, absolute, layout):
         if not -(1 << (bits-1)) <= d < 1 << (bits-1) or d % align:
             raise ValueError(f"branch displacement {d} at {pc:#x}")
         return d
+    if op == "lr" and args[1] == "[status32]":
+        return word(0x206a0280 | breg(REG[args[0]]))
+    if op == "flag":
+        return word(0x20290000 | REG[args[0]] << 6)
     if op == "jl":
         return word(0x20220f80) + long(args[0])
     if op in ("b", "bl") or op.startswith("b") and op[1:] in COND:
@@ -183,7 +187,7 @@ def instruction(line, pc, names, absolute, layout):
         fields = breg(b) | (offset & 255) << 16 | (offset & 256) << 7
         if op.startswith("ld"):
             flags = int("di" in mods) << 11 | int("ab" in mods) << 10
-            flags |= int(op == "ldw") << 8 | int("x" in mods) << 6
+            flags |= int(op == "ldw") << 8 | int(op == "ldb") << 7 | int("x" in mods) << 6
             return word(0x10000000 | fields | flags | REG[dest]) + tail
         flags = int("di" in mods) << 5 | int("ab" in mods) << 4 | int("aw" in mods) << 3
         return word(0x18000000 | fields | flags | int(op == "stw") << 2 | REG[dest] << 6) + tail

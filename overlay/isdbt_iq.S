@@ -10,7 +10,8 @@
     .equ rfclock_tag, 0x31435142
     .equ block_tag, 0x33425149
     /* Request/terminal offsets include the eight-byte Siano header. */
-    .equ pga_code,36
+    .equ gains,36              /* PGA in bits 7:0, 1-based LNA stage above */
+    .equ rf_gain,0x852000
     .equ status,40
     .equ stage,44
     .equ packed_count,48
@@ -26,10 +27,11 @@
     .equ producer,112
     .equ sysclk,120
     .equ pll2_m,124
-    /* Capture-private state above the saved PGA register. */
+    .equ saved_gain,96
     .equ hold_banks,100
     .equ saved_irq,104
     .equ loan_word,108
+    .equ gain_mask,112
     .section .entry,"ax"
     jl start
     .section .ts,"ax"
@@ -52,12 +54,15 @@
     nop_s
     .section .rf_trim,"ax"
     b trim_vco_table
+    .section .rf_write,"ax"
+    b guard_gain_write
 
     .section .probe,"ax"
 start:
     mov_s r0, 0
     st r0,[state]
     st r0,[state+4]
+    st r0,[state+gain_mask]
     st r0,[full_vco_table]
     mov r1,descs+28
     mov_s r2,3
@@ -198,7 +203,11 @@ stream:
     .irp off,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124
     st r0,[r14,\off]
     .endr
-    ld r0,[r14,pga_code]
+    ld r0,[r14,gains]
+    lsr r1,r0,8
+    cmp r1,5
+    bhi invalid
+    and r0,r0,255
     breq r0,0,valid_pga
     sub r0,r0,6
     cmp r0,83
@@ -364,15 +373,31 @@ report_clocks:
     cmp r0,r2
     bne clock_error
     st r1,[r14,pll2_m]
-    /* Override only the PGA during DMA ownership. Stock AGC chose the
-       other gain stages at tune time; preserve their fields on restore. */
-    ld r0,[r14,pga_code]
-    breq r0,0,pga_ready
-    ld.di r1,[0x852000]
-    and r1,r1,0x7fc00
-    st r1,[r13,96]
+    ld r0,[r14,gains]
+    breq r0,0,gains_ready
+    bl irq_lock
+    mov r17,r0
+    ld.di r1,[rf_gain]
+    st r1,[r13,saved_gain]
+    mov r20,0
+    ldb r0,[r14,gains]
+    breq r0,0,apply_lna
     bl stock_set_pga
-pga_ready:
+    mov r20,0x7fc00
+apply_lna:
+    ldb r0,[r14,gains+1]
+    breq r0,0,hold_gains
+    sub r0,r0,1
+    mov r1,stock_lna_table
+    add2 r1,r1,r0
+    ld r0,[r1]
+    bl stock_set_lna
+    or r20,r20,0x3f
+hold_gains:
+    st r20,[r13,gain_mask]
+    mov r0,r17
+    bl irq_unlock
+gains_ready:
     ld r1,[r13,28]
     bclr r1,r1,10
     st.di r1,[r15,0x40]
@@ -1031,12 +1056,19 @@ producer_done:
     restore 0x14,12
     ld r0,[r13,32]
     st.di r0,[tap]
-    ld r0,[r14,pga_code]
-    breq r0,0,return_loan
-    mov r0,0x852000
-    mov r1,0x7fc00
-    ld r2,[r13,96]
+    ld r1,[r13,gain_mask]
+    breq r1,0,return_loan
+    bl irq_lock
+    mov r17,r0
+    ld r1,[r13,gain_mask]
+    mov r0,0
+    st r0,[r13,gain_mask]
+    ld r2,[r13,saved_gain]
+    and r2,r2,r1
+    mov r0,rf_gain
     bl stock_masked_write
+    mov r0,r17
+    bl irq_unlock
     b return_loan
 clock_error:
     mov r19,6
@@ -1238,6 +1270,31 @@ trim_vco_table:
     mov_s r0,0
     b stock_trim_table
 vco_table_ready:
+    j_s [blink]
+    .balign 4
+/* A tick posted before DMA admission can still reach a stock RF setter.
+   Serialize its read/modify/write with both ownership transitions. Preserve
+   the caller's interrupt enables and flags, including inside irq_lock. */
+guard_gain_write:
+    breq r0,rf_gain,write_rf_gain
+    ld.di r3,[r0]
+    b stock_merge_fields
+write_rf_gain:
+    push r4
+    push_s r1
+    lr r4,[status32]
+    bic r3,r4,6
+    flag r3
+    ld r3,[state+gain_mask]
+    bic r1,r1,r3
+    bic r2,r2,r3
+    ld.di r3,[r0]
+    bic r3,r3,r1
+    or r2,r2,r3
+    st.di r2,[r0]
+    flag r4
+    pop_s r1
+    pop r4
     j_s [blink]
     .balign 4
 code_end:
