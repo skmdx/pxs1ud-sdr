@@ -15,6 +15,7 @@ stock_lock_check = 0x50d54;
 stock_recalibrate = 0x50d62;
 stock_pll_program = 0x50da0;
 stock_trim_table = 0x440c8;
+stock_fast_retune = 0x40dac;
 stock_set_pga = 0x451d4;
 stock_set_lna = 0x451a8;
 stock_set_vhf_coupling = 0x453c8;

@@ -36,6 +36,7 @@ class Settings:
     gain_code: int = 6
     lna: int = 0
     mixer: int = 0
+    lpf: int = 0
 
     @property
     def tuned(self):
@@ -152,7 +153,7 @@ def receive(settings, client, stop, sender=None):
         with probe.receiver() as connection:
             acquire(connection, settings.tuned, 0, name, profile.decim, 4, 100, Output(),
                     stop=stop.is_set, pga=settings.gain_code if settings.manual_gain else 0,
-                    lna=settings.lna, mixer=settings.mixer)
+                    lna=settings.lna, mixer=settings.mixer, lpf=settings.lpf)
     except probe.TuneUnlocked as error:
         LOG.warning("tune unlocked at %d Hz: %s", settings.tuned, error)
         silence = b"\x80\x80" * max(512, settings.rate // 50)
@@ -160,8 +161,8 @@ def receive(settings, client, stop, sender=None):
             tx.send_frame(lambda: silence)
 
 
-def session(client, shutdown, capture, lna=0, mixer=0):
-    desired = Settings(lna=lna, mixer=mixer)
+def session(client, shutdown, capture, lna=0, mixer=0, lpf=0):
+    desired = Settings(lna=lna, mixer=mixer, lpf=lpf)
     partial = bytearray()
     delay = 0.10
     deadline = time.monotonic() + delay
@@ -268,6 +269,8 @@ def native_capture(plan, emit, stop):
                     pga=plan.pga,
                     lna=plan.lna,
                     mixer=plan.mixer,
+                    lpf=plan.lpf,
+                    fast_tune=plan.fast_tune,
                     on_start=started,
                 )
             except probe.TuneUnlocked:
@@ -373,7 +376,7 @@ def native_session(client, shutdown, capture):
 
 
 def serve(listener, shutdown, capture=receive, native_listener=None, native=native_capture, unix_listener=None,
-          rtl_lna=0, rtl_mixer=0):
+          rtl_lna=0, rtl_mixer=0, rtl_lpf=0):
     """Hand the receiver to the latest accepted connection after the old capture drains."""
 
     def handle(client, is_native, stop):
@@ -385,7 +388,7 @@ def serve(listener, shutdown, capture=receive, native_listener=None, native=nati
                         client.sendall(wire.line(dict(event="error", id=last_id, cause="preempted",
                                                       reason="receiver taken over by a newer connection")))
                 else:
-                    session(client, stop, capture, rtl_lna, rtl_mixer)
+                    session(client, stop, capture, rtl_lna, rtl_mixer, rtl_lpf)
             except (OSError, ValueError) as exc:
                 LOG.info("client closed: %s", exc)
         LOG.info("idle")
@@ -425,6 +428,7 @@ def main():
     parser.add_argument("--iq-port", type=int, default=1235)
     parser.add_argument("--lna", type=int, choices=range(6), default=0, help="RF LNA stage for rtl_tcp clients (0: stock AGC)")
     parser.add_argument("--mixer", type=int, choices=range(8), default=0, help="RF mixer stage for rtl_tcp clients (0: stock AGC)")
+    parser.add_argument("--lpf", type=int, choices=range(8), default=0, help="Analog LPF code for rtl_tcp clients (0: automatic)")
     parser.add_argument("--iq-unix", type=Path, help="also listen on this native Unix socket")
     parser.add_argument("--stock", type=Path, default=iq.DEFAULT_STOCK, help="load the current I/Q overlay if required")
     args = parser.parse_args()
@@ -448,7 +452,7 @@ def main():
             if current != iq.VERSION:
                 probe.reload_firmware(request, send, iq.build(args.stock.read_bytes()), previous=current)
         serve(listener, shutdown, native_listener=iq_listener, unix_listener=unix_listener,
-              rtl_lna=args.lna, rtl_mixer=args.mixer)
+              rtl_lna=args.lna, rtl_mixer=args.mixer, rtl_lpf=args.lpf)
 
 
 if __name__ == "__main__":

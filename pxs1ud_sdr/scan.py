@@ -783,7 +783,8 @@ def _open_receiver(endpoint, retries=5):
     raise RuntimeError("receiver busy")
 
 
-def _capture_centers(endpoint, centers, profile, banks, nfft, win, scale, pga=0, lna=0, mixer=0):
+def _capture_centers(endpoint, centers, profile, banks, nfft, win, scale, pga=0, lna=0, mixer=0, lpf=0, fast_tune=False):
+    fast_tune = wire.use_fast_tune("sweep", pga, fast_tune)
     p = iq.PROFILES[profile]
     dec = iq.IQDecimator(1)
     results = []
@@ -804,6 +805,8 @@ def _capture_centers(endpoint, centers, profile, banks, nfft, win, scale, pga=0,
                     pga=pga,
                     lna=lna,
                     mixer=mixer,
+                    lpf=lpf,
+                    fast_tune=fast_tune,
                     start_hz=int(hz),
                     stop_hz=int(hz),
                     step_hz=1_000_000,
@@ -866,7 +869,7 @@ def _capture_centers(endpoint, centers, profile, banks, nfft, win, scale, pga=0,
     return results, skipped
 
 
-def _probe_subharmonics(endpoint, detections, covered_ranges, profile, dwell_s, banks_override, nfft, threshold_db, keep_cw, pga, lna, mixer):
+def _probe_subharmonics(endpoint, detections, covered_ranges, profile, dwell_s, banks_override, nfft, threshold_db, keep_cw, pga, lna, mixer, lpf, fast_tune):
     """Dual-LO verify f/2 and f/3 outside the scanned range to catch LNA/TX harmonics cleanly."""
     # Group needed out-of-band subharmonic intervals [f_sub - span, f_sub + span].
     probe_targets = []
@@ -903,7 +906,7 @@ def _probe_subharmonics(endpoint, detections, covered_ranges, profile, dwell_s, 
             pb = PROFILE_PASSBAND_HZ[seg_prof]
             centers = plan_centers(seg_lo, seg_hi, fs, nfft, pb, profile=seg_prof if profile == "auto" else None)
             _, win, scale = if_scale(nfft, fs, seg_prof)
-            caps, _ = _capture_centers(endpoint, centers, seg_prof, banks, nfft, win, scale, pga, lna, mixer)
+            caps, _ = _capture_centers(endpoint, centers, seg_prof, banks, nfft, win, scale, pga, lna, mixer, lpf, fast_tune)
             if caps:
                 sub_dets, _ = analyze_captures(
                     caps,
@@ -970,10 +973,13 @@ def scan_band(
     pga=0,
     lna=0,
     mixer=0,
+    lpf=0,
+    fast_tune=False,
 ):
     iq.validate_pga(pga)
     iq.validate_lna(lna)
     iq.validate_mixer(mixer)
+    iq.validate_lpf(lpf)
     if profile != "auto" and profile not in PROFILE_PASSBAND_HZ:
         raise ValueError(f"unsupported profile: {profile}")
     segments = split_profile_ranges(start_hz, stop_hz, profile)
@@ -996,7 +1002,7 @@ def scan_band(
         pb = PROFILE_PASSBAND_HZ[seg_prof]
         centers = plan_centers(seg_lo, seg_hi, fs, nfft, pb, profile=seg_prof if profile == "auto" else None)
         _, win, scale = if_scale(nfft, fs, seg_prof)
-        caps, skipped = _capture_centers(endpoint, centers, seg_prof, seg_banks, nfft, win, scale, pga, lna, mixer)
+        caps, skipped = _capture_centers(endpoint, centers, seg_prof, seg_banks, nfft, win, scale, pga, lna, mixer, lpf, fast_tune)
         dets, rej = analyze_captures(
             caps,
             seg_lo,
@@ -1022,7 +1028,7 @@ def scan_band(
     if probe_subharmonics and all_dets:
         covered = [(a, b) for a, b, _ in segments]
         all_dets, extra = _probe_subharmonics(
-            endpoint, all_dets, covered, profile, dwell_s, banks, nfft, threshold_db, keep_cw, pga, lna, mixer
+            endpoint, all_dets, covered, profile, dwell_s, banks, nfft, threshold_db, keep_cw, pga, lna, mixer, lpf, fast_tune
         )
         all_rej.extend(extra)
 
@@ -1039,6 +1045,7 @@ def scan_band(
         "pga": pga,
         "lna": lna,
         "mixer": mixer,
+        "lpf": lpf,
         "lo_steps": total_steps,
         "skipped": all_skipped,
         "elapsed_s": elapsed,
@@ -1737,8 +1744,11 @@ def iter_entropy_centers(
     pga=0,
     lna=0,
     mixer=0,
+    lpf=0,
+    fast_tune=False,
 ):
     """Stream multi-second STFT entropy captures across LO centers, yielding step/progress/capture/skip events."""
+    fast_tune = wire.use_fast_tune("sweep", pga, fast_tune)
     p = iq.PROFILES[profile]
     fs = float(p.rate(p.decim or 2))
     dec = iq.IQDecimator(1)
@@ -1774,6 +1784,8 @@ def iter_entropy_centers(
                         pga=pga,
                         lna=lna,
                         mixer=mixer,
+                        lpf=lpf,
+                        fast_tune=fast_tune,
                         decim=p.decim or 2,
                         shift=4,
                         hz=int(hz),
@@ -1887,6 +1899,8 @@ def _capture_entropy_centers(
     pga=0,
     lna=0,
     mixer=0,
+    lpf=0,
+    fast_tune=False,
 ):
     results = []
     skipped = []
@@ -1906,6 +1920,8 @@ def _capture_entropy_centers(
         pga=pga,
         lna=lna,
         mixer=mixer,
+        lpf=lpf,
+        fast_tune=fast_tune,
     ):
         kind = event[0]
         if kind == "step_start" and progress:
@@ -1934,11 +1950,14 @@ def scan_entropy_band(
     pga=0,
     lna=0,
     mixer=0,
+    lpf=0,
+    fast_tune=False,
 ):
     """Multi-second STFT temporal-entropy scan across overlapping LO/IF offsets."""
     iq.validate_pga(pga)
     iq.validate_lna(lna)
     iq.validate_mixer(mixer)
+    iq.validate_lpf(lpf)
     if profile != "auto" and profile not in PROFILE_PASSBAND_HZ:
         raise ValueError(f"unsupported profile: {profile}")
     # Continuous multi-second streaming defaults to raw14: explicit 222 MHz clock (immune to all
@@ -1980,6 +1999,8 @@ def scan_entropy_band(
                 pga=pga,
                 lna=lna,
                 mixer=mixer,
+                lpf=lpf,
+                fast_tune=fast_tune,
                 progress=progress,
                 step_offset=done_steps,
                 total_steps=total_steps,
@@ -2026,6 +2047,7 @@ def scan_entropy_band(
         "pga": pga,
         "lna": lna,
         "mixer": mixer,
+        "lpf": lpf,
         "lo_steps": total_steps,
         "skipped": all_skipped,
         "elapsed_s": elapsed,
@@ -2130,6 +2152,8 @@ def _scan_cli(argv):
     ap.add_argument("--pga", type=int, default=0, help="analog baseband PGA code, 6..89 (0: stock AGC)")
     ap.add_argument("--lna", type=int, choices=range(6), default=0, help="RF LNA stage, 1..5 (0: stock AGC)")
     ap.add_argument("--mixer", type=int, choices=range(8), default=0, help="RF mixer stage, 1..7 (0: stock AGC)")
+    ap.add_argument("--lpf", type=int, choices=range(8), default=0, help="Analog baseband LPF code, 1..7 (0: automatic)")
+    ap.add_argument("--fast-tune", action="store_true", help="Also try RF-only retunes with automatic PGA")
     ap.add_argument("--entropy", action="store_true", help="multi-second STFT temporal-entropy scan mode")
     ap.add_argument("--banks", type=int, default=None, help="DMA banks per LO step (overrides --dwell)")
     ap.add_argument(
@@ -2191,6 +2215,8 @@ def _scan_cli(argv):
             pga=args.pga,
             lna=args.lna,
             mixer=args.mixer,
+            lpf=args.lpf,
+            fast_tune=args.fast_tune,
             include_single_lo=not args.no_single_lo_bursts,
             progress=(not args.quiet) and args.json_path != "-",
         )
@@ -2211,6 +2237,8 @@ def _scan_cli(argv):
             pga=args.pga,
             lna=args.lna,
             mixer=args.mixer,
+            lpf=args.lpf,
+            fast_tune=args.fast_tune,
             keep_cw=args.keep_cw,
             probe_subharmonics=not args.no_subharmonic_probe,
         )

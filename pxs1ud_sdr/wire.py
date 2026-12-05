@@ -24,6 +24,12 @@ def corrected(hz, ppm):
     return (hz * (1_000_000 + ppm) + 500_000) // 1_000_000
 
 
+def use_fast_tune(op, pga, requested=False):
+    if type(requested) is not bool:
+        raise ValueError("expected boolean fast_tune")
+    return requested or (op == "sweep" and pga != 0)
+
+
 @dataclass(frozen=True)
 class Plan:
     op: str
@@ -39,6 +45,8 @@ class Plan:
     pga: int = 0
     lna: int = 0
     mixer: int = 0
+    lpf: int = 0
+    fast_tune: bool = False
 
     @classmethod
     def parse(cls, obj):
@@ -74,9 +82,10 @@ class Plan:
         p.validate(banks, decim, shift)
         if sweep and not banks:
             raise ValueError("sweep requires finite banks")
+        pga = iq.validate_pga(integer("pga", 0))
         return cls(op, integer("id", 0), name, decim, shift, banks, ppm, start, end, step,
-                   iq.validate_pga(integer("pga", 0)), iq.validate_lna(integer("lna", 0)),
-                   iq.validate_mixer(integer("mixer", 0)))
+                   pga, iq.validate_lna(integer("lna", 0)), iq.validate_mixer(integer("mixer", 0)),
+                   iq.validate_lpf(integer("lpf", 0)), use_fast_tune(op, pga, obj.get("fast_tune", False)))
 
     def centers(self):
         yield from range(self.start, self.stop + 1, self.step)
@@ -96,6 +105,7 @@ class Plan:
             pga=self.pga,
             lna=self.lna,
             mixer=self.mixer,
+            lpf=self.lpf,
             format=iq.wire_format(self.profile, self.shift),
             rate_num=rate.numerator,
             rate_den=rate.denominator,

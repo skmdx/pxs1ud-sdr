@@ -5,13 +5,16 @@
     .equ tap, 0x8403b0
     .equ timer, 0x880040
     .equ done, 0x400
+    .equ vco_high_start, 313000000
     .equ stream_tag, 0x33535142
     .equ clock_tag, 0x31545142
     .equ rfclock_tag, 0x31435142
+    .equ retune_tag, 0x31525142
     .equ block_tag, 0x33425149
     /* Request/terminal offsets include the eight-byte Siano header. */
-    .equ gains,36              /* low to high bytes: PGA, LNA, mixer, zero */
+    .equ gains,36              /* low to high bytes: PGA, LNA, mixer, LPF */
     .equ rf_gain,0x852000
+    .equ rf04,0x852004
     .equ rf40,0x852040
     .equ status,40
     .equ stage,44
@@ -35,6 +38,8 @@
     .equ gain_mask,112
     .equ rf40_mask,116
     .equ saved_rf40,120
+    .equ rf04_mask,124
+    .equ saved_rf04,128
     .section .entry,"ax"
     jl start
     .section .ts,"ax"
@@ -67,6 +72,7 @@ start:
     st r0,[state+4]
     st r0,[state+gain_mask]
     st r0,[state+rf40_mask]
+    st r0,[state+rf04_mask]
     st r0,[full_vco_table]
     mov r1,descs+28
     mov_s r2,3
@@ -165,6 +171,7 @@ select_503:
     ld_s r0,[r14,8]
     breq r0,clock_tag,clock
     breq r0,rfclock_tag,rfclock
+    breq r0,retune_tag,retune
     brne r0,stream_tag,version
     cmp r13,128
     bne version
@@ -184,6 +191,63 @@ rfclock:
 version:
     b stock_version
 
+/* Claim the diagnostic exclusion word across the stock RF call. The PLL
+   runs with normal interrupts; only admission and publication are atomic. */
+retune:
+    brne r13,16,version
+    bl irq_lock
+    ld r1,[state]
+    ld r2,[state+4]
+    or.f r1,r1,r2
+    bnz retune_busy
+    ld_s r1,[r14,12]
+    mov r3,freq_min
+    cmp r1,r3
+    blo retune_fallback
+    cmp r1,freq_max
+    bhi retune_fallback
+    mov r2,retune_limits
+retune_interval:
+    ld.ab r4,[r2,4]
+    cmp r1,r4
+    blo retune_check_current
+    mov r3,r4
+    b retune_interval
+retune_check_current:
+    ld r1,[0xf6b258]
+    cmp r1,r3
+    blo retune_fallback
+    cmp r1,r4
+    bhs retune_fallback
+    mov r1,1
+    st r1,[state+4]
+    bl irq_unlock
+    ld_s r0,[r14,12]
+    bl stock_fast_retune
+    bl irq_lock
+    ld.di r1,[0x852014]
+    tst r1,0x40000000
+    bz retune_unlocked
+    ld_s r1,[r14,12]
+    st r1,[0xf6b258]
+    st r1,[0xf6cd1c]          /* also 0xf6ccd8 + 0x44 */
+    mov_s r1,0
+    b retune_release
+retune_unlocked:
+    mov_s r1,3
+retune_release:
+    mov_s r2,0
+    st r2,[state+4]
+    b retune_reply
+retune_busy:
+    mov_s r1,2
+    b retune_reply
+retune_fallback:
+    mov_s r1,1
+retune_reply:
+    st_s r1,[r14,12]
+    bl irq_unlock
+    b stock_reply
 
     .macro inc64 addr,off,step
     ld r0,[\addr,\off]
@@ -208,7 +272,10 @@ stream:
     st r0,[r14,\off]
     .endr
     ld r0,[r14,gains]
-    lsr r1,r0,16             /* Also rejects nonzero reserved high byte. */
+    lsr r1,r0,24
+    cmp r1,7
+    bhi invalid
+    ldb r1,[r14,gains+2]
     cmp r1,7
     bhi invalid
     ldb r1,[r14,gains+1]
@@ -381,9 +448,23 @@ report_clocks:
     bne clock_error
     st r1,[r14,pll2_m]
     ld r19,[r14,gains]
-    breq r19,0,gains_ready
+    cmp r19,0
+    beq gains_ready
     bl irq_lock
     mov r17,r0
+    lsr r2,r19,24
+    breq r2,0,apply_rf_lna
+    ld.di r1,[rf04]
+    st r1,[r13,saved_rf04]
+    asl r2,r2,3
+    mov r1,0x38
+    mov r0,rf04
+    bl stock_masked_write
+    mov r1,0x38
+    st r1,[r13,rf04_mask]
+    bic.f r19,r19,0xff000000
+    bz gains_unlock
+apply_rf_lna:
     ldb r0,[r14,gains+1]
     breq r0,0,apply_main_gain
     ld r1,[r14,32]
@@ -1095,6 +1176,8 @@ producer_done:
     st.di r0,[tap]
     ld r1,[r13,gain_mask]
     ld r2,[r13,rf40_mask]
+    or r1,r1,r2
+    ld r2,[r13,rf04_mask]
     or.f r1,r1,r2
     bz return_loan
     bl irq_lock
@@ -1111,7 +1194,9 @@ producer_done:
     .endm
     restore_gain rf_gain,gain_mask,saved_gain,restore_rf40
 restore_rf40:
-    restore_gain rf40,rf40_mask,saved_rf40,restored_gains
+    restore_gain rf40,rf40_mask,saved_rf40,restore_rf04
+restore_rf04:
+    restore_gain rf04,rf04_mask,saved_rf04,restored_gains
 restored_gains:
     mov r0,r17
     bl irq_unlock
@@ -1293,7 +1378,7 @@ finish:
    boundary crossing run the stock calibration pulse before programming M/SD. */
 select_vco_table:
     mov r1,0
-    cmp r16,313000000
+    cmp r16,vco_high_start
     blo vco_policy
     cmp r16,band3_start
     mov.lo r1,1
@@ -1324,6 +1409,7 @@ vco_table_ready:
 guard_gain_write:
     breq r0,rf_gain,write_rf_gain
     breq r0,rf40,write_rf40
+    breq r0,rf04,write_rf04
     ld.di r3,[r0]
     b stock_merge_fields
 write_rf_gain:
@@ -1331,6 +1417,9 @@ write_rf_gain:
     b write_rf_fields
 write_rf40:
     mov r3,state+rf40_mask
+    b write_rf_fields
+write_rf04:
+    mov r3,state+rf04_mask
 write_rf_fields:
     push r4
     push_s r1
@@ -1355,5 +1444,7 @@ vhf_lna_codes:
     .byte 0x00,0x20,0x38,0x3e,0x3f
     .balign 4
     .include "profiles.inc"
+retune_limits:
+    .long 84000000,150000000,vco_high_start,band3_start,freq_max+1
 raw16_clocks:
     .global dccm,backup

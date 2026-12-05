@@ -174,6 +174,8 @@ def _clean_sweep(endpoint, options):
     pga = iq.validate_pga(options.get("pga", 0))
     lna = iq.validate_lna(options.get("lna", 0))
     mixer = iq.validate_mixer(options.get("mixer", 0))
+    lpf = iq.validate_lpf(options.get("lpf", 0))
+    fast_tune = wire.use_fast_tune("sweep", pga, options.get("fast_tune", False))
     start_hz = options.get("start_hz")
     stop_hz = options.get("stop_hz")
     if type(start_hz) is not int or type(stop_hz) is not int:
@@ -226,6 +228,8 @@ def _clean_sweep(endpoint, options):
                         pga=pga,
                         lna=lna,
                         mixer=mixer,
+                        lpf=lpf,
+                        fast_tune=fast_tune,
                         decim=p.decim or 2,
                         shift=4,
                         banks=banks,
@@ -354,6 +358,7 @@ def _entropy_sweep(endpoint, options):
     pga = iq.validate_pga(options.get("pga", 0))
     lna = iq.validate_lna(options.get("lna", 0))
     mixer = iq.validate_mixer(options.get("mixer", 0))
+    lpf = iq.validate_lpf(options.get("lpf", 0))
     start_hz = options.get("start_hz")
     stop_hz = options.get("stop_hz")
     if type(start_hz) is not int or type(stop_hz) is not int:
@@ -430,6 +435,8 @@ def _entropy_sweep(endpoint, options):
                 pga=pga,
                 lna=lna,
                 mixer=mixer,
+                lpf=lpf,
+                fast_tune=options.get("fast_tune", False),
                 step_offset=done_steps,
                 total_steps=total_steps,
                 progress_interval_s=0.4,
@@ -620,7 +627,7 @@ def measure(endpoint, options):
         # Send only the native wire fields so receiver protocol stays strict.
         wire_opts = {
             k: options[k]
-            for k in ("op", "id", "profile", "decim", "shift", "banks", "ppm", "pga", "lna", "mixer", "hz", "start_hz", "stop_hz", "step_hz")
+            for k in ("op", "id", "profile", "decim", "shift", "banks", "ppm", "pga", "lna", "mixer", "lpf", "fast_tune", "hz", "start_hz", "stop_hz", "step_hz")
             if k in options
         }
         powers = deque(maxlen=avg)
