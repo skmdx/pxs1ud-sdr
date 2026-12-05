@@ -120,22 +120,41 @@ def receiver():
         lib.usb_finish(ptr)
 
 
-def reload_firmware(request, send, image):
-    previous = request(503)
-    if previous not in (STOCK, b"ISDB-IQ0", *OLD_STREAMS, VERSION):
-        raise ValueError(f"unsupported reload source: {previous!r}")
-    if request(702) != b"":
-        raise ValueError("reload start failed")
+_UNSET = object()
+
+
+def probe_version(request):
+    try:
+        return request(503)
+    except TimeoutError:
+        return None
+
+
+def reload_firmware(request, send, image, *, previous=_UNSET):
+    if previous is _UNSET:
+        previous = probe_version(request)
+    if previous is None:
+        base = struct.unpack_from("<I", image, 8)[0]
+    else:
+        if previous not in (STOCK, b"ISDB-IQ0", *OLD_STREAMS, VERSION):
+            raise ValueError(f"unsupported reload source: {previous!r}")
+        if request(702) != b"":
+            raise ValueError("reload start failed")
+        base = 0xe00000
     payload = image[12:]
-    wire = payload + bytes(12)
+    wire = payload if previous is None else payload + bytes(12)
     for offset in range(0, len(wire), 240):
-        if request(660, pack(0xe00000 + offset) + wire[offset:offset + 240]) != bytes(4):
+        if request(660, pack(base + offset) + wire[offset:offset + 240]) != bytes(4):
             raise ValueError(f"download rejected at byte {offset}")
     checksum = sum(w for w, in struct.iter_unpack("<I", payload)) & 0xffffffff
-    if request(662, pack(0xe00000, len(payload), 0)) != pack(checksum):
+    if request(662, pack(base, len(payload), 0)) != pack(checksum):
         raise ValueError("reload checksum mismatch")
-    send(704)
-    for _ in range(3):
+    if previous is None:
+        if len(request(664, pack(base, 6, 0x200, 0, 4))) != 4:
+            raise ValueError("cold start trigger failed")
+    else:
+        send(704)
+    for _ in range(6):
         time.sleep(0.5)
         try:
             label = request(503)

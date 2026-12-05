@@ -436,8 +436,9 @@ def main():
             args.iq_unix.chmod(0o660)
             unix_listener.listen()
         with probe.receiver() as (request, send, _):
-            if request(503) != iq.VERSION:
-                probe.reload_firmware(request, send, iq.build(args.stock.read_bytes()))
+            current = probe.probe_version(request)
+            if current != iq.VERSION:
+                probe.reload_firmware(request, send, iq.build(args.stock.read_bytes()), previous=current)
         serve(listener, shutdown, native_listener=iq_listener, unix_listener=unix_listener)
 
 

@@ -217,6 +217,27 @@ def host(work, isdbc_exe):
 
         probe.reload_firmware(request, executed.append, image)
         assert executed == [704]
+    cold_staged = bytearray()
+    cold_triggered = []
+
+    def cold_request(kind, body=b""):
+        if kind == 503:
+            if cold_triggered:
+                return iq.VERSION
+            raise TimeoutError("cold ROM")
+        if kind == 660:
+            assert body[:4] == pack(iq.BASE + len(cold_staged)) and 0 < len(body[4:]) <= 240
+            cold_staged.extend(body[4:])
+            return bytes(4)
+        if kind == 662:
+            assert body == pack(iq.BASE, len(payload), 0) and cold_staged == payload
+            return pack(sum(v for v, in struct.iter_unpack("<I", payload)) & 0xffffffff)
+        assert kind == 664 and body == pack(iq.BASE, 6, 0x200, 0, 4)
+        cold_triggered.append(kind)
+        return pack(1)
+
+    probe.reload_firmware(cold_request, lambda *_: (_ for _ in ()).throw(AssertionError("unexpected warm exec")), image)
+    assert cold_triggered == [664]
     verify_rtl_dsp()
     verify_rtl_protocol()
     verify_takeover(work, isdbc_exe)
