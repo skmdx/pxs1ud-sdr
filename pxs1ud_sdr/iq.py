@@ -17,8 +17,11 @@ BASE = 0x40260
 TAIL = 0x551a4
 LABEL = 0x52d14
 STOCK = b"SMS-ISDBT 07.03.09 RIO"
-VERSION = b"ISDB-IQ18"
-TUNED_RATE_VERSIONS = (b"ISDB-IQ11", b"ISDB-IQ12", b"ISDB-IQ13", b"ISDB-IQ14", b"ISDB-IQ15", b"ISDB-IQ16", b"ISDB-IQ17", VERSION)
+VERSION = b"ISDB-IQ19"
+TUNED_RATE_VERSIONS = (
+    b"ISDB-IQ11", b"ISDB-IQ12", b"ISDB-IQ13", b"ISDB-IQ14",
+    b"ISDB-IQ15", b"ISDB-IQ16", b"ISDB-IQ17", b"ISDB-IQ18", VERSION,
+)
 OLD_STREAMS = tuple(b"ISDB-IQ1" + suffix for suffix in (b"", b"a", b"b", b"c", b"d")) + (
     b"ISDB-IQ2",
     b"ISDB-IQ3",
@@ -36,6 +39,7 @@ OLD_STREAMS = tuple(b"ISDB-IQ1" + suffix for suffix in (b"", b"a", b"b", b"c", b
     b"ISDB-IQ15",
     b"ISDB-IQ16",
     b"ISDB-IQ17",
+    b"ISDB-IQ18",
 )
 
 
@@ -46,19 +50,23 @@ UHF_LNA_LITERALS = (0x4174c, 0x4176e, 0x41c4c, 0x41e62, 0x42034, 0x44506)
 # PX-S1UD wires the RF connector only to SMS2270 Pin A10 (UHF LNA), leaving VHF-L/H pins
 # A8/A9 unconnected. Patch band selector 0x44dd0 (Bands 0/1/2, < 356 MHz) so the VHF mixer
 # receives RF from the UHF LNA (0x852000 bit 19, 0x852040 bit 6) instead of the disconnected
-# VHF LNA (0x852040 bits 7, 8). Keep stock 0x852040[14:9]=0x3f at tune time so stock AGC
-# settles against the full VHF signal; --lna 1..4 remains available to attenuate strong coax.
+# VHF LNA (0x852040 bits 7, 8), and set 0x852040 bit 1 (0x44dbc) to improve odd-harmonic
+# and internal-clock rejection (+2.4..3.8 dB across 3x/5x/360 MHz without C/N loss).
+# Keep stock 0x852040[14:9]=0x3f at tune time so stock AGC settles against the full VHF
+# signal; --lna 1..4 remains available to attenuate strong coax.
 VHF_UHF_LNA_PATCHES = (
     # Band 0 (< 84 MHz)
     (0x44e10, 0xd801, 0xd800),  # 0x852040 bit 7 (VHF LNA load): 1 -> 0
     (0x44e1c, 0xd901, 0xd900),  # 0x852040 bit 8 (VHF LNA enable): 1 -> 0
     (0x44e28, 0xd900, 0xd901),  # 0x852000 bit 19 (UHF LNA enable): 0 -> 1
     (0x44e5a, 0xd800, 0xd801),  # 0x852040 bit 6 (UHF LNA path): 0 -> 1
+    (0x44e64, 0xd800, 0xd801),  # 0x852040 bit 1 (VHF harmonic rejection): 0 -> 1
     # Band 1 (84..150 MHz)
     (0x44f14, 0xd801, 0xd800),
     (0x44f20, 0xd901, 0xd900),
     (0x44f2c, 0xd900, 0xd901),
     (0x44f5e, 0xd800, 0xd801),  # shared with Band 2
+    (0x44f68, 0xd800, 0xd801),  # 0x852040 bit 1, shared with Band 2
     # Band 2 (150..356 MHz)
     (0x44ff8, 0xd801, 0xd800),
     (0x45004, 0xd901, 0xd900),
@@ -174,9 +182,9 @@ def validate_lpf(stage):
 
 
 def profile_for_version(name, version=VERSION):
-    if name == "raw19" and version not in (b"ISDB-IQ13", b"ISDB-IQ14", b"ISDB-IQ15", b"ISDB-IQ16", b"ISDB-IQ17", VERSION):
+    if name == "raw19" and version not in (b"ISDB-IQ13", b"ISDB-IQ14", b"ISDB-IQ15", b"ISDB-IQ16", b"ISDB-IQ17", b"ISDB-IQ18", VERSION):
         raise ValueError("raw19 requires ISDB-IQ13")
-    if name == "raw16" and version not in (b"ISDB-IQ12", b"ISDB-IQ13", b"ISDB-IQ14", b"ISDB-IQ15", b"ISDB-IQ16", b"ISDB-IQ17", VERSION):
+    if name == "raw16" and version not in (b"ISDB-IQ12", b"ISDB-IQ13", b"ISDB-IQ14", b"ISDB-IQ15", b"ISDB-IQ16", b"ISDB-IQ17", b"ISDB-IQ18", VERSION):
         raise ValueError("raw16 requires ISDB-IQ12")
     if name == "raw14" and version not in (b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", b"ISDB-IQ10", *TUNED_RATE_VERSIONS):
         return LEGACY_RAW14

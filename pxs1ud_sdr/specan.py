@@ -547,6 +547,185 @@ def _entropy_sweep(endpoint, options):
     yield dict(event="end", clean=True, entropy=True)
 
 
+# 3*LO = m*SYSclk (180 MHz) collision bands on sel=8 profiles where stock FreqDevSYS (k*90 MHz)
+# does not shift PLL2, causing both 3rd-harmonic clock spurs and tune-time AGC desensitization.
+_SEL8_HARMONIC_COLLISIONS = ((58_200_000, 61_800_000), (117_800_000, 122_200_000))
+_BQR1_EDGES = (84_000_000, 150_000_000, 313_000_000, iq.BAND3_START)
+
+
+def _bqr1_zone(hz):
+    for i, edge in enumerate(_BQR1_EDGES):
+        if hz < edge:
+            return i
+    return len(_BQR1_EDGES)
+
+
+def _integer_n_grid_hz(hz):
+    if hz < 84_000_000:
+        return 375_000
+    if hz < 150_000_000:
+        return 750_000
+    if hz < iq.BAND3_START:
+        return 1_500_000
+    return 3_000_000
+
+
+def _sel8_harmonic_collision(hz):
+    return any(lo <= hz <= hi for lo, hi in _SEL8_HARMONIC_COLLISIONS)
+
+
+def _if_gain_db(selector, offset_hz):
+    table = IF_RESPONSE.get(selector)
+    if table is None:
+        return 0.0
+    xs, ys = table
+    return float(np.interp(offset_hz / 1e6, xs, ys))
+
+
+def _probe_lo_candidates(target_hz, initial_lo_hz, profile, span_hz, mode="am", max_candidates=4):
+    """Build up to max_candidates same-band Integer-N LO candidates around target_hz."""
+    cands = [int(initial_lo_hz)]
+    zone = _bqr1_zone(initial_lo_hz)
+    grid = _integer_n_grid_hz(initial_lo_hz)
+    selector = iq.PROFILES[profile].selector
+    min_off = max(400_000 if mode == "wfm" else 250_000, int(0.05 * span_hz))
+    max_off = int(0.42 * span_hz)
+    if max_off <= min_off:
+        return cands
+    k_lo = math.ceil((target_hz - max_off) / grid)
+    k_hi = math.floor((target_hz + max_off) / grid)
+    pool = []
+    for k in range(k_lo, k_hi + 1):
+        lo = k * grid
+        if lo == initial_lo_hz:
+            continue
+        if not wire.FREQ_MIN <= lo <= wire.FREQ_MAX:
+            continue
+        if _bqr1_zone(lo) != zone or _integer_n_grid_hz(lo) != grid:
+            continue
+        d = abs(lo - target_hz)
+        if not min_off <= d <= max_off:
+            continue
+        if selector == 8 and (scan.in_sel8_shift(lo) or _sel8_harmonic_collision(lo)):
+            continue
+        pool.append(lo)
+    if not pool:
+        return cands
+    # Prefer well-separated LOs on both sides of target_hz (avoiding extreme IF rolloff when possible).
+    ideal_off = min(0.28 * span_hz, max(1_100_000.0, 1.5 * grid))
+    below = sorted((lo for lo in pool if lo < target_hz), key=lambda lo: abs(abs(lo - target_hz) - ideal_off))
+    above = sorted((lo for lo in pool if lo > target_hz), key=lambda lo: abs(abs(lo - target_hz) - ideal_off))
+    ordered = []
+    for i in range(max(len(below), len(above))):
+        if i < len(below):
+            ordered.append(below[i])
+        if i < len(above):
+            ordered.append(above[i])
+    for lo in ordered:
+        if len(cands) >= max_candidates:
+            break
+        if all(abs(lo - c) >= grid for c in cands):
+            cands.append(lo)
+    for lo in ordered:
+        if len(cands) >= max_candidates:
+            break
+        if lo not in cands:
+            cands.append(lo)
+    return cands
+
+
+def _score_lo_capture(z, fs, lo_hz, target_hz, selector, mode="am"):
+    """Return (input_referred_interference_db, broadband_rms_db) for a fixed-gain probe capture."""
+    n = len(z)
+    nfft = 1 << min(14, max(8, n.bit_length() - 1))
+    if n < nfft:
+        return 0.0, 0.0
+    win = np.blackman(nfft).astype(np.float32)
+    scale = 1.0 / (fs * float(np.sum(win * win)))
+    step = nfft // 2
+    starts = range(0, n - nfft + 1, step)
+    psd = np.mean(
+        [np.abs(np.fft.fftshift(np.fft.fft(z[s : s + nfft] * win))) ** 2 for s in starts],
+        axis=0,
+    ) * scale
+    db = 10.0 * np.log10(psd + 1e-24)
+    off = np.fft.fftshift(np.fft.fftfreq(nfft, 1.0 / fs))
+    f_off = float(target_hz - lo_hz)
+    df = np.abs(off - f_off)
+    if mode == "wfm":
+        m_guard = (df >= 120_000.0) & (df <= 260_000.0)
+        inband_db = float(np.median(db[m_guard])) if np.any(m_guard) else float(np.median(db))
+    else:
+        # Exclude +-2.2 kHz carrier center (Blackman mainlobe) so strong real carriers are not penalized.
+        m_skirt = (df >= 2_200.0) & (df <= 5_000.0)
+        m_guard = (df >= 5_500.0) & (df <= 18_000.0)
+        skirt_db = float(np.mean(db[m_skirt])) if np.any(m_skirt) else float(np.median(db))
+        guard_db = float(np.median(db[m_guard])) if np.any(m_guard) else skirt_db
+        inband_db = 0.5 * skirt_db + 0.5 * guard_db
+    # Compensate measured analog IF response so edge rolloff is never mistaken for lower noise.
+    input_ref_db = inband_db - _if_gain_db(selector, f_off)
+    rms_db = float(10.0 * np.log10(float(np.mean(np.abs(z) ** 2)) + 1e-24))
+    return input_ref_db, rms_db
+
+
+def _probe_best_lo(sock, reader, base_wire_opts, plan, target_hz, span_hz, mode, hysteresis_db=2.5):
+    """Run short fixed-gain BQR1 probes on the open socket and return (best_hz, preempted_msg)."""
+    cands = _probe_lo_candidates(target_hz, plan.start, plan.profile, span_hz, mode=mode)
+    if len(cands) < 2:
+        return plan.start, None
+    p = iq.PROFILES[plan.profile]
+    samples_per_bank = p.words // plan.decim
+    frame_banks = p.frame_banks(0, plan.decim)
+    probe_banks = max(frame_banks, math.ceil(32_768 / samples_per_bank))
+    probe_banks = min(p.max_banks, math.ceil(probe_banks / frame_banks) * frame_banks)
+    probe_pga = plan.pga if plan.pga else 50
+    results = []
+    for i, cand_hz in enumerate(cands):
+        cmd = dict(
+            base_wire_opts,
+            op="stream",
+            hz=cand_hz,
+            banks=probe_banks,
+            pga=probe_pga,
+            fast_tune=True,
+            id=i + 1,
+        )
+        sock.sendall(wire.line(cmd))
+        raw = bytearray()
+        fs_c = float(p.rate(plan.decim))
+        fmt_c = iq.wire_format(plan.profile, plan.shift)
+        ok = True
+        for msg in iter(lambda: wire.record(reader), None):
+            ev = msg["event"]
+            if ev == "start":
+                fs_c = wire.sample_rate(msg)
+                fmt_c = msg["format"]
+            elif ev == "data":
+                raw.extend(msg["data"])
+            elif ev == "error":
+                if msg.get("cause") == "preempted":
+                    return plan.start, msg
+                ok = False
+                break
+            elif ev == "end":
+                break
+        if not ok or not raw:
+            continue
+        z = np.frombuffer(iq.IQDecimator(1).complex_float(bytes(raw), fmt_c), np.complex64)
+        inband_db, rms_db = _score_lo_capture(z, fs_c, cand_hz, target_hz, p.selector, mode=mode)
+        coll_pen = 6.0 if (p.selector == 8 and _sel8_harmonic_collision(cand_hz)) else 0.0
+        results.append((cand_hz, inband_db, rms_db, coll_pen))
+    if len(results) < 2:
+        return plan.start, None
+    min_rms = min(r[2] for r in results)
+    scored = [(hz_c, ib + 0.35 * max(0.0, rms - min_rms) + pen) for hz_c, ib, rms, pen in results]
+    init_score = next((sc for hz_c, sc in scored if hz_c == plan.start), None)
+    best_hz, best_score = min(scored, key=lambda item: item[1])
+    if init_score is not None and best_hz != plan.start and (init_score - best_score) < hysteresis_db:
+        return plan.start, None
+    return best_hz, None
+
+
 def _auto_narrow_lpf(profile, fs, subspan):
     """Match hardware analog LPF to narrowband FIR display spans when LPF is automatic."""
     if not subspan and profile != "fir4":
@@ -682,6 +861,20 @@ def measure(endpoint, options):
                     elif greeting["event"] != "ready":
                         raise ValueError("invalid receiver greeting")
                     else:
+                        if (
+                            not sweep
+                            and recoveries == 0
+                            and bool(options.get("auto_lo", False))
+                            and demod_cfg.freq_hz
+                        ):
+                            best_hz, preempted = _probe_best_lo(
+                                sock, reader, wire_opts, plan, demod_cfg.freq_hz, fs, demod_cfg.mode
+                            )
+                            if preempted is not None:
+                                yield preempted
+                                return
+                            wire_opts["hz"] = best_hz
+                            hz = best_hz
                         sock.sendall(wire.line(wire_opts))
                         periodogram = None
                         if sweep:

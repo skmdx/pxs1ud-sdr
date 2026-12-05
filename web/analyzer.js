@@ -62,18 +62,30 @@ function integerNGridMhz(mhz) {
   return 3.0; // Band 3: 12 MHz XTAL / 4
 }
 
+function isSel8Profile() {
+  const prof = el('profile').value;
+  return !['raw14', 'raw16', 'raw19'].includes(prof);
+}
+
+function inSel8HarmonicCollision(mhz) {
+  // 3*LO = m*SYSclk (180 MHz): 3*60=180 MHz and 3*120=360 MHz (missed by stock k*90 MHz shift).
+  return (mhz >= 58.2 && mhz <= 61.8) || (mhz >= 117.8 && mhz <= 122.2);
+}
+
 function offsetCenterMhz(targetMhz, preferredLoMhz = null) {
-  // Keep the demodulated signal away from the DC spike and snap to the SMS2270 Integer-N
-  // PLL grid (SD=0) when an in-passband grid point exists to avoid fractional-N phase noise.
+  // Keep the demodulated signal away from the DC spike, avoid sel=8 3*LO=m*180 MHz clock-harmonic
+  // collision bands, and snap to the SMS2270 Integer-N PLL grid (SD=0) when in passband.
   const span = activeSpanMhz();
   const minMhz = Number(el('hz').min);
   const maxMhz = Number(el('hz').max);
+  const avoidSel8 = isSel8Profile();
   if (
     preferredLoMhz !== null &&
     preferredLoMhz >= minMhz &&
     preferredLoMhz <= maxMhz &&
     Math.abs(preferredLoMhz - targetMhz) >= 0.15 &&
-    Math.abs(preferredLoMhz - targetMhz) <= 0.43 * span
+    Math.abs(preferredLoMhz - targetMhz) <= 0.43 * span &&
+    !(avoidSel8 && inSel8HarmonicCollision(preferredLoMhz))
   ) {
     return preferredLoMhz;
   }
@@ -81,34 +93,40 @@ function offsetCenterMhz(targetMhz, preferredLoMhz = null) {
   const off = narrow ? Math.min(0.35, 0.32 * span) : 1.0;
   const minOff = Math.min(0.15, 0.15 * span);
   const maxOff = 0.42 * span;
-  const desired = targetMhz + off;
-  const grid = integerNGridMhz(desired);
-  const k0 = Math.round(desired / grid);
-  let best = null;
-  let bestDist = Infinity;
-  for (let dk = -2; dk <= 2; dk++) {
-    const cand = (k0 + dk) * grid;
-    const d = Math.abs(cand - targetMhz);
-    if (cand < minMhz || cand > maxMhz || d < minOff || d > maxOff) continue;
-    if (integerNGridMhz(cand) !== grid) continue;
-    const dist = Math.abs(cand - desired);
-    if (dist < bestDist) {
-      best = cand;
-      bestDist = dist;
+
+  const pickGrid = (skipCollision) => {
+    let best = null;
+    let bestDist = Infinity;
+    const grids = new Set([
+      integerNGridMhz(targetMhz),
+      integerNGridMhz(Math.max(minMhz, targetMhz - maxOff)),
+      integerNGridMhz(Math.min(maxMhz, targetMhz + maxOff)),
+    ]);
+    for (const grid of grids) {
+      const kLo = Math.ceil((Math.max(minMhz, targetMhz - maxOff)) / grid);
+      const kHi = Math.floor((Math.min(maxMhz, targetMhz + maxOff)) / grid);
+      for (let k = kLo; k <= kHi; k++) {
+        const cand = k * grid;
+        const d = Math.abs(cand - targetMhz);
+        if (cand < minMhz || cand > maxMhz || d < minOff || d > maxOff) continue;
+        if (integerNGridMhz(cand) !== grid) continue;
+        if (skipCollision && inSel8HarmonicCollision(cand)) continue;
+        const dist = Math.abs(d - off) + (cand < targetMhz ? 0.01 : 0);
+        if (dist < bestDist) {
+          best = cand;
+          bestDist = dist;
+        }
+      }
     }
+    return best;
+  };
+
+  if (avoidSel8) {
+    const clean = pickGrid(true);
+    if (clean !== null) return clean;
   }
-  if (best !== null) return best;
-  const gBelow = integerNGridMhz(targetMhz - off);
-  const candB = Math.floor((targetMhz - minOff) / gBelow) * gBelow;
-  if (
-    candB >= minMhz &&
-    candB <= maxMhz &&
-    integerNGridMhz(candB) === gBelow &&
-    Math.abs(candB - targetMhz) >= minOff &&
-    Math.abs(candB - targetMhz) <= maxOff
-  ) {
-    return candB;
-  }
+  const anyGrid = pickGrid(false);
+  if (anyGrid !== null) return anyGrid;
   let lo = clampFreqMhz(targetMhz + off);
   if (Math.abs(lo - targetMhz) < minOff) lo = clampFreqMhz(targetMhz - off);
   return lo;
@@ -126,9 +144,9 @@ function applyDemodMode(m) {
   el('demodBw').value = DEFAULT_BW_KHZ[m] || 12;
 }
 
-function setCenter(mhz) {
+function setCenter(mhz, autoLo = false) {
   el('hz').value = clampFreqMhz(mhz).toFixed(6);
-  if (running) start();
+  if (running) start(false, autoLo);
 }
 
 for (const [label, mhz, dmode, desc, prefLo] of [
@@ -155,12 +173,17 @@ for (const [label, mhz, dmode, desc, prefLo] of [
     applyDemodMode(dmode);
     el('demodHz').value = mhz.toFixed(4);
     if (audioEnabled) ensureAudio();
-    setCenter(offsetCenterMhz(mhz, prefLo ?? null));
+    setCenter(offsetCenterMhz(mhz, prefLo ?? null), true);
   };
   el('stations').append(b);
 }
 el('down').onclick = () => setCenter(num('hz') - num('increment'));
 el('up').onclick = () => setCenter(num('hz') + num('increment'));
+el('autoLo').onclick = () => {
+  const target = num('demodHz');
+  el('hz').value = offsetCenterMhz(target).toFixed(6);
+  start(Boolean(running), true);
+};
 for (const [label, a, b] of presets) {
   const button = document.createElement('button');
   button.textContent = label + ' ' + a + '–' + b;
@@ -396,7 +419,7 @@ function jumpToListen(mhz, bwHz) {
   el('demodHz').value = clampFreqMhz(mhz).toFixed(6);
   el('hz').value = offsetCenterMhz(mhz).toFixed(6);
   setAudioUi(true);
-  start(true);
+  start(true, true);
 }
 
 function updateAdvMeta() {
@@ -494,6 +517,9 @@ function message(m) {
         m.dwell_s.toFixed(1) +
         's)';
     } else {
+      if (!isBandMode() && Number.isFinite(m.hz)) {
+        el('hz').value = (m.hz / 1e6).toFixed(6);
+      }
       el('status').textContent =
         (m.clean ? 'クリーン掃引 · ' : '') +
         m.profile +
@@ -545,7 +571,7 @@ function message(m) {
   draw();
 }
 
-async function start(jumping = false) {
+async function start(jumping = false, autoLo = false) {
   const replacing = jumping === true || Boolean(running);
   stop();
   reset();
@@ -581,6 +607,7 @@ async function start(jumping = false) {
       sessionId = 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
       cmd.session = sessionId;
       cmd.demod = demodPayload();
+      if (autoLo) cmd.auto_lo = true;
       if (num('profile')) cmd.subspan = num('profile');
     }
     if (profile === 'stride' && !(swp && clean)) {

@@ -129,6 +129,7 @@ details.adv[open] summary::before{transform:rotate(90deg)}
   <div class="tune-row">
     <label>中心<input id="hz" type="number" inputmode="decimal" min="32.05" max="1255.5" step="any" value="81.0"></label>
     <div class="seg"><button id="down" aria-label="周波数を下げる">−</button><button id="up" aria-label="周波数を上げる">＋</button></div>
+    <button id="autoLo" title="復調周波数の周辺でBQR1高速プローブを行い妨害最小のInteger-N LOを自動選択">最適LO</button>
     <label>幅<input id="increment" class="short" type="number" inputmode="decimal" min=".001" step="any" value="1"></label>
   </div>
   <div class="presets" id="stations"></div>

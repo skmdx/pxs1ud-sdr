@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 """Offline tests for the ISDB overlay, its Siano frames and its ARC machine code."""
 import argparse
+from collections import deque
 from collections.abc import Callable
+from typing import Any
 import io
 import os
 import json
@@ -292,7 +294,8 @@ def verify_archives(work):
                                ("ISDB-IQ15", "raw16", 3), ("ISDB-IQ15", "raw19", 3),
                                ("ISDB-IQ16", "raw16", 3), ("ISDB-IQ16", "raw19", 3),
                                ("ISDB-IQ17", "raw16", 3), ("ISDB-IQ17", "raw19", 3),
-                               ("ISDB-IQ18", "raw16", 3), ("ISDB-IQ18", "raw19", 3)):
+                               ("ISDB-IQ18", "raw16", 3), ("ISDB-IQ18", "raw19", 3),
+                               ("ISDB-IQ19", "raw16", 3), ("ISDB-IQ19", "raw19", 3)):
         p = iq.profile_for_version(name, version.encode())
         decim = p.decim or 1
         limit = 1 << (p.bit_depth - 1)
@@ -314,7 +317,7 @@ def verify_archives(work):
                         rate_num=rate.numerator, rate_den=rate.denominator)
             if version == "ISDB-IQ11":
                 meta.update(effective_sysclk_hz=184000000, rate_num=36800000, rate_den=3)
-            elif version in ("ISDB-IQ12", "ISDB-IQ13", "ISDB-IQ14", "ISDB-IQ15", "ISDB-IQ16", "ISDB-IQ17", "ISDB-IQ18"):
+            elif version in ("ISDB-IQ12", "ISDB-IQ13", "ISDB-IQ14", "ISDB-IQ15", "ISDB-IQ16", "ISDB-IQ17", "ISDB-IQ18", "ISDB-IQ19"):
                 meta.update(effective_sysclk_hz=p.sysclk)
                 assert (rate.numerator, rate.denominator) == (48800000 if name == "raw16" else 58400000, 3)
             manifest = directory/"capture.json"
@@ -875,7 +878,76 @@ def verify_spectrum_analyzer(work):
         {"op": "sweep", "profile": "raw12", "start_hz": 115_000_000, "stop_hz": 123_000_000, "step_hz": 4_000_000, "banks": 32, "fft": 4096},
     )
     assert conns_sw == 1 and not any(e["event"] == "recover" for e in evs_sw) and evs_sw[-1]["event"] == "error"
-    print("native profiles, live switch, shared exclusion, sweep lock reporting, FIR, entropy UI, auto-recovery and spectral calibration passed")
+
+    # auto_lo runs short fixed-gain BQR1 probes on the open socket before continuous stream,
+    # switches away from strong interference, keeps clean initial LO via hysteresis, and exits cleanly if preempted.
+    rng_lo = np.random.default_rng(77)
+    probe_n = 32_768
+    t_pr = np.arange(probe_n, dtype=np.float64) / 12_000_000.0
+    def make_probe_wire(lo_hz, target_hz, jam_amp=0.0):
+        g_if = 10.0 ** (analyzer._if_gain_db(8, float(target_hz - lo_hz)) / 20.0)
+        sig = 0.015 * g_if * (rng_lo.standard_normal(probe_n) + 1j * rng_lo.standard_normal(probe_n))
+        sig += 0.12 * g_if * np.exp(2j * np.pi * (target_hz - lo_hz) * t_pr)
+        if jam_amp > 0.0:
+            for df_j in (-8_000.0, -3_000.0, 2_700.0, 9_500.0):
+                sig += jam_amp * g_if * np.exp(2j * np.pi * (target_hz - lo_hz + df_j) * t_pr)
+        iq_i8 = np.clip(np.round(np.column_stack([sig.real, sig.imag]) * 127.0), -127, 127).astype("i1")
+        return rotated_pairs(iq_i8)
+
+    class ProbeSock:
+        def __init__(self, target_hz, jammed_los, preempt_on=None):
+            self.target_hz = target_hz
+            self.jammed_los = set(jammed_los)
+            self.preempt_on = preempt_on
+            self.sent = []
+            self.queue: deque[dict[str, Any]] = deque([{"event": "ready"}])
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def makefile(self, _mode):
+            return self
+        def sendall(self, data):
+            cmd = json.loads(data.decode())
+            self.sent.append(cmd)
+            if self.preempt_on is not None and len(self.sent) == self.preempt_on:
+                self.queue.append({"event": "error", "cause": "preempted", "reason": "taken over"})
+                return
+            lo_hz = int(cmd["hz"])
+            hdr = wire.Plan.parse(cmd).header(lo_hz)
+            self.queue.append(hdr)
+            if cmd.get("fast_tune"):
+                jam = 0.25 if lo_hz in self.jammed_los else 0.0
+                self.queue.append({"event": "data", "data": make_probe_wire(lo_hz, self.target_hz, jam)})
+            else:
+                self.queue.append({"event": "data", "data": iq_chunk})
+            self.queue.append({"event": "end"})
+
+    def run_auto_lo(target_hz, init_lo, jammed_los, preempt_on=None):
+        sock_obj = ProbeSock(target_hz, jammed_los, preempt_on=preempt_on)
+        with (
+            patch.object(wire, "connect", return_value=sock_obj),
+            patch.object(wire, "record", side_effect=lambda r: r.queue.popleft() if r.queue else None),
+        ):
+            evs = list(analyzer.measure("dummy:1235", {
+                "op": "stream", "profile": "raw12", "hz": init_lo, "fft": 4096,
+                "auto_lo": True, "demod": {"enabled": True, "mode": "am", "freq_hz": target_hz},
+            }))
+        return evs, sock_obj.sent
+
+    # Jammed collision initial LO (119.25 MHz) + jammed 117.0 MHz -> picks clean non-collision LO and streams with AGC.
+    evs_sw_lo, sent_sw = run_auto_lo(118_100_000, 119_250_000, {119_250_000, 117_000_000})
+    assert len(sent_sw) == 5 and all(c.get("fast_tune") is True and c.get("pga") == 50 for c in sent_sw[:4]), sent_sw
+    assert sent_sw[-1].get("fast_tune") is None and sent_sw[-1]["hz"] not in {119_250_000, 117_000_000}, sent_sw[-1]
+    assert any(e["event"] == "start" and e["hz"] == sent_sw[-1]["hz"] for e in evs_sw_lo)
+    # Clean initial LO (133.5 MHz for 128.6 MHz ATIS) -> hysteresis retains 133.5 MHz.
+    _, sent_keep = run_auto_lo(128_600_000, 133_500_000, set())
+    assert sent_keep[-1]["hz"] == 133_500_000, sent_keep
+    # Preemption during BQR1 probe exits immediately without starting continuous stream.
+    evs_pre, sent_pre = run_auto_lo(118_100_000, 119_250_000, set(), preempt_on=2)
+    assert len(sent_pre) == 2 and evs_pre[-1].get("cause") == "preempted", (sent_pre, evs_pre)
+
+    print("native profiles, live switch, shared exclusion, sweep lock reporting, FIR, entropy UI, auto-recovery, auto-LO and spectral calibration passed")
 
 
 def verify_scanner():
@@ -1264,6 +1336,60 @@ def verify_demodulator():
     sync_n = demod._SyncAM(6_000.0)
     au_n, _ = sync_n.process(z48_n)
     assert not sync_n._afc_locked and np.all(np.isfinite(au_n))
+
+    # 3c. Adaptive asymmetric sideband Sync-AM suppresses USB-only, LSB-only, and split-band interference
+    # cleanly (>4.5 dB over symmetric DSB) without degrading clean DSB AM (<0.5 dB difference).
+    t48_sb = np.arange(int(0.8 * demod.AUDIO_RATE), dtype=np.float64) / demod.AUDIO_RATE
+    speech_sb = 0.35 * np.sin(2.0 * np.pi * 1_000.0 * t48_sb) + 0.35 * np.sin(2.0 * np.pi * 2_200.0 * t48_sb)
+    am_sb = (1.0 + speech_sb).astype(np.complex128)
+    w_awgn = 0.02 * (rng_am.standard_normal(len(t48_sb)) + 1j * rng_am.standard_normal(len(t48_sb)))
+    def _sb_snr(au):
+        x = au[len(au) // 2 :].astype(np.float64)
+        sp = np.abs(np.fft.rfft((x - x.mean()) * np.hanning(len(x)))) ** 2
+        fr = np.fft.rfftfreq(len(x), 1.0 / demod.AUDIO_RATE)
+        ms = ((np.abs(fr - 1_000.0) <= 35.0) | (np.abs(fr - 2_200.0) <= 35.0))
+        mn = (fr >= 500.0) & (fr <= 2_700.0) & (~ms)
+        return 10.0 * np.log10(max(float(sp[ms].sum()), 1e-24) / max(float(sp[mn].sum()), 1e-24))
+    def _run_sync_vs_dsb(z_in):
+        s_ad = demod._SyncAM(6_000.0)
+        au_ad = np.concatenate([s_ad.process(ch)[0] for ch in np.array_split(z_in.astype(np.complex64), 16)])
+        vf_dsb = demod._FIRState(demod._fir_bandpass(300.0, 3_000.0, demod.AUDIO_RATE, 129), np.float32)
+        au_dsb = vf_dsb.apply(z_in.real.astype(np.float32))
+        return _sb_snr(au_ad), _sb_snr(au_dsb)
+    # Clean DSB AM parity check.
+    snr_clean_ad, snr_clean_dsb = _run_sync_vs_dsb(am_sb + w_awgn)
+    assert snr_clean_ad > snr_clean_dsb - 0.5, (snr_clean_ad, snr_clean_dsb)
+    # USB-only, LSB-only, and split-band interference (1 kHz LSB + 2.2 kHz USB).
+    j_usb = sum(0.25 * np.exp(2j * np.pi * f * t48_sb) for f in (950.0, 1_450.0, 2_150.0, 2_600.0))
+    j_lsb = sum(0.25 * np.exp(-2j * np.pi * f * t48_sb) for f in (950.0, 1_450.0, 2_150.0, 2_600.0))
+    j_split = 0.30 * np.exp(-2j * np.pi * 900.0 * t48_sb) + 0.30 * np.exp(2j * np.pi * 2_450.0 * t48_sb)
+    for label, jam in (("usb", j_usb), ("lsb", j_lsb), ("split", j_split)):
+        snr_ad, snr_dsb = _run_sync_vs_dsb(am_sb + w_awgn + jam)
+        assert snr_ad > snr_dsb + 4.5, (label, snr_ad, snr_dsb)
+
+    # 3d. Collision-aware Integer-N LO candidate generation and IF-compensated capture scoring.
+    cands_twr = analyzer._probe_lo_candidates(118_100_000, 119_250_000, "raw12", 12_000_000.0, mode="am")
+    assert cands_twr[0] == 119_250_000 and len(cands_twr) == 4, cands_twr
+    assert all(not analyzer._sel8_harmonic_collision(c) and analyzer._bqr1_zone(c) == 1 for c in cands_twr[1:]), cands_twr
+    assert 117_000_000 in cands_twr and 122_250_000 in cands_twr, cands_twr
+    cands_60 = analyzer._probe_lo_candidates(60_000_000, 60_000_000, "raw12", 12_000_000.0, mode="am")
+    assert all(not analyzer._sel8_harmonic_collision(c) and analyzer._bqr1_zone(c) == 0 for c in cands_60[1:]), cands_60
+    # IF-rolloff compensation: flat noise attenuated by measured IF_RESPONSE at 4.9 MHz must score same as at 1.1 MHz.
+    n_sc = 32_768
+    z_flat = (0.02 * (rng_am.standard_normal(n_sc) + 1j * rng_am.standard_normal(n_sc))).astype(np.complex64)
+    g_edge = 10.0 ** (analyzer._if_gain_db(8, 4_900_000.0) / 20.0)
+    g_mid = 10.0 ** (analyzer._if_gain_db(8, 1_100_000.0) / 20.0)
+    sc_mid, _ = analyzer._score_lo_capture(z_flat * g_mid, 12_000_000.0, 117_000_000, 118_100_000, 8, mode="am")
+    sc_edge, _ = analyzer._score_lo_capture(z_flat * g_edge, 12_000_000.0, 113_200_000, 118_100_000, 8, mode="am")
+    assert abs(sc_mid - sc_edge) < 1.5, (sc_mid, sc_edge)
+    # Real carrier inside +-1.8 kHz must not inflate the score, while +-3 kHz / +-8 kHz spurs must.
+    t_sc = np.arange(n_sc, dtype=np.float64) / 12_000_000.0
+    z_car = (z_flat + 0.30 * np.exp(2j * np.pi * 1_100_000.0 * t_sc)).astype(np.complex64)
+    z_jam = (z_flat + 0.15 * np.exp(2j * np.pi * 1_103_000.0 * t_sc) + 0.15 * np.exp(2j * np.pi * 1_108_000.0 * t_sc)).astype(np.complex64)
+    sc_base, _ = analyzer._score_lo_capture(z_flat, 12_000_000.0, 117_000_000, 118_100_000, 8, mode="am")
+    sc_car, _ = analyzer._score_lo_capture(z_car, 12_000_000.0, 117_000_000, 118_100_000, 8, mode="am")
+    sc_jam, _ = analyzer._score_lo_capture(z_jam, 12_000_000.0, 117_000_000, 118_100_000, 8, mode="am")
+    assert abs(sc_car - sc_base) < 1.5 and sc_jam > sc_base + 12.0, (sc_base, sc_car, sc_jam)
 
     # 4. USB vs LSB sideband selectivity (+1.2 kHz vs -1.2 kHz).
     z_usb = (0.1 * np.exp(2j * np.pi * 1_200.0 * t)).astype(np.complex64)
@@ -1795,10 +1921,10 @@ def firmware(language, image, syms):
         assert (r40 >> 8) & 1 == 0 and (r40 >> 7) & 1 == 0 and (r40 >> 6) & 1 == 1, (band, hex(r40))
         if band < 3:
             assert (r40 >> 9) & 0x3f == 0x3f, (band, hex(r40))
-            assert r40 & 1 == 1 and (r04 >> 7) & 1 == 0, (band, hex(r40), hex(r04))
+            assert r40 & 1 == 1 and (r40 >> 1) & 1 == 1 and (r04 >> 7) & 1 == 0, (band, hex(r40), hex(r04))
         else:
             assert (r40 >> 9) & 0x3f == 0x17, (band, hex(r40))
-            assert r40 & 1 == 0 and (r04 >> 7) & 1 == 1, (band, hex(r40), hex(r04))
+            assert r40 & 1 == 0 and (r40 >> 1) & 1 == 0 and (r04 >> 7) & 1 == 1, (band, hex(r40), hex(r04))
     for active in (0,1,2):
         for stock in (0,1,2):
             m.word(state,active)

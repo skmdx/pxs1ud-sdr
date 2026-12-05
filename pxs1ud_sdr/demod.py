@@ -145,12 +145,13 @@ class _LinearResampler:
 
 
 class _SyncAM:
-    """Carrier-tracking synchronous AM demodulator at 48 kHz.
+    """Carrier-tracking synchronous AM demodulator with adaptive USB/LSB combining at 48 kHz.
 
     Estimates carrier frequency offset (up to +-2.5 kHz) via a decimated 12 kHz
     sliding FFT, shifts the carrier onto DC before the +-bw/2 channel filter,
-    and performs coherent in-phase detection using a narrow (~18 Hz) carrier
-    phase tracker followed by a 300..min(bw/2, 4500) Hz voice bandpass.
+    tracks carrier phase (~18 Hz), and combines USB and conjugated LSB per audio
+    frequency bin via causal minimum-variance weighting in a 50%-overlap sqrt-Hann
+    WOLA bank spanning 300..min(max(bw/2, 1500), 4500) Hz.
     """
 
     AFC_DECIM = 4  # 48 kHz -> 12 kHz (aliases stay outside +-2.5 kHz)
@@ -159,21 +160,38 @@ class _SyncAM:
     AFC_MAX_HZ = 2_500.0
     CAR_DECIM = 16  # 48 kHz -> 3 kHz carrier phase LPF
     CAR_FC_HZ = 18.0
+    SB_NFFT = 1024  # 21.33 ms WOLA frame (46.875 Hz/bin)
+    SB_HOP = 512  # 10.67 ms hop (50% sqrt-Hann exact COLA)
+    SB_EMA_ALPHA = 0.15
 
     def __init__(self, bw_hz):
         self.bw_hz = float(bw_hz)
         self._bb_fir = _FIRState(_fir_lowpass(min(0.5 * self.bw_hz, 18_000.0), AUDIO_RATE, 129), np.complex64)
-        hi_voice = min(max(0.5 * self.bw_hz, 1_500.0), 4_500.0)
-        self._voice_fir = _FIRState(_fir_bandpass(300.0, hi_voice, AUDIO_RATE, 129), np.float32)
         self._freqs = np.fft.fftfreq(self.AFC_FFT, 1.0 / self.AFC_FS)
         self._valid = np.abs(self._freqs) <= self.AFC_MAX_HZ
         self._win = np.hanning(self.AFC_FFT).astype(np.float32)
         self._car_alpha = float(1.0 - math.exp(-2.0 * math.pi * self.CAR_FC_HZ / (AUDIO_RATE / self.CAR_DECIM)))
+        k = np.arange(self.SB_NFFT, dtype=np.float64)
+        self._sb_win = np.sqrt(0.5 * (1.0 - np.cos(2.0 * math.pi * k / self.SB_NFFT))).astype(np.float32)
+        hi_voice = min(max(0.5 * self.bw_hz, 1_500.0), 4_500.0)
+        lo_voice = 300.0
+        sb_freqs = np.fft.rfftfreq(self.SB_NFFT, 1.0 / AUDIO_RATE)
+        mask = np.zeros(len(sb_freqs), dtype=np.float32)
+        for i, f in enumerate(sb_freqs):
+            if lo_voice <= f <= hi_voice:
+                mask[i] = 1.0
+            elif lo_voice - 100.0 < f < lo_voice:
+                mask[i] = 0.5 * (1.0 - math.cos(math.pi * (f - (lo_voice - 100.0)) / 100.0))
+            elif hi_voice < f < hi_voice + 150.0:
+                mask[i] = 0.5 * (1.0 + math.cos(math.pi * (f - hi_voice) / 150.0))
+        self._sb_active = np.where(mask > 0.0)[0]
+        self._sb_neg_active = self.SB_NFFT - self._sb_active
+        self._sb_mask = mask[self._sb_active]
+        self._sb_spec = np.zeros(self.SB_NFFT // 2 + 1, dtype=np.complex64)
         self.reset()
 
     def reset(self):
         self._bb_fir.tail.fill(0)
-        self._voice_fir.tail.fill(0)
         self._afc_rem = np.empty(0, dtype=np.complex64)
         self._afc_ring = np.zeros(self.AFC_FFT, dtype=np.complex64)
         self._afc_filled = 0
@@ -182,6 +200,14 @@ class _SyncAM:
         self._afc_locked = False
         self._nco_phase = 0.0
         self._car = 0.0j
+        self._ola_prev = np.zeros(self.SB_HOP, dtype=np.complex64)
+        self._ola_rem = np.empty(0, dtype=np.complex64)
+        self._ola_tail = np.zeros(self.SB_HOP, dtype=np.float32)
+        n_act = len(self._sb_active)
+        self._sb_pu = np.zeros(n_act, dtype=np.float32)
+        self._sb_pl = np.zeros(n_act, dtype=np.float32)
+        self._sb_cul = np.zeros(n_act, dtype=np.float32)
+        self._sb_init = False
 
     def _update_afc(self, y48_sub):
         x = np.concatenate((self._afc_rem, y48_sub)) if len(self._afc_rem) else y48_sub
@@ -226,13 +252,14 @@ class _SyncAM:
             self._afc_hz = f_est
             self._afc_locked = True
             self._car = 0.0j
+            self._sb_init = False
         else:
             self._afc_hz += 0.25 * (f_est - self._afc_hz)
 
-    def _coherent_detect(self, yf):
+    def _phase_align(self, yf):
         n = len(yf)
         if n == 0:
-            return np.empty(0, dtype=np.float32)
+            return np.empty(0, dtype=np.complex64)
         d = self.CAR_DECIM
         a = self._car_alpha
         c = self._car
@@ -263,7 +290,60 @@ class _SyncAM:
         c_full = c_arr[i0] * (1.0 - frac) + c_arr[i0 + 1] * frac
         mag = np.abs(c_full)
         unit = np.where(mag > 1e-12, c_full / np.maximum(mag, 1e-12), np.complex64(1.0 + 0j))
-        return np.real(yf * np.conj(unit)).astype(np.float32)
+        return (yf * np.conj(unit)).astype(np.complex64, copy=False)
+
+    def _combine_sidebands(self, z_lock):
+        if len(z_lock) == 0:
+            return np.empty(0, dtype=np.float32)
+        x = np.concatenate((self._ola_rem, z_lock)) if len(self._ola_rem) else z_lock
+        n_hops = len(x) // self.SB_HOP
+        self._ola_rem = x[n_hops * self.SB_HOP :].copy()
+        if n_hops == 0:
+            return np.empty(0, dtype=np.float32)
+        outs = []
+        act = self._sb_active
+        neg_act = self._sb_neg_active
+        vm = self._sb_mask
+        a = self.SB_EMA_ALPHA
+        out_spec = self._sb_spec
+        for h in range(n_hops):
+            cur = x[h * self.SB_HOP : (h + 1) * self.SB_HOP]
+            frame = np.concatenate((self._ola_prev, cur))
+            self._ola_prev = cur.copy()
+            Z = np.fft.fft(frame * self._sb_win)
+            U = Z[act]
+            L = np.conj(Z[neg_act])
+            if self._afc_locked:
+                ur, ui = np.real(U), np.imag(U)
+                lr, li = np.real(L), np.imag(L)
+                pu = (ur * ur + ui * ui).astype(np.float32)
+                pl = (lr * lr + li * li).astype(np.float32)
+                cul = (ur * lr + ui * li).astype(np.float32)
+                if not self._sb_init:
+                    self._sb_pu[:] = pu
+                    self._sb_pl[:] = pl
+                    self._sb_cul[:] = cul
+                    self._sb_init = True
+                else:
+                    self._sb_pu += a * (pu - self._sb_pu)
+                    self._sb_pl += a * (pl - self._sb_pl)
+                    self._sb_cul += a * (cul - self._sb_cul)
+                # Common AM modulation produces positive USB/LSB cross-power; excess power
+                # on either sideband estimates asymmetric interference for inverse-variance weighting.
+                s_hat = np.maximum(0.0, self._sb_cul)
+                eps = 1e-18 + 1e-6 * np.maximum(self._sb_pu, self._sb_pl)
+                nu = np.maximum(eps, self._sb_pu - s_hat)
+                nl = np.maximum(eps, self._sb_pl - s_hat)
+                Y = ((nl * U + nu * L) / (nu + nl)) * vm
+            else:
+                self._sb_init = False
+                Y = (0.5 * (U + L)) * vm
+            out_spec.fill(0)
+            out_spec[act] = Y
+            y_frame = np.fft.irfft(out_spec, n=self.SB_NFFT).astype(np.float32) * self._sb_win
+            outs.append(self._ola_tail + y_frame[: self.SB_HOP])
+            self._ola_tail = y_frame[self.SB_HOP :].copy()
+        return outs[0] if len(outs) == 1 else np.concatenate(outs)
 
     def process(self, y48):
         if len(y48) == 0:
@@ -283,8 +363,10 @@ class _SyncAM:
             yf = self._bb_fir.apply(seg * nco)
             pwr_sum += float(np.sum(np.abs(yf) ** 2))
             pwr_n += len(yf)
-            outs.append(self._voice_fir.apply(self._coherent_detect(yf)))
-        au = outs[0] if len(outs) == 1 else np.concatenate(outs)
+            au_seg = self._combine_sidebands(self._phase_align(yf))
+            if len(au_seg):
+                outs.append(au_seg)
+        au = np.empty(0, dtype=np.float32) if not outs else (outs[0] if len(outs) == 1 else np.concatenate(outs))
         return au, float(10.0 * np.log10(pwr_sum / max(pwr_n, 1) + 1e-24))
 
 
