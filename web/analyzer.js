@@ -2,7 +2,8 @@
 'use strict';
 const el = (id) => document.getElementById(id),
   num = (id) => Number(el(id).value);
-const DEFAULT_BW_KHZ = { wfm: 180, nfm: 12, am: 10, usb: 2.7, lsb: 2.7 };
+const DEFAULT_BW_KHZ = { wfm: 180, nfm: 12, am: 6, usb: 2.7, lsb: 2.7 };
+const PROFILE_SPAN_MHZ = { raw12: 12, raw14: 14.8, raw16: 16.27, raw19: 19.47, full12: 12, fir4: 6 };
 let appMode = 'live',
   running = null,
   sessionId = null,
@@ -46,12 +47,70 @@ function clampFreqMhz(mhz) {
   return Math.min(Number(el('hz').max), Math.max(Number(el('hz').min), mhz));
 }
 
-function offsetCenterMhz(targetMhz) {
-  // Keep the demodulated signal away from the DC spike, including at the upper tuning limit.
+function activeSpanMhz() {
   const prof = el('profile').value;
-  const off = prof === 'fir4' || num('profile') ? 0.35 : 1.0;
+  const sub = Number(prof);
+  if (sub > 0) return sub / 1e6;
+  if (prof === 'stride') return 12 / Math.max(1, num('decim') || 2);
+  return PROFILE_SPAN_MHZ[prof] || 12;
+}
+
+function integerNGridMhz(mhz) {
+  if (mhz < 84) return 0.375; // Band 0: 12 MHz XTAL / 32
+  if (mhz < 150) return 0.75; // Band 1: 12 MHz XTAL / 16
+  if (mhz < 356) return 1.5; // Band 2: 12 MHz XTAL / 8
+  return 3.0; // Band 3: 12 MHz XTAL / 4
+}
+
+function offsetCenterMhz(targetMhz, preferredLoMhz = null) {
+  // Keep the demodulated signal away from the DC spike and snap to the SMS2270 Integer-N
+  // PLL grid (SD=0) when an in-passband grid point exists to avoid fractional-N phase noise.
+  const span = activeSpanMhz();
+  const minMhz = Number(el('hz').min);
+  const maxMhz = Number(el('hz').max);
+  if (
+    preferredLoMhz !== null &&
+    preferredLoMhz >= minMhz &&
+    preferredLoMhz <= maxMhz &&
+    Math.abs(preferredLoMhz - targetMhz) >= 0.15 &&
+    Math.abs(preferredLoMhz - targetMhz) <= 0.43 * span
+  ) {
+    return preferredLoMhz;
+  }
+  const narrow = el('profile').value === 'fir4' || Boolean(num('profile'));
+  const off = narrow ? Math.min(0.35, 0.32 * span) : 1.0;
+  const minOff = Math.min(0.15, 0.15 * span);
+  const maxOff = 0.42 * span;
+  const desired = targetMhz + off;
+  const grid = integerNGridMhz(desired);
+  const k0 = Math.round(desired / grid);
+  let best = null;
+  let bestDist = Infinity;
+  for (let dk = -2; dk <= 2; dk++) {
+    const cand = (k0 + dk) * grid;
+    const d = Math.abs(cand - targetMhz);
+    if (cand < minMhz || cand > maxMhz || d < minOff || d > maxOff) continue;
+    if (integerNGridMhz(cand) !== grid) continue;
+    const dist = Math.abs(cand - desired);
+    if (dist < bestDist) {
+      best = cand;
+      bestDist = dist;
+    }
+  }
+  if (best !== null) return best;
+  const gBelow = integerNGridMhz(targetMhz - off);
+  const candB = Math.floor((targetMhz - minOff) / gBelow) * gBelow;
+  if (
+    candB >= minMhz &&
+    candB <= maxMhz &&
+    integerNGridMhz(candB) === gBelow &&
+    Math.abs(candB - targetMhz) >= minOff &&
+    Math.abs(candB - targetMhz) <= maxOff
+  ) {
+    return candB;
+  }
   let lo = clampFreqMhz(targetMhz + off);
-  if (Math.abs(lo - targetMhz) < 0.1) lo = clampFreqMhz(targetMhz - off);
+  if (Math.abs(lo - targetMhz) < minOff) lo = clampFreqMhz(targetMhz - off);
   return lo;
 }
 
@@ -72,10 +131,10 @@ function setCenter(mhz) {
   if (running) start();
 }
 
-for (const [label, mhz, dmode, desc] of [
+for (const [label, mhz, dmode, desc, prefLo] of [
   ['FM802', 80.2, 'wfm', 'FM802'],
   ['NHK-FM', 88.1, 'wfm', 'NHK-FM 大阪'],
-  ['伊丹 ATIS', 128.6, 'am', '伊丹空港 ATIS'],
+  ['伊丹 ATIS', 128.6, 'am', '伊丹空港 ATIS (高調波回避 LO 133.5 MHz)', 133.5],
   ['関空 ATIS', 127.85, 'am', '関西空港 ATIS'],
   ['伊丹 TWR', 118.1, 'am', '大阪(伊丹)タワー'],
   ['関空 TWR', 118.2, 'am', '関西タワー'],
@@ -96,7 +155,7 @@ for (const [label, mhz, dmode, desc] of [
     applyDemodMode(dmode);
     el('demodHz').value = mhz.toFixed(4);
     if (audioEnabled) ensureAudio();
-    setCenter(offsetCenterMhz(mhz));
+    setCenter(offsetCenterMhz(mhz, prefLo ?? null));
   };
   el('stations').append(b);
 }

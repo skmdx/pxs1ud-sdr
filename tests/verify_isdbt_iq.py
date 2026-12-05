@@ -1203,13 +1203,14 @@ def verify_demodulator():
     pcm, lvl, opened = d.process(z)
     assert opened and lvl > -30.0 and tone_snr_db(pcm, 1_000.0) > 30.0
 
-    # 3. AM (1 kHz tone, 70% mod depth @ 2.4 Msps) + squelch gate check.
+    # 3. AM (synchronous carrier-tracking, default 6 kHz BW, 1 kHz tone @ 2.4 Msps) + squelch gate check.
     fs_in = 2_400_000.0
     n = int(0.12 * fs_in)
     t = np.arange(n, dtype=np.float64) / fs_in
     env = 0.1 * (1.0 + 0.7 * np.sin(2.0 * np.pi * 1_000.0 * t))
     z = (env * np.exp(2j * np.pi * (-500_000.0) * t)).astype(np.complex64)
     cfg = demod.DemodConfig.parse(dict(enabled=True, mode="am", freq_hz=128_500_000, squelch_db=-80.0))
+    assert cfg.bw_hz == 6_000, cfg
     d = demod.Demodulator(fs_in, 129_000_000, cfg)
     pcm, lvl, opened = d.process(z)
     assert opened and tone_snr_db(pcm, 1_000.0) > 30.0
@@ -1217,6 +1218,52 @@ def verify_demodulator():
     d.reconfigure(demod.DemodConfig.parse(dict(enabled=True, mode="am", freq_hz=128_500_000, squelch_db=lvl + 10.0)))
     pcm_muted, _, opened2 = d.process(z)
     assert not opened2 and np.max(np.abs(np.frombuffer(pcm_muted, "<i2")[1024:])) == 0
+
+    # 3b. Synchronous AM AFC tracks +-2.5 kHz crystal offsets across streaming chunks,
+    # rejects strong out-of-band adjacent carriers, beats envelope AM in weak AWGN, and resets on retune.
+    n_am = int(0.25 * fs_in)
+    t_am = np.arange(n_am, dtype=np.float64) / fs_in
+    for f_err in (800.0, -1_500.0):
+        env_off = 0.1 * (1.0 + 0.6 * np.sin(2.0 * np.pi * 1_000.0 * t_am))
+        z_off = (
+            env_off * np.exp(2j * np.pi * (-500_000.0 + f_err) * t_am)
+            + 0.4 * np.exp(2j * np.pi * (-500_000.0 + 4_500.0) * t_am)
+        ).astype(np.complex64)
+        d_off = demod.Demodulator(fs_in, 129_000_000, demod.DemodConfig.parse(dict(enabled=True, mode="am", freq_hz=128_500_000)))
+        pcm_off = b"".join(d_off.process(chunk)[0] for chunk in np.array_split(z_off, 25))
+        assert d_off._am_sync is not None
+        assert abs(d_off._am_sync._afc_hz - f_err) < 8.0, (f_err, d_off._am_sync._afc_hz)
+        assert tone_snr_db(pcm_off, 1_000.0) > 35.0, (f_err, tone_snr_db(pcm_off, 1_000.0))
+    # Retuning freq_hz resets AFC state cleanly.
+    d_off.reconfigure(demod.DemodConfig.parse(dict(enabled=True, mode="am", freq_hz=128_600_000)))
+    assert d_off._am_sync is not None
+    assert d_off._am_sync._afc_hz == 0.0 and not d_off._am_sync._afc_locked
+    # Weak AWGN at +800 Hz carrier offset (2.5 kHz voice consonant tone, C/N0 = 36 dB-Hz):
+    # carrier-centered Sync AM must beat uncentered 6 kHz envelope AM cleanly and stay finite on pure noise.
+    rng_am = np.random.default_rng(12345)
+    t48 = np.arange(int(0.5 * demod.AUDIO_RATE), dtype=np.float64) / demod.AUDIO_RATE
+    sigma_w = float(np.sqrt((10.0 ** (-36.0 / 10.0)) * demod.AUDIO_RATE / 2.0))
+    sig_w = (1.0 + 0.5 * np.sin(2.0 * np.pi * 2_500.0 * t48)) * np.exp(2j * np.pi * 800.0 * t48)
+    z48_w = (sig_w + sigma_w * (rng_am.standard_normal(len(t48)) + 1j * rng_am.standard_normal(len(t48)))).astype(np.complex64)
+    sync_w = demod._SyncAM(6_000.0)
+    au_sync, _ = sync_w.process(z48_w)
+    bb_env = demod._FIRState(demod._fir_lowpass(3_000.0, demod.AUDIO_RATE, 129), np.complex64)
+    vf_env = demod._FIRState(demod._fir_bandpass(300.0, 3_000.0, demod.AUDIO_RATE, 129), np.float32)
+    au_env = vf_env.apply(np.abs(bb_env.apply(z48_w)).astype(np.float32))
+    def _wb_snr(au, ft):
+        x = au[len(au) // 3 :].astype(np.float64)
+        sp = np.abs(np.fft.rfft((x - x.mean()) * np.hanning(len(x)))) ** 2
+        fr = np.fft.rfftfreq(len(x), 1.0 / demod.AUDIO_RATE)
+        ps = float(sp[(fr >= ft - 30) & (fr <= ft + 30)].sum())
+        pn = float(sp[(fr >= 100) & (fr <= 5000) & (np.abs(fr - ft) > 50)].sum())
+        return 10.0 * np.log10(max(ps, 1e-24) / max(pn, 1e-24))
+    snr_sync_w, snr_env_w = _wb_snr(au_sync, 2_500.0), _wb_snr(au_env, 2_500.0)
+    assert abs(sync_w._afc_hz - 800.0) < 10.0 and snr_sync_w > snr_env_w + 2.0, (snr_sync_w, snr_env_w, sync_w._afc_hz)
+    # Pure noise must not false-lock or emit non-finite samples.
+    z48_n = (0.1 * (rng_am.standard_normal(demod.AUDIO_RATE // 2) + 1j * rng_am.standard_normal(demod.AUDIO_RATE // 2))).astype(np.complex64)
+    sync_n = demod._SyncAM(6_000.0)
+    au_n, _ = sync_n.process(z48_n)
+    assert not sync_n._afc_locked and np.all(np.isfinite(au_n))
 
     # 4. USB vs LSB sideband selectivity (+1.2 kHz vs -1.2 kHz).
     z_usb = (0.1 * np.exp(2j * np.pi * 1_200.0 * t)).astype(np.complex64)
