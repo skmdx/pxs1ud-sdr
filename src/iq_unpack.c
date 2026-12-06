@@ -4,6 +4,9 @@
 #include <assert.h>
 #include <math.h>
 #include <string.h>
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 typedef uint8_t byte;
 
 static void write_lanes(byte *out, uint32_t word)
@@ -75,6 +78,65 @@ void iq_decimator_init(struct decimator *s, unsigned factor)
     for (unsigned k = 0; k <= n; ++k)
         total += (s->taps[k] = (int16_t)lround(32768 * coeff[k] / sum));
     s->taps[n/2] += 32768 - total;
+    while (!s->taps[s->first_tap]) ++s->first_tap;
+    s->last_tap = n;
+    while (!s->taps[s->last_tap]) --s->last_tap;
+}
+
+#ifdef __AVX2__
+typedef __m256i fir_vec;
+#define fir_madd _mm256_madd_epi16
+#define fir_add  _mm256_add_epi32
+#elif defined(__SSE2__)
+typedef __m128i fir_vec;
+#define fir_madd _mm_madd_epi16
+#define fir_add  _mm_add_epi32
+#endif
+
+#ifdef __SSE2__
+static inline fir_vec fir_load(const int16_t *p)
+{
+    fir_vec v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline int32_t fir_sum(fir_vec v)
+{
+#ifdef __AVX2__
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+#else
+    __m128i s = v;
+#endif
+    s = _mm_add_epi32(s, _mm_srli_si128(s, 8));
+    return _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_srli_si128(s, 4)));
+}
+#endif
+
+/* Inputs are in [-2048, 2047] or [-128, 127]. For factors 2..6 the Q15
+ * taps have L1 norm <= 68156. Every partial sum fits in int32_t, so
+ * grouping adjacent products gives the same integer result as the scalar FIR. */
+static inline void fir_iq(const struct decimator *s, unsigned p, int32_t *ai, int32_t *aq)
+{
+    const int16_t *in_i = s->in_i + p, *in_q = s->in_q + p;
+#ifdef __SSE2__
+    fir_vec vi = {0}, vq = {0};
+    for (size_t k = s->first_tap; k <= s->last_tap; k += sizeof(fir_vec)/sizeof(int16_t)) {
+        fir_vec t = fir_load(s->taps + k);
+        vi = fir_add(vi, fir_madd(t, fir_load(in_i + k)));
+        vq = fir_add(vq, fir_madd(t, fir_load(in_q + k)));
+    }
+    *ai = fir_sum(vi);
+    *aq = fir_sum(vq);
+#else
+    int32_t i = 0, q = 0;
+    for (unsigned k = s->first_tap; k <= s->last_tap; ++k) {
+        i += in_i[k] * s->taps[k];
+        q += in_q[k] * s->taps[k];
+    }
+    *ai = i;
+    *aq = q;
+#endif
 }
 
 static byte rounded_u8(int acc)
@@ -126,13 +188,8 @@ static size_t decimate(struct decimator *s, const byte *restrict in, void *out,
         }
         unsigned p = s->phase;
         for (; p < count; p += s->factor) {
-            /* For factors 2..6, sum(abs(taps)) <= 68156 after Q15 rounding.
-             * Each accumulator and partial sum is bounded by 2048 * 68156. */
-            int32_t ai = 0, aq = 0;
-            for (unsigned k = 0; k <= h; ++k) {
-                ai += s->in_i[p+k] * s->taps[k];
-                aq += s->in_q[p+k] * s->taps[k];
-            }
+            int32_t ai, aq;
+            fir_iq(s, p, &ai, &aq);
             if (format == CF32) {
                 f32[written++] = ai*(scale/32768);
                 f32[written++] = aq*(scale/32768);

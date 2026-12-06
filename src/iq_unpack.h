@@ -14,11 +14,13 @@ extern "C" {
 void unpack_xor24(const uint8_t *input, uint8_t *output, size_t size);
 void unpack_paired(const uint8_t *input, uint8_t *output, size_t size, int format);
 
-enum { MAX_FACTOR = 6, FIR_HISTORY = 56 * MAX_FACTOR, IQ_BLOCK = 1024 };
+enum { MAX_FACTOR = 6, FIR_HISTORY = 56 * MAX_FACTOR, IQ_BLOCK = 1024, FIR_PAD = 15 };
 struct decimator {
     unsigned factor, history, phase;
-    int16_t taps[FIR_HISTORY + 1];
-    int16_t in_i[FIR_HISTORY + IQ_BLOCK], in_q[FIR_HISTORY + IQ_BLOCK];
+    unsigned first_tap, last_tap;
+    /* A final unaligned load of 16 lanes can extend past the filter window. */
+    int16_t taps[FIR_HISTORY + 1 + FIR_PAD];
+    int16_t in_i[FIR_HISTORY + IQ_BLOCK + FIR_PAD], in_q[FIR_HISTORY + IQ_BLOCK + FIR_PAD];
 };
 size_t iq_decimator_size(void);
 void iq_decimator_init(struct decimator *s, unsigned factor);

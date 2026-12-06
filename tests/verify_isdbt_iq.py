@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 """Offline tests for the ISDB overlay, its Siano frames and its ARC machine code."""
 import argparse
+import ctypes
 from collections import deque
 from collections.abc import Callable
 from typing import Any
@@ -380,28 +381,67 @@ def verify_archives(work):
                     raise AssertionError("accepted wrong version's wire format")
 
 
+def verify_fir_outputs(samples, factor, taps):
+    wide = samples.dtype.itemsize == 2
+    full_scale = 2048 if wide else 128
+    acc = np.stack([np.convolve(lane.astype("i4"), taps)[:len(samples):factor]
+                    for lane in samples.T], axis=1)
+    shift = 11 if wide else 7
+    rounded = (acc + (1 << (shift-1))) >> shift
+    if factor > 1:
+        assert rounded.min() < -32768 and rounded.max() > 32767
+    s16 = rounded.clip(-32768, 32767).astype("i2")
+    f32 = acc.astype("f4") * np.float32(1 / (32768 * full_scale))
+    u8 = None
+    if not wide:
+        biased = (acc + 16384) // 32768 + 128
+        if factor > 1:
+            assert biased.min() < 0 and biased.max() > 255
+        u8 = biased.clip(0, 255).astype("u1")
+    lib = iq.native("qam")
+    lib.iq_to_cs16_decim.argtypes = lib.iq_to_float_decim.argtypes
+    lib.iq_to_cs16_decim.restype = ctypes.c_size_t
+    group = 4 if wide else 1
+    cuts = [group, 2*group, 1024-group, 1024, 1024+group, 2052]
+    for blocks in ([samples], np.split(samples, cuts)):
+        cs, cf, uc = (iq.IQDecimator(factor) for _ in range(3))
+        seen = start = 0
+        for block in blocks:
+            seen += len(block)
+            end = (seen + factor - 1) // factor
+            lanes = block.astype("<i2", copy=False).tobytes() if wide else block.tobytes()
+            out = np.empty(((len(block) + factor - 1) // factor, 2), dtype="i2")
+            n = lib.iq_to_cs16_decim(cs.state, lanes, out.ctypes.data, len(block), wide)
+            assert n == end - start and out[:n].tobytes() == s16[start:end].tobytes()
+            wire, fmt = ((xor24(block), iq.XOR24_12BIT) if wide else
+                         (lanes, iq.SIGNED_INTERLEAVED))
+            assert cf.complex_float(wire, fmt) == f32[start:end].tobytes()
+            if u8 is not None:
+                assert uc.convert(lanes) == u8[start:end].tobytes()
+            start = end
+
+
 def verify_rtl_dsp():
     from scipy.signal import freqz
     rtl = rtl_tcp
 
     rng = np.random.default_rng(78)
-    samples = rng.integers(-128, 128, (16384, 2), dtype=np.int8)
+    wide = rng.integers(-2048, 2048, (16384, 2), dtype=np.int16)
+    wide[:512] = [-2048, 2047]
+    wide[512:1024] = [2047, -2048]
+    samples = (wide >> 4).astype("i1")
     for factor in range(1, 7):
-        convert = iq.IQDecimator(factor).convert
-        raw = samples.tobytes()
-        whole = convert(raw)
-        sliced = iq.IQDecimator(factor)
-        assert whole == b"".join(sliced.convert(raw[k:k+514]) for k in range(0,len(raw),514))
         if factor == 1:
-            assert whole == (samples.view("u1") ^ 128).tobytes()
+            for lanes in (samples, wide):
+                verify_fir_outputs(lanes, factor, np.array([32768], dtype="i4"))
             continue
         n = 56 * factor
         taps = np.sinc(.9 / factor * (np.arange(n+1) - n/2)) * np.blackman(n+1)
         taps = np.rint(32768 * taps / taps.sum()).astype("i4")
         taps[n//2] += 32768-taps.sum()
-        reference = np.stack([np.convolve(lane.astype("i4"), taps)[:len(samples):factor]
-                              for lane in samples.T], axis=1)
-        assert whole == np.clip((reference+16384)//32768+128,0,255).astype("u1").tobytes()
+        assert 2048 * np.abs(taps).sum() + 1024 <= np.iinfo(np.int32).max
+        for lanes in (samples, wide):
+            verify_fir_outputs(lanes, factor, taps)
         f, h = freqz(taps / 32768, worN=32768, fs=1)
         ripple = max(abs(20*np.log10(abs(h[f<=.4/factor]))))
         stop_db = -20*np.log10(max(abs(h[f>=.5/factor])))
@@ -603,22 +643,6 @@ def verify_spectrum_analyzer(work):
     server = rtl_tcp
 
     rng = np.random.default_rng(79)
-    x = rng.integers(-2048, 2048, (8192, 2), dtype=np.int16)
-    z = iq.IQDecimator(1).complex_float(xor24(x), iq.XOR24_12BIT)
-    assert np.array_equal(np.frombuffer(z, "f4"), x.ravel() / 2048)
-    for factor in range(2, 7):
-        d = iq.IQDecimator(factor)
-        z = b"".join(d.complex_float(xor24(block), iq.XOR24_12BIT) for block in np.array_split(x, 4))
-        assert z == iq.IQDecimator(factor).complex_float(xor24(x), iq.XOR24_12BIT)
-        taps = np.sinc(0.9 / factor * (np.arange(56 * factor + 1) - 28 * factor)) * np.blackman(
-            56 * factor + 1
-        )
-        taps = np.rint(32768 * taps / taps.sum()).astype("i4")
-        taps[len(taps) // 2] += 32768 - taps.sum()
-        # Worst signed 12-bit FIR partial sum plus the CS16 rounding offset.
-        assert 2048 * np.abs(taps).sum() + 1024 <= np.iinfo(np.int32).max
-        ref = np.stack([np.convolve(l.astype("i4"), taps)[: len(x) : factor] for l in x.T], axis=1)
-        np.testing.assert_allclose(np.frombuffer(z, "f4"), ref.ravel() / (32768 * 2048), atol=1e-7)
 
     n, fs = 4096, 12e6
     tone = 0.5 * np.exp(2j * np.pi * 1024 * np.arange(n) / n)

@@ -97,7 +97,11 @@ def session(listener, mode, endpoint, output="CF32", fmt=0, profile="auto", rate
             data(raw)
             stop()
             start(profile=name, start=1090000000)
-            for i in range(0, len(raw), 127):
+            # End frames one byte before and after a 1024-sample FIR block.
+            boundary = 1024 * (3 if fmt == 4 else 2)
+            data(raw[:boundary-1])
+            data(raw[boundary-1:boundary+1])
+            for i in range(boundary+1, len(raw), 127):
                 data(raw[i:i+127])
             stop()
         elif mode == "controls":
