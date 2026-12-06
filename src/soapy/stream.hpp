@@ -10,6 +10,11 @@
 
 enum class Output { CS8, CS16, CF32 };
 
+struct StreamPlan {
+    std::string fields;
+    unsigned factor; // Client-side FIR, never sent to the server.
+};
+
 // Control operations are serialized by Device. Only the reader and readStream
 // share the sample ring. One worker consumes exactly one native request.
 class RxStream {
@@ -17,8 +22,8 @@ public:
     explicit RxStream(Output output);
     ~RxStream();
     void open(const std::string &endpoint);
-    void start(const std::string &fields);
-    void restart(const std::string &fields);
+    void start(const StreamPlan &plan);
+    void restart(const StreamPlan &plan);
     int close();
     bool connected() const { return input != nullptr; }
     double rate() const;
@@ -29,8 +34,8 @@ public:
 private:
     void send(const std::string &command);
     int stop();
-    void receive();
-    void append(const uint8_t *lanes, size_t count, bool wide);
+    void receive(unsigned factor);
+    void append(const int16_t *samples, size_t count);
 
     FILE *input = nullptr;
     std::thread worker;

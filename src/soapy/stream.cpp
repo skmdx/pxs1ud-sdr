@@ -59,15 +59,15 @@ void RxStream::send(const std::string &command)
     }
 }
 
-void RxStream::start(const std::string &fields)
+void RxStream::start(const StreamPlan &plan)
 {
     std::unique_lock lock(mutex);
     used = head = 0;
     overflow = stopping = false;
     failure = 0;
     effectiveRate = 0;
-    send("{\"op\":\"stream\",\"id\":" + std::to_string(++id) + "," + fields + "}\n");
-    worker = std::thread(&RxStream::receive, this);
+    send("{\"op\":\"stream\",\"id\":" + std::to_string(++id) + "," + plan.fields + "}\n");
+    worker = std::thread(&RxStream::receive, this, plan.factor);
     running = true;
     if (!changed.wait_for(lock, controlTimeout, [this]{ return effectiveRate || !running; }) || !effectiveRate)
         throw std::runtime_error("native stream did not start");
@@ -92,11 +92,11 @@ int RxStream::stop()
     return failure;
 }
 
-void RxStream::restart(const std::string &fields)
+void RxStream::restart(const StreamPlan &plan)
 {
     if (stop()) throw std::runtime_error("native stream lost");
     try {
-        start(fields);
+        start(plan);
     } catch (...) {
         // A partially written request or a late start cannot be reused.
         shutdown(fileno(input), SHUT_RDWR);
@@ -130,7 +130,7 @@ double RxStream::rate() const
     return effectiveRate;
 }
 
-void RxStream::receive()
+void RxStream::receive(unsigned factor)
 {
     int status = SOAPY_SDR_STREAM_ERROR;
     try {
@@ -138,6 +138,9 @@ void RxStream::receive()
         size_t carry = 0;
         std::array<uint8_t, 65536 + 12> payload;
         std::array<uint8_t, (65536 + 12) * 4 / 3> decoded;
+        std::array<int16_t, 65536 + 12> filtered;
+        decimator fir;
+        iq_decimator_init(&fir, factor);
         for (;;) {
             Record record(input);
             const auto &h = record.header;
@@ -159,7 +162,7 @@ void RxStream::receive()
                     throw std::runtime_error("invalid native start");
                 format = int(f);
                 std::lock_guard lock(mutex);
-                effectiveRate = double(num) / den;
+                effectiveRate = double(num) / den / factor;
                 changed.notify_all();
             } else if (event == "data") {
                 auto n = h.value[LENGTH];
@@ -177,7 +180,9 @@ void RxStream::receive()
                     unpack_paired(lanes, decoded.data(), bytes, format);
                     lanes = decoded.data();
                 }
-                append(lanes, bytes / (format == 4 ? 3 : 2), format == 4);
+                size_t count = bytes / (format == 4 ? 3 : 2);
+                count = iq_to_cs16_decim(&fir, lanes, filtered.data(), count, format == 4);
+                if (count) append(filtered.data(), count);
                 memmove(payload.data(), payload.data() + bytes, carry);
             } else if (event == "terminal") {
                 if (h.value[OVERRUN] > 0 || h.value[CODE] == 2) {
@@ -208,7 +213,7 @@ void RxStream::receive()
     changed.notify_all();
 }
 
-void RxStream::append(const uint8_t *lanes, size_t count, bool wide)
+void RxStream::append(const int16_t *samples, size_t count)
 {
     const size_t capacity = ring.size() / 2;
     std::lock_guard lock(mutex);
@@ -223,14 +228,8 @@ void RxStream::append(const uint8_t *lanes, size_t count, bool wide)
     while (count) {
         size_t take = std::min(count, capacity - tail);
         auto dst = ring.data() + 2 * tail;
-        if (wide) {
-            for (size_t i = 0; i < 2 * take; ++i)
-                dst[i] = int16_t(lanes[2*i] | lanes[2*i+1] << 8) * 16;
-            lanes += 4 * take;
-        } else {
-            for (size_t i = 0; i < 2 * take; ++i) dst[i] = int8_t(lanes[i]) * 256;
-            lanes += 2 * take;
-        }
+        std::copy_n(samples, 2 * take, dst);
+        samples += 2 * take;
         count -= take;
         tail = 0;
     }

@@ -128,11 +128,19 @@ meson devenv -C build SoapySDRUtil --probe="driver=pxs1ud,endpoint=localhost:123
 ```
 
 - **接続先**はデバイス引数 `endpoint`、環境変数 `PXS1UD_IQ_ENDPOINT`、既定の `auto` の順で決まります。絶対パスは Unix ソケット、`host:port` は TCP です。`auto` は `pxs1ud-isdbc --endpoint auto` と同じ順にローカルソケットを試し、最後に `localhost:1235` へ接続します。列挙・probe は受信中のクライアントを維持します。ストリームを有効化すると受信権が移り、後続クライアントに引き継いだ側はストリームエラーで終了します。
-- **プロファイル**はデバイス引数または設定 `profile` で指定します。`auto` は要求に最も近い公称レートを選び、12 Msps は `CS8` なら `raw12`、`CS16` / `CF32` なら `full12`、6 Msps は `fir4` です。`stride` を指定すると 12 / 6 / 4 / 3 Msps が間引き比 1 / 2 / 3 / 4 に対応します。90 MHz の倍数付近（例 91.8 MHz）はクロックシフトの影響を避けるため `raw14`（14.8 Msps）を指定してください。受信開始後の `getSampleRate` はサーバーが通知した実効値です。
-- **サンプル値**は符号付き I, Q の順です。`full12` の `CS16` は ADC 値（−2048…2047）を 16 倍した左詰め（−32768…32752、下位 4 bit は 0、fullScale 32768）です。8 bit 入力の `CS16` は 256 倍します。`CS8` は上位 8 bit（fullScale 128）、`CF32` は `CS16 / 32768` です。
+- **プロファイル**はデバイス引数または設定 `profile` で指定します。`auto` は最も近い公称レートを選びます。2.4 / 12 Msps は `CS8` で `raw12`、`CS16` / `CF32` で `full12`、1 / 1.2 / 1.5 / 2 / 3 / 6 Msps は `fir4` です。`stride` の対応レートは 3 / 4 / 6 / 12 Msps です。90 MHz の倍数付近（例 91.8 MHz）はクロックシフトの影響を避けるため `raw14`（14.8 Msps）を指定してください。受信開始後の `getSampleRate()` はサーバーの実効レートをクライアントの間引き比で割った値です。
+- **サンプル値**は符号付き I, Q の順です。`CS16`（fullScale 32768）は `full12` の ADC 値を 16 倍、8 bit 入力を 256 倍したスケールです。間引きなしの範囲はそれぞれ −32768…32752、−32768…32512 です。FIR 適用時は −32768…32767 に飽和します。`CS8` は上位 8 bit（fullScale 128）、`CF32` は `CS16 / 32768` です。
 - **受信設定**は `RF`（Hz）、`CORR`（整数 ppm）、個別ゲイン `LNA` / `MIXER` / `PGA`（段コード）です。全体ゲイン 0…41.5 dB は PGA 6…89 に対応します。AGC 有効時はサーバーへ PGA 0 を送り、ゲインの読み出しは保存した手動設定値を返します。帯域幅は 0 で自動、正の値で最寄りのアナログ LPF 幅を選びます。受信中の設定変更は同じ接続で停止・再開します。`fast_tune=true` で高速選局を指定できます。
 
 `meson install` は選択した prefix 配下の SoapySDR モジュールディレクトリに配置します。独自 prefix の場合は、そのディレクトリを `SOAPY_SDR_PLUGIN_PATH` に追加してください。
+
+ADS-B / Mode S の受信には `SOAPYSDR=yes` でビルドした dump1090-fa を使用できます。上流の実行ファイル名は `dump1090` です。2.4 Msps ではネイティブポート上の 12 Msps をクライアント側の FIR で 1/5 に間引くため、ローカル Unix ソケットまたは十分な帯域の LAN を推奨します。
+
+```sh
+meson devenv -C build dump1090 --device-type soapy \
+    --device "driver=pxs1ud,endpoint=/run/pxs1ud/pxs1ud-iq.sock" \
+    --bandwidth 5000000 --quiet --stats
+```
 
 ---
 

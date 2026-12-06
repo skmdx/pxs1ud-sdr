@@ -615,6 +615,8 @@ def verify_spectrum_analyzer(work):
         )
         taps = np.rint(32768 * taps / taps.sum()).astype("i4")
         taps[len(taps) // 2] += 32768 - taps.sum()
+        # Worst signed 12-bit FIR partial sum plus the CS16 rounding offset.
+        assert 2048 * np.abs(taps).sum() + 1024 <= np.iinfo(np.int32).max
         ref = np.stack([np.convolve(l.astype("i4"), taps)[: len(x) : factor] for l in x.T], axis=1)
         np.testing.assert_allclose(np.frombuffer(z, "f4"), ref.ravel() / (32768 * 2048), atol=1e-7)
 

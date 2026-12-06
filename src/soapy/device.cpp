@@ -16,7 +16,7 @@
 namespace {
 using namespace SoapySDR;
 using Names = std::vector<std::string>;
-struct Profile { const char *name; int decim; double rate; int bits; };
+struct Profile { const char *name; int decim; unsigned factor; double rate; int bits; };
 #include "profiles.inc"
 constexpr double bandwidths[] = {0, 1.8e6, 3.4e6, 5e6, 7.2e6, 10e6, 10.8e6, 11.4e6,
                                  282e3, 346e3, 392e3, 486e3};
@@ -52,11 +52,8 @@ struct Config {
         const Profile *best = nullptr;
         for (const auto &p : profiles) {
             if (profile != "auto" && profile != p.name) continue;
-            if (profile == "auto") {
-                // Dedicated FIR at 6 Msps. Reserve stride for its unique rates.
-                if (std::string_view(p.name) == "stride" && p.decim <= 2) continue;
-                if (p.rate == 12e6 && (p.bits == 8) != (output == Output::CS8)) continue;
-            }
+            if (profile == "auto" && std::string_view(p.name) == (output == Output::CS8 ? "full12" : "raw12"))
+                continue;
             if (!best || std::abs(p.rate - requestedRate) < std::abs(best->rate - requestedRate)) best = &p;
         }
         if (!best) throw std::invalid_argument("unknown I/Q profile: " + profile);
@@ -69,14 +66,14 @@ struct Config {
                 std::ceil((maxHz + 0.5 - hz) * 1e6 / hz) - 1, 1};
     }
 
-    std::string fields() const
+    StreamPlan plan() const
     {
         const auto &p = selected();
-        return "\"profile\":\"" + std::string(p.name) + "\",\"decim\":" + std::to_string(p.decim)
+        return {"\"profile\":\"" + std::string(p.name) + "\",\"decim\":" + std::to_string(p.decim)
             + ",\"hz\":" + std::to_string(hz) + ",\"ppm\":" + std::to_string(ppm)
             + ",\"lna\":" + std::to_string(lna) + ",\"mixer\":" + std::to_string(mixer)
             + ",\"pga\":" + std::to_string(agc ? 0 : pga) + ",\"lpf\":" + std::to_string(lpf)
-            + ",\"fast_tune\":" + (fast ? "true" : "false");
+            + ",\"fast_tune\":" + (fast ? "true" : "false"), p.factor};
     }
 };
 
@@ -112,8 +109,11 @@ class Receiver final : public Device {
         Config next = config;
         edit(next);
         rounded(next.ppm, next.correctionRange());
-        auto fields = next.fields();
-        if (stream && stream->connected() && fields != config.fields()) stream->restart(fields);
+        auto plan = next.plan();
+        if (stream && stream->connected()) {
+            auto current = config.plan();
+            if (plan.fields != current.fields || plan.factor != current.factor) stream->restart(plan);
+        }
         config = std::move(next);
     }
 
@@ -161,7 +161,7 @@ public:
         if (r->connected()) return SOAPY_SDR_STREAM_ERROR;
         try {
             r->open(address);
-            r->start(config.fields());
+            r->start(config.plan());
             return 0;
         } catch (const std::exception &e) {
             log(SOAPY_SDR_ERROR, e.what());

@@ -10,13 +10,13 @@ endif
 
 profiles = custom_target(
   'soapy-profiles', output: 'profiles.inc', input: 'profiles.py',
-  command: [py, '@INPUT@'], capture: true, depend_files: files('../../pxs1ud_sdr/iq.py'),
+  command: [py, '@INPUT@'], capture: true, depend_files: files('../../pxs1ud_sdr/iq.py', '../../pxs1ud_sdr/wire.py'),
   env: {'PYTHONPATH': meson.project_source_root(), 'PYTHONDONTWRITEBYTECODE': '1'},
 )
 soapy_module = shared_module(
   'pxs1udSupport', ['device.cpp', 'stream.cpp', '../native_wire.c', '../iq_unpack.c', profiles],
   include_directories: include_directories('..'), c_args: cpu_args,
-  dependencies: [soapy_dep, dependency('threads')], override_options: ['cpp_std=c++17'],
+  dependencies: [soapy_dep, m_dep, dependency('threads')], override_options: ['cpp_std=c++17'],
   gnu_symbol_visibility: 'hidden', install: true, install_dir: module_dir,
 )
 devenv.prepend('SOAPY_SDR_PLUGIN_PATH', meson.current_build_dir())

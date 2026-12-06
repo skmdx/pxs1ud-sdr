@@ -3,11 +3,13 @@
 #include <SoapySDR/Errors.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 using namespace SoapySDR;
 constexpr int rx = SOAPY_SDR_RX;
@@ -16,30 +18,69 @@ void check(bool pass, const char *message)
     if (!pass) throw std::runtime_error(message);
 }
 
+// Compare all formats in left-aligned CS16 units (exactly representable in float).
+using IQ = std::array<float, 2>;
+
+IQ sample(Device &d, Stream *s, const std::string &output)
+{
+    int flags = 0;
+    long long time = 0;
+    int16_t shorts[2];
+    int8_t bytes[2];
+    IQ floats;
+    void *buffer = output == "CS16" ? static_cast<void *>(shorts) :
+                   output == "CF32" ? static_cast<void *>(floats.data()) : static_cast<void *>(bytes);
+    check(d.readStream(s, &buffer, 1, flags, time, 1000000) == 1, "short sample read");
+    if (output == "CS16") return {float(shorts[0]), float(shorts[1])};
+    if (output == "CS8") return {bytes[0] * 256.f, bytes[1] * 256.f};
+    return {floats[0] * 32768, floats[1] * 32768};
+}
+
+void drained(Device &d, Stream *s)
+{
+    IQ spare;
+    void *buffer = spare.data();
+    int flags = 0;
+    long long time = 0;
+    check(d.readStream(s, &buffer, 1, flags, time, 1000) == SOAPY_SDR_TIMEOUT, "extra output sample");
+}
+
 void samples(Device &d, Stream *s, const std::string &output, int format)
 {
     constexpr int narrow[] = {-128, 127, -1, 0, 17, -38, 1, -2};
     constexpr int wide[] = {-2048, 2047, -1, 0, 271, -609, 17, -18};
-    int flags = 0;
-    long long time = 0;
     for (size_t i = 0; i < 8; ++i) {
-        int16_t shorts[2];
-        int8_t bytes[2];
-        float floats[2];
-        void *buffer = output == "CS16" ? static_cast<void *>(shorts) :
-                       output == "CF32" ? static_cast<void *>(floats) : static_cast<void *>(bytes);
-        check(d.readStream(s, &buffer, 1, flags, time, 1000000) == 1, "short sample read");
+        auto iq = sample(d, s, output);
         for (int lane = 0; lane < 2; ++lane) {
             auto index = (2*i + lane) % 8;
             int value = format == 4 ? wide[index] * 16 : narrow[index] * 256;
-            if (output == "CS16") check(shorts[lane] == value, "CS16 lane");
-            if (output == "CS8") check(bytes[lane] == int8_t(uint16_t(value) >> 8), "CS8 lane");
-            if (output == "CF32") check(floats[lane] == value / 32768.0f, "CF32 lane");
+            if (output == "CS8") value = int8_t(uint16_t(value) >> 8) * 256;
+            check(iq[lane] == value, "unfiltered lane");
         }
     }
-    float spare[2];
-    void *buffer = spare;
-    check(d.readStream(s, &buffer, 1, flags, time, 1000) == SOAPY_SDR_TIMEOUT, "active timeout");
+    drained(d, s);
+}
+
+void decimation(Device &d, Stream *s, const std::string &output, int format, int factor)
+{
+    auto capture = [&] {
+        check(d.getSampleRate(rx, 0) == 35000000.0 / 3 / factor, "effective FIR rate");
+        std::vector<IQ> result;
+        for (int i = 0; i < 2068; i += factor) result.push_back(sample(d, s, output));
+        drained(d, s);
+        return result;
+    };
+    const auto single = capture();
+    const auto peak = std::max_element(single.begin(), single.begin() + 900 / factor);
+    check(peak - single.begin() == 300 / factor + 28, "FIR impulse phase");
+    const float hi = format == 4 && output != "CS8" ? 32752 : 32512;
+    check(single.at(900 / factor + 57) == IQ{hi, -32768}, "FIR positive DC");
+    check(single.at(1500 / factor + 57) == IQ{-32768, hi}, "FIR negative DC");
+    float limit = output == "CS8" ? 32512 : 32767;
+    check(std::find(single.begin(), single.end(), IQ{limit, -32768}) != single.end(), "positive overshoot");
+    check(std::find(single.begin(), single.end(), IQ{-32768, limit}) != single.end(), "negative overshoot");
+    d.setFrequency(rx, 0, 1090000000);
+    check(single == capture(), "FIR history or phase changed with frame boundaries or retune");
 }
 
 void controls(Device &d)
@@ -73,13 +114,14 @@ void controls(Device &d)
     d.setSampleRate(rx, 0, 4000000);
     d.setSampleRate(rx, 0, 3000000);
     d.writeSetting("profile", "full12");
+    d.setSampleRate(rx, 0, 12000000);
     check(d.readSetting("profile") == "full12" && d.readSetting("fast_tune") == "true", "setting readback");
     check(d.getFrequency(rx, 0) == 80100000 && d.getFrequency(rx, 0, "CORR") == -17, "RF/CORR readback");
 }
 
 int main(int argc, char **argv) try
 {
-    if (argc != 5) throw std::invalid_argument("expected mode, endpoint, output, format");
+    if (argc < 5) throw std::invalid_argument("expected mode, endpoint, output, format");
     std::string mode(argv[1]), output(argv[3]);
     Kwargs args{{"driver", "pxs1ud"}};
     if (*argv[2]) args["endpoint"] = argv[2];
@@ -91,13 +133,23 @@ int main(int argc, char **argv) try
     check(!Device::enumerate(args).empty(), "explicit discovery");
     int format = std::stoi(argv[4]);
     if (mode == "samples") args["profile"] = format == 4 ? "full12" : "raw12";
+    if (mode == "decimate") {
+        check(argc == 8, "expected profile, rate, factor");
+        args["profile"] = argv[5];
+    }
+    if (mode == "rates") args["profile"] = output;
     std::unique_ptr<Device, void(*)(Device*)> dev(Device::make(args), Device::unmake);
     check(dev && dev->getDriverKey() == "pxs1ud", "module load");
     auto &d = *dev;
+    if (mode == "rates") {
+        for (double rate : d.listSampleRates(rx, 0)) std::cout << std::lround(rate) << '\n';
+        return 0;
+    }
+    if (mode == "decimate") d.setSampleRate(rx, 0, std::stod(argv[6]));
     auto *s = d.setupStream(rx, output);
     if (mode == "find") { d.closeStream(s); return 0; }
     double scale;
-    bool wide = mode == "samples" ? format == 4 : output != "CS8";
+    bool wide = mode == "samples" || mode == "decimate" ? format == 4 : output != "CS8";
     check(d.getNativeStreamFormat(rx, 0, scale) == (wide ? "CS16" : "CS8") && scale == (wide ? 32768 : 128),
           "native format/scale");
     std::array<float, 2> spare{};
@@ -110,6 +162,10 @@ int main(int argc, char **argv) try
     if (mode == "samples") {
         check(d.getSampleRate(rx, 0) == 35000000.0 / 3, "effective sample rate");
         samples(d, s, output, format);
+    } else if (mode == "decimate") {
+        decimation(d, s, output, format, std::stoi(argv[7]));
+        d.closeStream(s); // dump1090 closes its active stream directly.
+        return 0;
     } else if (mode == "controls") {
         controls(d);
         check(read(1000000) == 1 && spare[0] == 0.5f, "stale samples after retune");

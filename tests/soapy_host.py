@@ -14,28 +14,27 @@ import tempfile
 from pxs1ud_sdr import wire
 
 
-def payload(fmt):
-    lanes = (-128, 127, -1, 0, 17, -38, 1, -2)
+def pack(lanes, fmt):
     if fmt == 4:
-        lanes = (-2048, 2047, -1, 0, 271, -609, 17, -18)
         words = [(i & 4095) | ((q & 4095) << 16) for i, q in zip(lanes[::2], lanes[1::2])]
-        return 2 * struct.pack("<3I", *[(w ^ (words[3] << shift)) & 0xffffffff
-                                        for w, shift in zip(words, (12, 8, 4))])
+        return b"".join(struct.pack("<3I", *[(words[i+k] ^ (words[i+3] << shift)) & 0xffffffff
+                                            for k, shift in enumerate((12, 8, 4))])
+                        for i in range(0, len(words), 4))
     raw = bytes(x % 256 for x in lanes)
     if fmt == 0:
-        return raw * 2
-    paired = bytes(raw[i] for i in (0, 2, 1, 3, 4, 6, 5, 7))
+        return raw
+    paired = bytes(raw[i+k] for i in range(0, len(raw), 4) for k in (0, 2, 1, 3))
     if fmt == 1:
         paired = bytes(x ^ 128 for x in paired)
     if fmt == 3:
         paired = b"".join(struct.pack("<I", ((w << 4) | (w >> 28)) & 0xffffffff)
                           for w, in struct.iter_unpack("<I", paired))
-    return paired * 2
+    return paired
 
 
 @contextmanager
-def client(mode, endpoint, output, fmt):
-    proc = subprocess.Popen([sys.argv[1], mode, endpoint, output, str(fmt)], stdin=subprocess.PIPE)
+def client(mode, endpoint, output, fmt, *args):
+    proc = subprocess.Popen([sys.argv[1], mode, endpoint, output, str(fmt), *map(str, args)], stdin=subprocess.PIPE)
     assert proc.stdin is not None
     try:
         yield proc.stdin
@@ -46,8 +45,9 @@ def client(mode, endpoint, output, fmt):
         proc.stdin.close()
 
 
-def session(listener, mode, endpoint, output="CF32", fmt=0):
-    with client(mode, endpoint, output, fmt) as ack, listener.accept()[0] as sock, sock.makefile("rb") as src:
+def session(listener, mode, endpoint, output="CF32", fmt=0, profile="auto", rate=12000000):
+    args = (profile, rate, wire.RATES[rate][1]) if mode == "decimate" else ()
+    with client(mode, endpoint, output, fmt, *args) as ack, listener.accept()[0] as sock, sock.makefile("rb") as src:
         sock.settimeout(5)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
         sock.sendall(wire.line(dict(event="ready")))
@@ -55,13 +55,15 @@ def session(listener, mode, endpoint, output="CF32", fmt=0):
 
         def start(**expected):
             nonlocal previous_id
-            plan = wire.Plan.parse(json.loads(src.readline()))
+            request = json.loads(src.readline())
+            assert "factor" not in request
+            plan = wire.Plan.parse(request)
             assert plan.id > previous_id and plan.op == "stream"
             previous_id = plan.id
             for key, value in expected.items():
                 assert getattr(plan, key) == value, (key, value, plan)
             header = plan.header(plan.start)
-            if mode == "samples":
+            if mode in ("samples", "decimate"):
                 header.update(format=fmt, effective_rate_num=35000000, effective_rate_den=3)
             sock.sendall(wire.line(header))
             return plan
@@ -79,9 +81,24 @@ def session(listener, mode, endpoint, output="CF32", fmt=0):
 
         if mode == "samples":
             start(profile="full12" if fmt == 4 else "raw12")
-            raw = payload(fmt)
+            lanes = (-2048, 2047, -1, 0, 271, -609, 17, -18) if fmt == 4 else (-128, 127, -1, 0, 17, -38, 1, -2)
+            raw = pack(lanes * 2, fmt)
             data(raw[:1])
             data(raw[1:])
+            stop()
+        elif mode == "decimate":
+            name = {4: "full12", 3: "raw12", 1: "fir4"}[fmt]
+            lo = -2048 if fmt == 4 else -128
+            hi = -lo - 1
+            lanes = [0] * (2 * 900)
+            lanes[600:602] = [hi, lo]  # Impulse at complex sample 300.
+            raw = pack(lanes + [hi, lo] * 600 + [lo, hi] * 568, fmt)
+            start(profile=name, start=100000000)
+            data(raw)
+            stop()
+            start(profile=name, start=1090000000)
+            for i in range(0, len(raw), 127):
+                data(raw[i:i+127])
             stop()
         elif mode == "controls":
             plan = start(profile="full12")
@@ -90,7 +107,7 @@ def session(listener, mode, endpoint, output="CF32", fmt=0):
             updates += [dict(lpf=i) for i in (*range(1, 12), 0)]
             updates += [dict(fast_tune=True), dict(profile="raw14"), dict(profile="raw16"), dict(profile="raw19"),
                         dict(profile="fir4", decim=2), dict(profile="stride"), dict(decim=3), dict(decim=4),
-                        dict(profile="full12", decim=1)]
+                        dict(profile="full12", decim=1), {}]  # 2.4 -> 12 Msps changes only the client FIR.
             expected = {k: getattr(plan, k) for k in ("profile", "decim", "start", "ppm", "lna", "mixer",
                                                       "pga", "lpf", "fast_tune")}
             for update in updates:
@@ -143,6 +160,19 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as unix
         for fmt in range(5):
             listener, endpoint = (unix, "auto") if fmt % 2 else (tcp, addr)
             session(listener, "samples", endpoint, output, fmt)
+        for profile in ("auto", "full12", "raw12"):
+            wide = profile == "full12" or (profile == "auto" and output != "CS8")
+            session(unix, "decimate", path, output, 4 if wide else 3, profile, 2400000)
+        for rate, (name, factor) in wire.RATES.items():
+            if name == "fir4" and factor > 1:
+                session(unix, "decimate", path, output, 1, name, rate)
+    for profile in ("auto", *wire.iq.PROFILES):
+        name = "raw12" if profile == "full12" else profile
+        expected = {rate for rate, (p, _) in wire.RATES.items() if profile == "auto" or p == name}
+        if profile in ("stride", "auto"):
+            expected.update((12000000, 6000000, 4000000, 3000000))
+        listed = subprocess.check_output([sys.argv[1], "rates", path, profile, "0"], text=True)
+        assert sorted(expected) == list(map(int, listed.split())), (profile, listed)
     os.environ["PXS1UD_IQ_ENDPOINT"] = addr
     session(tcp, "controls", "")
     for mode in ("ring", "preempted", "overrun", "error-overrun", "failed-retune"):
