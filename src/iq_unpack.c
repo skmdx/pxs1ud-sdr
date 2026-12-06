@@ -94,6 +94,8 @@ typedef __m128i fir_vec;
 #endif
 
 #ifdef __SSE2__
+enum { FIR_BATCH = 4 };
+
 static inline fir_vec fir_load(const int16_t *p)
 {
     fir_vec v;
@@ -111,24 +113,33 @@ static inline int32_t fir_sum(fir_vec v)
     s = _mm_add_epi32(s, _mm_srli_si128(s, 8));
     return _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_srli_si128(s, 4)));
 }
+#else
+enum { FIR_BATCH = 1 };
 #endif
 
 /* Inputs are in [-2048, 2047] or [-128, 127]. For factors 2..6 the Q15
  * taps have L1 norm <= 68156. Every partial sum fits in int32_t, so
  * grouping adjacent products gives the same integer result as the scalar FIR. */
-static inline void fir_iq(const struct decimator *s, unsigned p, int32_t *ai, int32_t *aq)
+static inline void fir_iq(const struct decimator *s, unsigned p, unsigned outputs,
+                          int32_t *ai, int32_t *aq)
 {
     const int16_t *in_i = s->in_i + p, *in_q = s->in_q + p;
 #ifdef __SSE2__
-    fir_vec vi = {0}, vq = {0};
+    fir_vec vi[FIR_BATCH] = {0}, vq[FIR_BATCH] = {0};
     for (size_t k = s->first_tap; k <= s->last_tap; k += sizeof(fir_vec)/sizeof(int16_t)) {
         fir_vec t = fir_load(s->taps + k);
-        vi = fir_add(vi, fir_madd(t, fir_load(in_i + k)));
-        vq = fir_add(vq, fir_madd(t, fir_load(in_q + k)));
+        for (unsigned j = 0; j < outputs; ++j) {
+            size_t offset = k + j * s->factor;
+            vi[j] = fir_add(vi[j], fir_madd(t, fir_load(in_i + offset)));
+            vq[j] = fir_add(vq[j], fir_madd(t, fir_load(in_q + offset)));
+        }
     }
-    *ai = fir_sum(vi);
-    *aq = fir_sum(vq);
+    for (unsigned j = 0; j < outputs; ++j) {
+        ai[j] = fir_sum(vi[j]);
+        aq[j] = fir_sum(vq[j]);
+    }
 #else
+    (void)outputs;
     int32_t i = 0, q = 0;
     for (unsigned k = s->first_tap; k <= s->last_tap; ++k) {
         i += in_i[k] * s->taps[k];
@@ -151,6 +162,44 @@ static int16_t lane(const byte *p, int wide)
     return wide ? (int16_t)((unsigned)p[0] | (unsigned)p[1]<<8) : (int8_t)*p;
 }
 
+static void split_lanes(const byte *restrict in, int16_t *restrict i, int16_t *restrict q,
+                        size_t count, int wide)
+{
+    if (!wide) {
+        for (size_t k = 0; k < count; ++k) {
+            i[k] = (int8_t)in[2*k];
+            q[k] = (int8_t)in[2*k+1];
+        }
+        return;
+    }
+    size_t k = 0;
+#ifdef __SSE2__
+    for (; k + 8 <= count; k += 8) {
+#ifdef __AVX2__
+        __m256i x;
+        memcpy(&x, in + 4*k, sizeof(x));
+        const __m128i order = _mm_setr_epi8(0,1,4,5,8,9,12,13, 2,3,6,7,10,11,14,15);
+        x = _mm256_shuffle_epi8(x, _mm256_broadcastsi128_si256(order));
+        x = _mm256_permute4x64_epi64(x, _MM_SHUFFLE(3,1,2,0));
+        __m128i vi = _mm256_castsi256_si128(x), vq = _mm256_extracti128_si256(x, 1);
+#else
+        __m128i a, b;
+        memcpy(&a, in + 4*k, sizeof(a));
+        memcpy(&b, in + 4*k + sizeof(a), sizeof(b));
+        __m128i vi = _mm_packs_epi32(_mm_srai_epi32(_mm_slli_epi32(a, 16), 16),
+                                     _mm_srai_epi32(_mm_slli_epi32(b, 16), 16));
+        __m128i vq = _mm_packs_epi32(_mm_srai_epi32(a, 16), _mm_srai_epi32(b, 16));
+#endif
+        memcpy(i+k, &vi, sizeof(vi));
+        memcpy(q+k, &vq, sizeof(vq));
+    }
+#endif
+    for (; k < count; ++k) {
+        i[k] = lane(in+4*k, 1);
+        q[k] = lane(in+4*k+2, 1);
+    }
+}
+
 static int16_t rounded_s16(int32_t acc, unsigned shift)
 {
     /* Convert Q15 directly to left-aligned CS16, retaining fractional ADC bits. */
@@ -160,6 +209,30 @@ static int16_t rounded_s16(int32_t acc, unsigned shift)
 
 enum output_format { UC8, CS16, CF32 };
 
+static inline void filter_outputs(const struct decimator *s, unsigned p, unsigned n,
+                                  void *out, size_t at, enum output_format format, int wide)
+{
+    int32_t ai[FIR_BATCH], aq[FIR_BATCH];
+    fir_iq(s, p, n, ai, aq);
+    for (unsigned j = 0; j < n; ++j, at += 2) {
+        if (format == CF32) {
+            float *dst = out;
+            const float scale = (wide ? 1.f/2048 : 1.f/128) / 32768;
+            dst[at] = ai[j] * scale;
+            dst[at+1] = aq[j] * scale;
+        } else if (format == CS16) {
+            int16_t *dst = out;
+            unsigned shift = wide ? 11 : 7;
+            dst[at] = rounded_s16(ai[j], shift);
+            dst[at+1] = rounded_s16(aq[j], shift);
+        } else {
+            byte *dst = out;
+            dst[at] = rounded_u8(ai[j]);
+            dst[at+1] = rounded_u8(aq[j]);
+        }
+    }
+}
+
 static size_t decimate(struct decimator *s, const byte *restrict in, void *out,
                        size_t samples, int wide, enum output_format format)
 {
@@ -168,7 +241,6 @@ static size_t decimate(struct decimator *s, const byte *restrict in, void *out,
     float *f32 = out;
     const unsigned stride = wide ? 2 : 1;
     const float scale = wide ? 1.f/2048 : 1.f/128;
-    const unsigned shift = wide ? 11 : 7;
     if (s->factor == 1) {
         if (format == CF32)
             for (size_t k = 0; k < 2*samples; ++k) f32[k] = lane(in+k*stride,wide)*scale;
@@ -182,24 +254,15 @@ static size_t decimate(struct decimator *s, const byte *restrict in, void *out,
     const unsigned h = s->history;
     while (samples) {
         unsigned count = samples > IQ_BLOCK ? IQ_BLOCK : (unsigned)samples;
-        for (unsigned k = 0; k < count; ++k) {
-            s->in_i[h+k] = lane(in+2*k*stride,wide);
-            s->in_q[h+k] = lane(in+(2*k+1)*stride,wide);
-        }
+        split_lanes(in, s->in_i+h, s->in_q+h, count, wide);
         unsigned p = s->phase;
+        for (; p + (FIR_BATCH-1)*s->factor < count; p += FIR_BATCH*s->factor) {
+            filter_outputs(s, p, FIR_BATCH, out, written, format, wide);
+            written += 2 * FIR_BATCH;
+        }
         for (; p < count; p += s->factor) {
-            int32_t ai, aq;
-            fir_iq(s, p, &ai, &aq);
-            if (format == CF32) {
-                f32[written++] = ai*(scale/32768);
-                f32[written++] = aq*(scale/32768);
-            } else if (format == CS16) {
-                s16[written++] = rounded_s16(ai, shift);
-                s16[written++] = rounded_s16(aq, shift);
-            } else {
-                u8[written++] = rounded_u8(ai);
-                u8[written++] = rounded_u8(aq);
-            }
+            filter_outputs(s, p, 1, out, written, format, wide);
+            written += 2;
         }
         s->phase = p - count;
         memmove(s->in_i, s->in_i + count, h * sizeof(int16_t));

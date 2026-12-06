@@ -3,6 +3,7 @@
 #include <SoapySDR/Errors.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -59,6 +60,29 @@ void samples(Device &d, Stream *s, const std::string &output, int format)
         }
     }
     drained(d, s);
+}
+
+template<class T>
+void batches(Device &d, Stream *s, T scale)
+{
+    constexpr size_t batch = 131072;
+    std::vector<T> lanes(2 * (batch + 1));
+    void *buffer = lanes.data();
+    int flags = 0;
+    long long time = 0;
+    auto read = [&](size_t n, long us){ return d.readStream(s, &buffer, n, flags, time, us); };
+    check(read(0, 0) == 0, "zero count");
+    check(read(batch+1, 5000000) == int(batch), "multi-frame read at batch threshold");
+    std::cout << "batch" << std::endl;
+    for (int j = 0; j < 6; ++j) check(read(batch, 1000000) == int(batch), "full batch");
+    check(read(batch-4, 1000000) == int(batch-4), "position ring head");
+    check(read(8, 1000000) == 8, "short read across ring end");
+    for (int j = 0; j < 16; ++j) check(lanes[j] == (j+1)*scale, "wrapped lane");
+    auto start = std::chrono::steady_clock::now();
+    check(read(8, 20000) == 3, "partial batch at timeout");
+    check(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(20), "early partial batch");
+    for (int j = 0; j < 6; ++j) check(lanes[j] == (j+17)*scale, "partial lane");
+    check(read(8, 1000) == SOAPY_SDR_TIMEOUT, "empty batch at timeout");
 }
 
 void decimation(Device &d, Stream *s, const std::string &output, int format, int factor)
@@ -132,7 +156,7 @@ int main(int argc, char **argv) try
     }
     check(!Device::enumerate(args).empty(), "explicit discovery");
     int format = std::stoi(argv[4]);
-    if (mode == "samples") args["profile"] = format == 4 ? "full12" : "raw12";
+    if (mode == "samples" || mode == "batches") args["profile"] = format == 4 ? "full12" : "raw12";
     if (mode == "decimate") {
         check(argc == 8, "expected profile, rate, factor");
         args["profile"] = argv[5];
@@ -149,7 +173,7 @@ int main(int argc, char **argv) try
     auto *s = d.setupStream(rx, output);
     if (mode == "find") { d.closeStream(s); return 0; }
     double scale;
-    bool wide = mode == "samples" || mode == "decimate" ? format == 4 : output != "CS8";
+    bool wide = mode == "samples" || mode == "decimate" || mode == "batches" ? format == 4 : output != "CS8";
     check(d.getNativeStreamFormat(rx, 0, scale) == (wide ? "CS16" : "CS8") && scale == (wide ? 32768 : 128),
           "native format/scale");
     std::array<float, 2> spare{};
@@ -162,6 +186,10 @@ int main(int argc, char **argv) try
     if (mode == "samples") {
         check(d.getSampleRate(rx, 0) == 35000000.0 / 3, "effective sample rate");
         samples(d, s, output, format);
+    } else if (mode == "batches") {
+        if (output == "CS8") batches(d, s, int8_t(1));
+        else if (output == "CS16") batches(d, s, int16_t(256));
+        else batches(d, s, 1.f / 128);
     } else if (mode == "decimate") {
         decimation(d, s, output, format, std::stoi(argv[7]));
         d.closeStream(s); // dump1090 closes its active stream directly.
@@ -182,7 +210,11 @@ int main(int argc, char **argv) try
         std::string ack;
         std::getline(std::cin, ack); // Server has finished producing the test event.
         if (mode == "ring") {
-            check(read(1000000) == SOAPY_SDR_OVERFLOW && read(1000000) == 1, "ring overflow/recovery");
+            check(read(1000000) == SOAPY_SDR_OVERFLOW, "ring overflow");
+            // Frames already sent can still overflow the ring while the reader drains them.
+            int result;
+            do { result = read(1000000); } while (result == SOAPY_SDR_OVERFLOW);
+            check(result == 1, "ring overflow recovery");
         } else {
             if (mode != "preempted") check(read(1000000) == SOAPY_SDR_OVERFLOW, "server overrun");
             check(read(1000000) == SOAPY_SDR_STREAM_ERROR, "terminal stream error");

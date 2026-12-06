@@ -45,6 +45,8 @@ void RxStream::open(const std::string &endpoint)
         ::close(fd);
         throw std::runtime_error("cannot open native I/Q reader");
     }
+    if (setvbuf(input, inputBuffer, _IOFBF, sizeof(inputBuffer)))
+        throw std::runtime_error("cannot buffer native I/Q reader");
     Record ready(input);
     if (strcmp(ready.header.event, "ready")) throw std::runtime_error("expected native ready");
 }
@@ -121,6 +123,7 @@ int RxStream::close()
     effectiveRate = 0;
     overflow = false;
     used = 0;
+    changed.notify_all();
     return status;
 }
 
@@ -233,30 +236,41 @@ void RxStream::append(const int16_t *samples, size_t count)
         count -= take;
         tail = 0;
     }
-    changed.notify_all();
+    if (overflow || (waitTarget && used >= waitTarget)) changed.notify_one();
 }
 
 int RxStream::read(void *buffer, size_t count, long timeoutUs)
 {
+    if (!count) return 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(timeoutUs);
     std::unique_lock lock(mutex);
-    if (!changed.wait_for(lock, std::chrono::microseconds(timeoutUs), [this]{ return used || overflow || failure; }))
-        return SOAPY_SDR_TIMEOUT;
+    waitTarget = std::min(count, size_t(131072));
+    changed.wait_until(lock, deadline, [this]{ return used >= waitTarget || overflow || failure; });
+    waitTarget = 0;
     if (overflow) {
         overflow = false;
         return SOAPY_SDR_OVERFLOW;
     }
     if (failure) return SOAPY_SDR_STREAM_ERROR;
-    count = std::min({count, used, ring.size()/2 - head});
-    const auto *src = ring.data() + 2 * head;
-    if (output == Output::CS16) memcpy(buffer, src, count * 2 * sizeof(int16_t));
-    else if (output == Output::CS8) {
-        auto *dst = static_cast<uint8_t *>(buffer);
-        for (size_t i = 0; i < count * 2; ++i) dst[i] = uint16_t(src[i]) >> 8;
-    } else {
-        auto *dst = static_cast<float *>(buffer);
-        for (size_t i = 0; i < count * 2; ++i) dst[i] = src[i] / 32768.0f;
+    if (!used) return SOAPY_SDR_TIMEOUT;
+    count = std::min(count, used);
+    const size_t capacity = ring.size() / 2;
+    for (size_t copied = 0; copied < count;) {
+        size_t take = std::min(count - copied, capacity - head);
+        const auto *src = ring.data() + 2 * head;
+        if (output == Output::CS16) {
+            auto *dst = static_cast<int16_t *>(buffer) + 2 * copied;
+            memcpy(dst, src, 2 * take * sizeof(int16_t));
+        } else if (output == Output::CS8) {
+            auto *dst = static_cast<uint8_t *>(buffer) + 2 * copied;
+            for (size_t i = 0; i < 2 * take; ++i) dst[i] = uint16_t(src[i]) >> 8;
+        } else {
+            auto *dst = static_cast<float *>(buffer) + 2 * copied;
+            for (size_t i = 0; i < 2 * take; ++i) dst[i] = src[i] / 32768.0f;
+        }
+        copied += take;
+        head = (head + take) % capacity;
     }
-    head = (head + count) % (ring.size()/2);
     used -= count;
     return int(count);
 }

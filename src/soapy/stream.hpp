@@ -38,12 +38,13 @@ private:
     void append(const int16_t *samples, size_t count);
 
     FILE *input = nullptr;
+    char inputBuffer[128 * 1024];
     std::thread worker;
     long long id = 0;
     mutable std::mutex mutex;
     std::condition_variable changed;
     std::vector<int16_t> ring;
-    size_t head = 0, used = 0;
+    size_t head = 0, used = 0, waitTarget = 0;
     bool running = false, stopping = false, overflow = false;
     int failure = 0;
     double effectiveRate = 0;

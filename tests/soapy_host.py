@@ -34,20 +34,20 @@ def pack(lanes, fmt):
 
 @contextmanager
 def client(mode, endpoint, output, fmt, *args):
-    proc = subprocess.Popen([sys.argv[1], mode, endpoint, output, str(fmt), *map(str, args)], stdin=subprocess.PIPE)
-    assert proc.stdin is not None
-    try:
-        yield proc.stdin
-        assert proc.wait(timeout=10) == 0, (mode, output, fmt)
-    finally:
-        proc.kill()
-        proc.wait()
-        proc.stdin.close()
+    with subprocess.Popen([sys.argv[1], mode, endpoint, output, str(fmt), *map(str, args)],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        assert proc.stdin is not None and proc.stdout is not None
+        try:
+            yield proc.stdin, proc.stdout
+            assert proc.wait(timeout=10) == 0, (mode, output, fmt)
+        finally:
+            proc.kill()
 
 
 def session(listener, mode, endpoint, output="CF32", fmt=0, profile="auto", rate=12000000):
     args = (profile, rate, wire.RATES[rate][1]) if mode == "decimate" else ()
-    with client(mode, endpoint, output, fmt, *args) as ack, listener.accept()[0] as sock, sock.makefile("rb") as src:
+    with (client(mode, endpoint, output, fmt, *args) as (ack, reply),
+          listener.accept()[0] as sock, sock.makefile("rb") as src):
         sock.settimeout(5)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
         sock.sendall(wire.line(dict(event="ready")))
@@ -63,7 +63,7 @@ def session(listener, mode, endpoint, output="CF32", fmt=0, profile="auto", rate
             for key, value in expected.items():
                 assert getattr(plan, key) == value, (key, value, plan)
             header = plan.header(plan.start)
-            if mode in ("samples", "decimate"):
+            if mode in ("samples", "decimate", "batches"):
                 header.update(format=fmt, effective_rate_num=35000000, effective_rate_den=3)
             sock.sendall(wire.line(header))
             return plan
@@ -85,6 +85,18 @@ def session(listener, mode, endpoint, output="CF32", fmt=0, profile="auto", rate
             raw = pack(lanes * 2, fmt)
             data(raw[:1])
             data(raw[1:])
+            stop()
+        elif mode == "batches":
+            start(profile="raw12")
+            zeros = bytes(65536)
+            for _ in range(4):
+                data(zeros)
+            # Hold the next frame until a capped, multi-frame read completes.
+            assert select.select([reply], [], [], 3)[0] and reply.readline() == b"batch\n"
+            for _ in range(27):
+                data(zeros)
+            data(zeros[:-8])  # Leave the read head four samples before the ring end.
+            data(bytes(range(1, 23)))
             stop()
         elif mode == "decimate":
             name = {4: "full12", 3: "raw12", 1: "fir4"}[fmt]
@@ -161,6 +173,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as unix
             pass
         assert not select.select([unix, tcp], [], [], 0)[0], "discovery/setup stole the receiver"
     for output in ("CS8", "CS16", "CF32"):
+        session(unix, "batches", path, output)
         for fmt in range(5):
             listener, endpoint = (unix, "auto") if fmt % 2 else (tcp, addr)
             session(listener, "samples", endpoint, output, fmt)
