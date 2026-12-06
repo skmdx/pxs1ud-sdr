@@ -36,6 +36,7 @@ PLEX **PX-S1UD**（Siano SMS2270 RIO）を広帯域 SDR 受信機として利用
 
 - **必須**: Meson 1.3+、Ninja、C11 コンパイラ、Python 3.10+
 - **USB 受信（`-Dusb=auto`）**: `pkg-config`、`libusb-1.0`、`/lib/firmware/isdbt_rio.inp`
+- **SoapySDR クライアント（`-Dsoapysdr=auto`）**: C++17 コンパイラ、SoapySDR 0.8 以降の開発ファイル（pkg-config）
 - **Web 表示・変換・高調波受信**: NumPy（`meson test` 実行時は SciPy も必要）
 
 ### 手順
@@ -56,6 +57,7 @@ meson install -C build
 |---|---|---|
 | `-Dusb` | `auto` / `enabled` / `disabled` | USB 受信ライブラリと `pxs1ud-rtl-tcp` をビルド（復調・表示専用機は `disabled` 可） |
 | `-Disdbc` | `true` / `false` | `pxs1ud-isdbc` と `mirakc` 用ラッパー `pxs1ud-isdbc-bs` をビルド |
+| `-Dsoapysdr` | `auto` / `enabled` / `disabled` | SoapySDR 受信モジュール `driver=pxs1ud` をビルド |
 | `-Dspecan` | `auto` / `enabled` / `disabled` | `pxs1ud-specan` と `pxs1ud-scan` を導入（`auto` は NumPy 検出時に有効） |
 | `-Dnative_cpu` | `auto` / `enabled` / `disabled` | `-march=native` の付与（配布パッケージ作成時は `disabled`） |
 | `-Dfirmware_stock` 等 | パス / 接頭辞 | `firmware` テストスイート用の外部ツール指定（`-Dghidra_processor`, `-Darc_tool_prefix`） |
@@ -111,6 +113,26 @@ pxs1ud-rtl-tcp --host 127.0.0.1 --rtl-tcp-port 1234 --iq-port 1235 --iq-unix /ru
 - **排他制御（後勝ち）**: 最後に接続したクライアントが受信機を引き継ぎます（SDR 接続で進行中の ISDB-C 録画は中断、逆に `pxs1ud-isdbc` 起動で SDR 接続を切断）。前の USB 転送の後処理を完了してから次へ渡します。
 - **`rtl_tcp` ポート（既定 `:1234`）**: SDR++・GQRX 等に対応。符号なし 8 bit I/Q を配信し、要求レートは最寄りの対応値（`1 / 1.2 / 1.5 / 2 / 2.4 / 3 / 6 / 12 / 14.8 / 16.2667 / 19.4667 Msps`）へ丸めます。手動ゲインは PGA（`6..89`）を調整し、自動へ戻すことも可能です。
 - **ゲイン・LPF の適用単位**: サーバー起動時の `--lna` / `--mixer` / `--lpf` は `rtl_tcp` ポート全体に適用されます。ネイティブポート（`:1235` / `--iq-unix`）ではリクエストごとに個別指定できます。
+
+---
+
+## SoapySDR で受信する
+
+`pxs1ud-rtl-tcp` のネイティブ I/Q ポートを RX 1ch の SoapySDR デバイスとして使用できます。ビルドツリーで試すには以下を実行します。
+
+```sh
+meson setup build -Dsoapysdr=enabled
+meson compile -C build
+meson devenv -C build SoapySDRUtil --find="driver=pxs1ud"
+meson devenv -C build SoapySDRUtil --probe="driver=pxs1ud,endpoint=localhost:1235,profile=full12"
+```
+
+- **接続先**はデバイス引数 `endpoint`、環境変数 `PXS1UD_IQ_ENDPOINT`、既定の `auto` の順で決まります。絶対パスは Unix ソケット、`host:port` は TCP です。`auto` は `pxs1ud-isdbc --endpoint auto` と同じ順にローカルソケットを試し、最後に `localhost:1235` へ接続します。列挙・probe は受信中のクライアントを維持します。ストリームを有効化すると受信権が移り、後続クライアントに引き継いだ側はストリームエラーで終了します。
+- **プロファイル**はデバイス引数または設定 `profile` で指定します。`auto` は要求に最も近い公称レートを選び、12 Msps は `CS8` なら `raw12`、`CS16` / `CF32` なら `full12`、6 Msps は `fir4` です。`stride` を指定すると 12 / 6 / 4 / 3 Msps が間引き比 1 / 2 / 3 / 4 に対応します。90 MHz の倍数付近（例 91.8 MHz）はクロックシフトの影響を避けるため `raw14`（14.8 Msps）を指定してください。受信開始後の `getSampleRate` はサーバーが通知した実効値です。
+- **サンプル値**は符号付き I, Q の順です。`full12` の `CS16` は ADC 値（−2048…2047）を 16 倍した左詰め（−32768…32752、下位 4 bit は 0、fullScale 32768）です。8 bit 入力の `CS16` は 256 倍します。`CS8` は上位 8 bit（fullScale 128）、`CF32` は `CS16 / 32768` です。
+- **受信設定**は `RF`（Hz）、`CORR`（整数 ppm）、個別ゲイン `LNA` / `MIXER` / `PGA`（段コード）です。全体ゲイン 0…41.5 dB は PGA 6…89 に対応します。AGC 有効時はサーバーへ PGA 0 を送り、ゲインの読み出しは保存した手動設定値を返します。帯域幅は 0 で自動、正の値で最寄りのアナログ LPF 幅を選びます。受信中の設定変更は同じ接続で停止・再開します。`fast_tune=true` で高速選局を指定できます。
+
+`meson install` は選択した prefix 配下の SoapySDR モジュールディレクトリに配置します。独自 prefix の場合は、そのディレクトリを `SOAPY_SDR_PLUGIN_PATH` に追加してください。
 
 ---
 

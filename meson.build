@@ -63,7 +63,7 @@ rel_libdir_from_pkgmoddir = fs.relative_to(pkglibdir, pkgmoddir)
 
 qam_lib = shared_library(
   'pxs1ud_qam',
-  'src/isdbc_native.c',
+  ['src/isdbc_native.c', 'src/iq_unpack.c'],
   c_args: cpu_args,
   dependencies: [m_dep],
   install: true,
@@ -93,13 +93,13 @@ if get_option('isdbc')
   )
   qam_core = static_library(
     'pxs1ud_qam_core',
-    'src/isdbc_native.c',
+    ['src/isdbc_native.c', 'src/iq_unpack.c'],
     c_args: cpu_args,
     install: false,
   )
   isdbc_exe = executable(
     'pxs1ud-isdbc',
-    'src/pxs1ud_isdbc.c',
+    ['src/pxs1ud_isdbc.c', 'src/native_wire.c'],
     c_args: cpu_args + demod_fp_args,
     link_with: qam_core,
     dependencies: [m_dep, threads_dep, dl_dep],
@@ -192,6 +192,11 @@ foreach cli_name, mod_name : entrypoints
 endforeach
 
 devenv = environment()
+soapy_opt = get_option('soapysdr')
+soapy_dep = dependency('SoapySDR', version: '>=0.8', method: 'pkg-config', required: soapy_opt)
+if soapy_dep.found() and add_languages('cpp', native: false, required: soapy_opt)
+  subdir('src/soapy')
+endif
 devenv.prepend('PYTHONPATH', meson.project_source_root())
 devenv.prepend('PATH', meson.current_build_dir())
 devenv.set('PXS1UD_SDR_LIBDIR', meson.current_build_dir())

@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+#pragma once
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+enum class Output { CS8, CS16, CF32 };
+
+// Control operations are serialized by Device. Only the reader and readStream
+// share the sample ring. One worker consumes exactly one native request.
+class RxStream {
+public:
+    explicit RxStream(Output output);
+    ~RxStream();
+    void open(const std::string &endpoint);
+    void start(const std::string &fields);
+    void restart(const std::string &fields);
+    int close();
+    bool connected() const { return input != nullptr; }
+    double rate() const;
+    int read(void *buffer, size_t count, long timeoutUs);
+    const Output output;
+    static constexpr size_t mtu = 16384;
+
+private:
+    void send(const std::string &command);
+    int stop();
+    void receive();
+    void append(const uint8_t *lanes, size_t count, bool wide);
+
+    FILE *input = nullptr;
+    std::thread worker;
+    long long id = 0;
+    mutable std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<int16_t> ring;
+    size_t head = 0, used = 0;
+    bool running = false, stopping = false, overflow = false;
+    int failure = 0;
+    double effectiveRate = 0;
+};

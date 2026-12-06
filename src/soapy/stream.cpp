@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+#include "stream.hpp"
+#include "iq_unpack.h"
+#include "native_wire.h"
+#include <SoapySDR/Errors.h>
+#include <SoapySDR/Logger.hpp>
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+#include <stdexcept>
+#include <string_view>
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace {
+using namespace std::chrono_literals;
+constexpr auto controlTimeout = 10s;
+
+struct Record {
+    char line[4097];
+    wire_header header;
+
+    explicit Record(FILE *input)
+    {
+        if (!fgets(line, sizeof(line), input))
+            throw std::runtime_error("native receiver disconnected or timed out");
+        if (!strchr(line, '\n') || !parse_header(line, &header))
+            throw std::runtime_error("invalid native header");
+    }
+};
+}
+
+RxStream::RxStream(Output output) : output(output), ring(2 * 1024 * 1024) {}
+RxStream::~RxStream() { close(); }
+
+void RxStream::open(const std::string &endpoint)
+{
+    if (connected()) throw std::logic_error("stream is already active");
+    int fd = native_connect(endpoint.c_str(), nullptr);
+    if (fd < 0) throw std::runtime_error("cannot connect to native I/Q endpoint");
+    input = fdopen(fd, "rb");
+    if (!input) {
+        ::close(fd);
+        throw std::runtime_error("cannot open native I/Q reader");
+    }
+    Record ready(input);
+    if (strcmp(ready.header.event, "ready")) throw std::runtime_error("expected native ready");
+}
+
+void RxStream::send(const std::string &command)
+{
+    for (size_t offset = 0; offset < command.size();) {
+        ssize_t n = ::send(fileno(input), command.data() + offset, command.size() - offset, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) throw std::runtime_error("native command write failed");
+        offset += n;
+    }
+}
+
+void RxStream::start(const std::string &fields)
+{
+    std::unique_lock lock(mutex);
+    used = head = 0;
+    overflow = stopping = false;
+    failure = 0;
+    effectiveRate = 0;
+    send("{\"op\":\"stream\",\"id\":" + std::to_string(++id) + "," + fields + "}\n");
+    worker = std::thread(&RxStream::receive, this);
+    running = true;
+    if (!changed.wait_for(lock, controlTimeout, [this]{ return effectiveRate || !running; }) || !effectiveRate)
+        throw std::runtime_error("native stream did not start");
+}
+
+int RxStream::stop()
+{
+    if (!worker.joinable()) return failure;
+    std::unique_lock lock(mutex);
+    if (running) {
+        stopping = true;
+        try {
+            send("{\"op\":\"stop\"}\n");
+        } catch (const std::exception &) {
+            shutdown(fileno(input), SHUT_RDWR);
+        }
+        if (!changed.wait_for(lock, controlTimeout, [this]{ return !running; }))
+            shutdown(fileno(input), SHUT_RDWR);
+    }
+    lock.unlock();
+    worker.join();
+    return failure;
+}
+
+void RxStream::restart(const std::string &fields)
+{
+    if (stop()) throw std::runtime_error("native stream lost");
+    try {
+        start(fields);
+    } catch (...) {
+        // A partially written request or a late start cannot be reused.
+        shutdown(fileno(input), SHUT_RDWR);
+        if (worker.joinable()) worker.join();
+        std::lock_guard lock(mutex);
+        if (!failure) failure = SOAPY_SDR_STREAM_ERROR;
+        used = 0;
+        effectiveRate = 0;
+        changed.notify_all();
+        throw;
+    }
+}
+
+int RxStream::close()
+{
+    if (!input) return 0;
+    int status = stop();
+    fclose(input);
+    input = nullptr;
+    std::lock_guard lock(mutex);
+    failure = 0;
+    effectiveRate = 0;
+    overflow = false;
+    used = 0;
+    return status;
+}
+
+double RxStream::rate() const
+{
+    std::lock_guard lock(mutex);
+    return effectiveRate;
+}
+
+void RxStream::receive()
+{
+    int status = SOAPY_SDR_STREAM_ERROR;
+    try {
+        int format = -1;
+        size_t carry = 0;
+        std::array<uint8_t, 65536 + 12> payload;
+        std::array<uint8_t, (65536 + 12) * 4 / 3> decoded;
+        for (;;) {
+            Record record(input);
+            const auto &h = record.header;
+            std::string_view event(h.event);
+            if (event == "error") {
+                std::string reason = h.reason ? h.reason : "native error";
+                if (!(h.cause && std::string_view(h.cause) == "preempted") &&
+                    reason.find("overrun") != std::string::npos)
+                    status = SOAPY_SDR_OVERFLOW;
+                throw std::runtime_error(reason);
+            }
+            if (h.value[ID] != id) throw std::runtime_error("unexpected native request id");
+            if (event == "start") {
+                auto f = h.value[FORMAT];
+                bool effective = h.value[EFFECTIVE_NUM] >= 0 || h.value[EFFECTIVE_DEN] >= 0;
+                auto num = h.value[effective ? EFFECTIVE_NUM : RATE_NUM];
+                auto den = h.value[effective ? EFFECTIVE_DEN : RATE_DEN];
+                if (format >= 0 || f < 0 || f > 4 || num <= 0 || den <= 0)
+                    throw std::runtime_error("invalid native start");
+                format = int(f);
+                std::lock_guard lock(mutex);
+                effectiveRate = double(num) / den;
+                changed.notify_all();
+            } else if (event == "data") {
+                auto n = h.value[LENGTH];
+                if (format < 0 || n <= 0 || n > 65536 || fread(payload.data() + carry, 1, n, input) != size_t(n))
+                    throw std::runtime_error("invalid or truncated native data");
+                size_t group = format == 4 ? 12 : format == 0 ? 2 : 4;
+                size_t total = carry + n;
+                carry = total % group;
+                size_t bytes = total - carry;
+                const auto *lanes = payload.data();
+                if (format == 4) {
+                    unpack_xor24(lanes, decoded.data(), bytes);
+                    lanes = decoded.data();
+                } else if (format != 0) {
+                    unpack_paired(lanes, decoded.data(), bytes, format);
+                    lanes = decoded.data();
+                }
+                append(lanes, bytes / (format == 4 ? 3 : 2), format == 4);
+                memmove(payload.data(), payload.data() + bytes, carry);
+            } else if (event == "terminal") {
+                if (h.value[OVERRUN] > 0 || h.value[CODE] == 2) {
+                    status = SOAPY_SDR_OVERFLOW;
+                    throw std::runtime_error("native receiver overrun");
+                }
+                std::lock_guard lock(mutex);
+                // The firmware can finish a requested stop with queue_full/busy.
+                if (h.value[CODE] != 0 && !(stopping && (h.value[CODE] == 3 || h.value[CODE] == 5)))
+                    throw std::runtime_error("native receiver failed");
+            } else if (event == "end") {
+                std::lock_guard lock(mutex);
+                if (!stopping || carry) throw std::runtime_error("unexpected native stream end");
+                status = 0;
+                break;
+            } else throw std::runtime_error("unexpected native event");
+        }
+    } catch (const std::exception &e) {
+        SoapySDR::log(SOAPY_SDR_ERROR, std::string("pxs1ud: ") + e.what());
+    }
+    std::lock_guard lock(mutex);
+    failure = status;
+    running = false;
+    if (status) {
+        used = 0;
+        overflow = status == SOAPY_SDR_OVERFLOW;
+    }
+    changed.notify_all();
+}
+
+void RxStream::append(const uint8_t *lanes, size_t count, bool wide)
+{
+    const size_t capacity = ring.size() / 2;
+    std::lock_guard lock(mutex);
+    if (stopping) return;
+    size_t tail = (head + used) % capacity;
+    used += count;
+    if (used > capacity) {
+        head = (head + used - capacity) % capacity;
+        used = capacity;
+        overflow = true;
+    }
+    while (count) {
+        size_t take = std::min(count, capacity - tail);
+        auto dst = ring.data() + 2 * tail;
+        if (wide) {
+            for (size_t i = 0; i < 2 * take; ++i)
+                dst[i] = int16_t(lanes[2*i] | lanes[2*i+1] << 8) * 16;
+            lanes += 4 * take;
+        } else {
+            for (size_t i = 0; i < 2 * take; ++i) dst[i] = int8_t(lanes[i]) * 256;
+            lanes += 2 * take;
+        }
+        count -= take;
+        tail = 0;
+    }
+    changed.notify_all();
+}
+
+int RxStream::read(void *buffer, size_t count, long timeoutUs)
+{
+    std::unique_lock lock(mutex);
+    if (!changed.wait_for(lock, std::chrono::microseconds(timeoutUs), [this]{ return used || overflow || failure; }))
+        return SOAPY_SDR_TIMEOUT;
+    if (overflow) {
+        overflow = false;
+        return SOAPY_SDR_OVERFLOW;
+    }
+    if (failure) return SOAPY_SDR_STREAM_ERROR;
+    count = std::min({count, used, ring.size()/2 - head});
+    const auto *src = ring.data() + 2 * head;
+    if (output == Output::CS16) memcpy(buffer, src, count * 2 * sizeof(int16_t));
+    else if (output == Output::CS8) {
+        auto *dst = static_cast<uint8_t *>(buffer);
+        for (size_t i = 0; i < count * 2; ++i) dst[i] = uint16_t(src[i]) >> 8;
+    } else {
+        auto *dst = static_cast<float *>(buffer);
+        for (size_t i = 0; i < count * 2; ++i) dst[i] = src[i] / 32768.0f;
+    }
+    head = (head + count) % (ring.size()/2);
+    used -= count;
+    return int(count);
+}

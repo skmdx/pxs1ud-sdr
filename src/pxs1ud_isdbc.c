@@ -5,13 +5,11 @@
  * and writes 188B TS packets to stdout.
  */
 #define _POSIX_C_SOURCE 200809L
-#include <arpa/inet.h>
 #include <ctype.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
-#include <netdb.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -22,12 +20,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/un.h>
-#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include "iq_unpack.h"
+#include "native_wire.h"
 #if defined(__AVX2__) && defined(__FMA__)
 #include "isdbc_xor24.h"  /* IWYU pragma: keep */
 #endif
@@ -38,8 +36,6 @@ struct qam_metrics_raw {
     uint64_t cc_checked, cc_errors, scrambled, pid_classes[8];
     double power, error;
 };
-extern void unpack_xor24(const uint8_t *restrict input, uint8_t *restrict output, size_t size);
-extern void unpack_paired(const uint8_t *restrict input, uint8_t *restrict output, size_t size, int format);
 extern void *qam_create_slots(void *ctx, uint8_t *(*buffer)(void *, const uint8_t *),
                               void (*deliver)(void *, const uint8_t *));
 extern void qam_destroy(void *s);
@@ -188,181 +184,10 @@ static int write_all(int fd, const void *buf, size_t n)
     return 0;
 }
 
-static int connect_endpoint(const char *endpoint)
+static bool watch_receiver(int fd)
 {
-    if (!strcmp(endpoint, "auto")) {
-        char user_sock[64];
-        snprintf(user_sock, sizeof(user_sock), "/run/user/%lu/pxs1ud-iq.sock", (unsigned long)getuid());
-        char xdg_sock[sizeof(((struct sockaddr_un *)0)->sun_path)];
-        const char *runtime = getenv("XDG_RUNTIME_DIR");
-        int xn = runtime && *runtime == '/'
-                     ? snprintf(xdg_sock, sizeof(xdg_sock), "%s/pxs1ud-iq.sock", runtime)
-                     : 0;
-        const char *candidates[] = {
-            (xn > 0 && (size_t)xn < sizeof(xdg_sock)) ? xdg_sock : NULL,
-            "/run/pxs1ud/pxs1ud-iq.sock",
-            user_sock,
-        };
-        for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
-            if (!candidates[i])
-                continue;
-            int fd = connect_endpoint(candidates[i]);
-            if (fd >= 0 || g_stop)
-                return fd;
-        }
-        endpoint = "127.0.0.1:1235";
-    }
-    if (endpoint[0] == '/') {
-        struct sockaddr_un addr = { .sun_family = AF_UNIX };
-        if (strlen(endpoint) >= sizeof(addr.sun_path))
-            return -1;
-        strcpy(addr.sun_path, endpoint);
-        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-        if (fd < 0)
-            return -1;
-        receiver_fd = fd;
-        struct timeval tv = {10, 0};
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        if (!g_stop && !connect(fd, (struct sockaddr *)&addr, sizeof(addr)))
-            return fd;
-        close_receiver(fd);
-        return -1;
-    }
-    const char *colon = strrchr(endpoint, ':');
-    if (!colon || colon == endpoint)
-        return -1;
-    char host[256];
-    size_t hlen = (size_t)(colon - endpoint);
-    if (hlen >= sizeof(host))
-        return -1;
-    memcpy(host, endpoint, hlen);
-    host[hlen] = '\0';
-    if (host[0] == '[' && hlen >= 2 && host[hlen - 1] == ']') {
-        memmove(host, host + 1, hlen - 2);
-        host[hlen - 2] = '\0';
-    }
-    const char *port = colon + 1;
-
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(host, port, &hints, &res) != 0)
-        return -1;
-
-    int fd = -1;
-    for (struct addrinfo *ai = res; ai && !g_stop; ai = ai->ai_next) {
-        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0)
-            continue;
-        receiver_fd = fd;
-        struct timeval tv = {10, 0};
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        if (!g_stop && connect(fd, ai->ai_addr, ai->ai_addrlen) == 0)
-            break;
-        close_receiver(fd);
-        fd = -1;
-    }
-    freeaddrinfo(res);
-    return fd;
-}
-
-/* The native server emits a flat JSON object of strings and nonnegative
- * integers. Parse one complete header before interpreting any payload bytes. */
-enum wire_field { ID, HZ, RATE_NUM, RATE_DEN, FORMAT, BANKS, DECIM, SHIFT, LENGTH,
-                  RECEIVED, OVERRUN, CODE, WIRE_FIELDS };
-typedef struct {
-    const char *event, *profile, *cause;
-    long long value[WIRE_FIELDS];
-} wire_header;
-
-static char *skip_space(char *p)
-{
-    while (isspace((unsigned char)*p))
-        p++;
-    return p;
-}
-
-static char *wire_string(char **cursor)
-{
-    char *p = *cursor;
-    if (*p++ != '"')
-        return NULL;
-    char *start = p;
-    while ((unsigned char)*p >= 0x20 && *p != '"') {
-        if (*p++ == '\\') {
-            if (*p == 'u') {
-                p++;
-                for (int i = 0; i < 4; i++)
-                    if (!isxdigit((unsigned char)*p++))
-                        return NULL;
-            } else if (!*p || !strchr("\"\\/bfnrt", *p++)) {
-                return NULL;
-            }
-        }
-    }
-    if (*p != '"')
-        return NULL;
-    *p++ = '\0';
-    *cursor = p;
-    return start;
-}
-
-static bool parse_header(char *line, wire_header *h)
-{
-    static const char *const names[WIRE_FIELDS] = {
-        "id", "hz", "rate_num", "rate_den", "format", "banks", "decim", "shift",
-        "n", "received", "overrun", "code"
-    };
-    h->event = h->profile = h->cause = NULL;
-    for (int i = 0; i < WIRE_FIELDS; i++)
-        h->value[i] = -1;
-    char *p = skip_space(line);
-    if (*p++ != '{')
-        return false;
-    for (;;) {
-        p = skip_space(p);
-        char *key = wire_string(&p);
-        p = skip_space(p);
-        if (!key || *p++ != ':')
-            return false;
-        p = skip_space(p);
-        if (*p == '"') {
-            char *s = wire_string(&p);
-            if (!s)
-                return false;
-            const char **field = !strcmp(key, "event") ? &h->event :
-                                 !strcmp(key, "profile") ? &h->profile :
-                                 !strcmp(key, "cause") ? &h->cause : NULL;
-            if (field) {
-                if (*field)
-                    return false;
-                *field = s;
-            }
-        } else {
-            if (!isdigit((unsigned char)*p) || (*p == '0' && isdigit((unsigned char)p[1])))
-                return false;
-            errno = 0;
-            long long n = strtoll(p, &p, 10);
-            if (errno)
-                return false;
-            for (int i = 0; i < WIRE_FIELDS; i++) {
-                if (!strcmp(key, names[i])) {
-                    if (h->value[i] >= 0)
-                        return false;
-                    h->value[i] = n;
-                    break;
-                }
-            }
-        }
-        p = skip_space(p);
-        if (*p == '}')
-            return h->event && !*skip_space(p + 1);
-        if (*p++ != ',')
-            return false;
-    }
+    receiver_fd = fd;
+    return !g_stop;
 }
 
 /* Public method-table prefixes in libaribb25.so.0, loaded only for --b25. */
@@ -1773,7 +1598,7 @@ static int open_stream(const char *endpoint, uint64_t hz, const capture_profile 
     char line[4097];
 
     for (int attempt = 0; attempt <= max_busy_retries && !g_stop; attempt++) {
-        int fd = connect_endpoint(endpoint);
+        int fd = native_connect(endpoint, watch_receiver);
         if (fd < 0) {
             fprintf(stderr, "pxs1ud-isdbc: failed to connect to %s: %s\n", endpoint, strerror(errno));
             return -1;
