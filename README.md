@@ -16,7 +16,7 @@ PLEX PX-S1UD（USB ID `3275:0080`、Siano SMS2270 RIO）で広帯域 I/Q キャ�
 | `fir4` | 6.0 Msps | 8 bit | 12.0 MB/s | チューナ側の 4 タップ対称 FIR フィルタによる 1/2 間引き |
 | `stride` | 12.0 Msps ÷ 間引き比 | 8 bit | 6.0–24.0 MB/s | `capture` コマンドのデフォルト（間引き比 `1–4`、ビットシフト `0–4`） |
 
-12 Msps 系プロファイル（`raw12` / `full12` / `fir4` / `stride`）では、純正ファームウェアのスプリアス回避によって選局時にサンプルクロックが変動することがあるため、記録メタデータおよび配信ヘッダには選局後の実効サンプルレートを出力します。ハードウェア上の制約（クロック構成・USB 2.0 実効帯域・ARC700 処理時間・RF/IF 特性・ゲイン制御）の詳細は [docs/hardware-limits.md](docs/hardware-limits.md) を参照してください。
+12 Msps 系プロファイル（`raw12` / `full12` / `fir4` / `stride`）では、純正ファームウェアのスプリアス回避によって選局時にサンプルクロックが変動することがあるため、記録メタデータおよび配信ヘッダには選局後の実効サンプルレートを出力します。SoC・RF・USB・メモリマップ・レジスタ一覧を含む全体仕様は [docs/hardware-spec.md](docs/hardware-spec.md)、I/Q 連続取得の限界（クロック構成・USB 2.0 実効帯域・ARC700 処理時間・RF/IF 特性・ゲイン制御の詳細実測）は [docs/hardware-limits.md](docs/hardware-limits.md) を参照してください。
 
 ## 必要環境とビルド
 
