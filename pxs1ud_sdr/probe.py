@@ -71,6 +71,7 @@ class UsbReader:
     def __init__(self, lib, ptr):
         self.lib, self.ptr = lib, ptr
         self.buffer = ctypes.create_string_buffer(65536)
+        self.view = memoryview(self.buffer).cast("B")
         self.queue_depth = lib.usb_queue_depth()
 
     def __call__(self, timeout_ms=250):
@@ -79,7 +80,8 @@ class UsbReader:
             raise TimeoutError("USB IN timeout")
         if size < 0:
             raise OSError(f"USB IN failed (libusb {size})")
-        return response(self.buffer[:size], 512)
+        # Data frames are borrowed until the next USB read. FrameWriter owns the queued copy.
+        return response(self.view[:size], 512)
 
 
 class ForwardPlan(ctypes.Structure):
@@ -115,7 +117,7 @@ def receiver():
                 except TimeoutError:
                     continue
                 if (tag, src, dst) == (kind + 1, 11, 0):
-                    return payload
+                    return bytes(payload)
             raise TimeoutError(f"no response to {kind}")
 
         yield request, send, read
@@ -218,7 +220,7 @@ class FrameWriter:
                 buf, length = entry
                 data = buf[:length]
                 if self.fmt is not None:
-                    data = unpack_iq(bytes(data), self.fmt)
+                    data = unpack_iq(data, self.fmt)
                 if self.output.write(data) != len(data):
                     raise OSError("short output write")
                 self.free.put(buf)
@@ -337,8 +339,8 @@ def collect(send, read, output, meta, stop=None, canonical=False, end_of_data=No
                 tag, src, dst, flags, body = read(ms)
             except TimeoutError:
                 continue
-        if (tag, src, dst) == (504, 11, 0) and body.startswith(pack(STREAM)):
-            if terminal or len(body) != len(prefix) + TERMINAL.size or not body.startswith(prefix) or flags:
+        if (tag, src, dst) == (504, 11, 0) and body[:4] == pack(STREAM):
+            if terminal or len(body) != len(prefix) + TERMINAL.size or body[:len(prefix)] != prefix or flags:
                 raise ValueError("invalid terminal response")
             (code, stage, packed, sent, frames, done, ticks, first, minimum, maximum, total,
              cursor, producer, sysclk, multiplier) = TERMINAL.unpack_from(body, len(prefix))
@@ -380,7 +382,7 @@ def collect(send, read, output, meta, stop=None, canonical=False, end_of_data=No
             count = min(banks_per_frame, banks - seq + 1) if banks else banks_per_frame
             expected = DATA.pack(BLOCK, meta["id"], seq, count, meta["hz"], header_format) if count > 0 else b""
             if ((flags & ~0x300) != 5 or not expected or len(body) != DATA.size + count * profile.bank_bytes
-                    or not body.startswith(expected)):
+                    or body[:DATA.size] != expected):
                 raise ValueError(f"invalid block, expected sequence {seq}")
             if write_error is None:
                 try:

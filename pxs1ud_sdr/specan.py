@@ -772,7 +772,7 @@ def _resolve_measure_plan(options):
             min_banks = math.ceil(n / raw14.words)
             patched["banks"] = max(plan.banks, min_banks)
         elif subspan:
-            factor = min(6, max(1, round(float(raw14.rate) / subspan)))
+            factor = min(iq.MAX_FACTOR, max(1, round(float(raw14.rate) / subspan)))
         else:
             factor = 1
         options = patched
@@ -1050,6 +1050,11 @@ def measure(endpoint, options):
 
 def handler(endpoint):
     root = data_path("web")
+    fir_options = []
+    for rate, (profile, factor) in sorted(wire.RATES.items()):
+        if factor > 1:
+            label = f"{rate / 1e6:g} Msps" if rate >= 1_000_000 else f"{rate / 1000:g} ksps"
+            fir_options.append(f'<option value="{rate}" data-profile="{profile}">{label} FIR</option>')
 
     class Analyzer(BaseHTTPRequestHandler):
         def _read_json(self):
@@ -1073,6 +1078,8 @@ def handler(endpoint):
                 return
             filename, kind = files[self.path]
             data = (root / filename).read_bytes()
+            if filename == "index.html":
+                data = data.replace(b"<!-- FIR options -->", "".join(fir_options).encode())
             self.send_response(200)
             self.send_header("Content-Type", kind + "; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))

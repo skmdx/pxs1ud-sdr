@@ -41,9 +41,6 @@ const presets = [
   ['TV', 470, 710],
   ['LTE', 850, 960],
 ];
-for (const rate of [1, 1.2, 1.5, 2, 3]) {
-  el('subspans').append(new Option(rate.toFixed(1) + ' Msps FIR', String(rate * 1e6)));
-}
 
 function clampFreqMhz(mhz) {
   return Math.min(Number(el('hz').max), Math.max(Number(el('hz').min), mhz));
@@ -78,7 +75,8 @@ function loCandidateGridMhz(mhz) {
 }
 
 function isSel8Profile() {
-  const prof = el('profile').value;
+  const option = el('profile').selectedOptions[0];
+  const prof = option.dataset.profile || option.value;
   return !['raw14', 'raw16', 'raw19', 'full2p4'].includes(prof);
 }
 

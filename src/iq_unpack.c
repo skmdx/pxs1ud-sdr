@@ -95,6 +95,7 @@ typedef __m128i fir_vec;
 
 #ifdef __SSE2__
 enum { FIR_BATCH = 4 };
+_Static_assert(FIR_PAD >= sizeof(fir_vec) / sizeof(int16_t) - 1, "FIR SIMD tail needs padding");
 
 static inline fir_vec fir_load(const int16_t *p)
 {
@@ -117,7 +118,7 @@ static inline int32_t fir_sum(fir_vec v)
 enum { FIR_BATCH = 1 };
 #endif
 
-/* Inputs are in [-2048, 2047] or [-128, 127]. For factors 2..6 the Q15
+/* Inputs are in [-2048, 2047] or [-128, 127]. For factors 2..10 the Q15
  * taps have L1 norm <= 68156. Every partial sum fits in int32_t, so
  * grouping adjacent products gives the same integer result as the scalar FIR. */
 static inline void fir_iq(const struct decimator *s, unsigned p, unsigned outputs,

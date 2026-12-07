@@ -11,7 +11,8 @@ FREQ_MIN, FREQ_MAX = iq.FREQ_MIN, iq.FREQ_MAX
 MAX_LINE = 4096
 RATES = {
     round(iq.PROFILES[name].rate / factor): (name, factor)
-    for name, factors in (("full2p4", (1,)), ("fir4", (1, 2, 3, 4, 5, 6)), ("raw12", (1,)), ("raw14", (1,)), ("raw16", (1,)), ("raw19", (1,)))
+    for name, factors in (("full2p4", (1, 2, 3, 4, 5, 6, 8, 10)), ("fir4", (1, 2, 3, 4, 6)),
+                          ("raw12", (1,)), ("raw14", (1,)), ("raw16", (1,)), ("raw19", (1,)))
     for factor in factors
 }
 

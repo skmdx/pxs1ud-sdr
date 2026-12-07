@@ -88,15 +88,16 @@ void batches(Device &d, Stream *s, T scale)
 void decimation(Device &d, Stream *s, const std::string &output, int format, int factor)
 {
     auto capture = [&] {
-        check(d.getSampleRate(rx, 0) == 35000000.0 / 3 / factor, "effective FIR rate");
+        double wireRate = format == 2 ? 2.4e6 : 35000000.0 / 3;
+        check(d.getSampleRate(rx, 0) == wireRate / factor, "effective FIR rate");
         std::vector<IQ> result;
-        for (int i = 0; i < 2068; i += factor) result.push_back(sample(d, s, output));
+        for (int i = 0; i < 2100; i += factor) result.push_back(sample(d, s, output));
         drained(d, s);
         return result;
     };
     const auto single = capture();
     const auto peak = std::max_element(single.begin(), single.begin() + 900 / factor);
-    check(peak - single.begin() == 300 / factor + 28, "FIR impulse phase");
+    check(peak - single.begin() == 360 / factor + 28, "FIR impulse phase");
     const float hi = format == 2 && output != "CS8" ? 32752 : 32512;
     check(single.at(900 / factor + 57) == IQ{hi, -32768}, "FIR positive DC");
     check(single.at(1500 / factor + 57) == IQ{-32768, hi}, "FIR negative DC");

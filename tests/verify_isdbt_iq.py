@@ -77,8 +77,11 @@ def host(work, isdbc_exe):
     lanes12 = (groups.view("<i2")<<4>>4).reshape(-1,2)
     assert iq.unpack_iq(xor24(lanes12), iq.XOR24_12BIT) == lanes12.tobytes()
     with io.BytesIO() as sink:
+        packet = memoryview(bytearray(17))
         with probe.FrameWriter(sink, 4096, 256) as writer:
-            for i in range(256): writer.write(bytes([i])*17)
+            for i in range(256):
+                packet[:] = bytes([i]) * len(packet)
+                writer.write(packet)
         assert sink.getvalue() == b"".join(bytes([i])*17 for i in range(256))
     class FailedSink(io.BytesIO):
         def write(self,data):
@@ -137,7 +140,7 @@ def host(work, isdbc_exe):
                 if packet is None:
                     time.sleep(timeout/1000)
                     raise TimeoutError
-                return packet
+                return (*packet[:4], memoryview(packet[4]))
             setattr(read, "queue_depth", 16)
             out = io.BytesIO()
             probe.collect(send, read, out, m, stop=stop, canonical=canonical)
@@ -383,8 +386,9 @@ def verify_fir_outputs(samples, factor, taps):
         assert rounded.min() < -32768 and rounded.max() > 32767
     s16 = rounded.clip(-32768, 32767).astype("i2")
     f32 = acc.astype("f4") * np.float32(1 / (32768 * full_scale))
-    u8 = None
-    if not wide:
+    if wide:
+        u8 = ((s16.astype("i4") >> 8) + 128).astype("u1")
+    else:
         biased = (acc + 16384) // 32768 + 128
         if factor > 1:
             assert biased.min() < 0 and biased.max() > 255
@@ -407,8 +411,7 @@ def verify_fir_outputs(samples, factor, taps):
             wire, fmt = ((xor24(block), iq.XOR24_12BIT) if wide else
                          (rotated_pairs(block), iq.SIGNED_ROTATED))
             assert cf.complex_float(wire, fmt) == f32[start:end].tobytes()
-            if u8 is not None:
-                assert uc.convert(lanes) == u8[start:end].tobytes()
+            assert uc.convert(lanes, wide) == u8[start:end].tobytes()
             start = end
 
 
@@ -421,7 +424,7 @@ def verify_rtl_dsp():
     wide[:512] = [-2048, 2047]
     wide[512:1024] = [2047, -2048]
     samples = (wide >> 4).astype("i1")
-    for factor in range(1, 7):
+    for factor in range(1, 11):
         if factor == 1:
             for lanes in (samples, wide):
                 verify_fir_outputs(lanes, factor, np.array([32768], dtype="i4"))
@@ -430,33 +433,40 @@ def verify_rtl_dsp():
         taps = np.sinc(.9 / factor * (np.arange(n+1) - n/2)) * np.blackman(n+1)
         taps = np.rint(32768 * taps / taps.sum()).astype("i4")
         taps[n//2] += 32768-taps.sum()
-        assert 2048 * np.abs(taps).sum() + 1024 <= np.iinfo(np.int32).max
+        l1 = np.abs(taps).sum()
+        assert taps.sum() == 32768 and np.abs(taps).max() <= 32767
+        assert max(2048 * l1 + 1024, 128 * l1 + (128 << 15) + 16384) <= np.iinfo(np.int32).max
         for lanes in (samples, wide):
             verify_fir_outputs(lanes, factor, taps)
         f, h = freqz(taps / 32768, worN=32768, fs=1)
         ripple = max(abs(20*np.log10(abs(h[f<=.4/factor]))))
         stop_db = -20*np.log10(max(abs(h[f>=.5/factor])))
         assert ripple < .1 and stop_db >= 45, (factor, ripple, stop_db)
-        print(f"FIR /{factor}: passband ±{ripple:.3f} dB, rejection {stop_db:.1f} dB")
+        print(f"FIR /{factor}: Q15 L1 {l1}, passband ±{ripple:.3f} dB, rejection {stop_db:.1f} dB")
+    assert {r for r, (p, _) in rtl.RATES.items() if p == "full2p4"} == {
+        2_400_000, 1_200_000, 800_000, 600_000, 480_000, 400_000, 300_000, 240_000}
     for rate, (name, factor) in rtl.RATES.items():
-        fmt = iq.PROFILES[name].wire_format
+        profile = iq.PROFILES[name]
+        fmt = profile.wire_format
         is_wide = fmt == iq.XOR24_12BIT
-        convert = iq.IQDecimator(factor).convert
         if is_wide:
-            w_samples = wide[:len(samples)]
-            wire = xor24(w_samples)
-            unpacked = iq.unpack_iq(wire, fmt)
-            assert unpacked == w_samples.astype("<i2").tobytes()
-            assert convert(unpacked, True) == np.asarray((w_samples >> 4) ^ 128, dtype="u1").tobytes()
+            wire = xor24(wide)
+            assert iq.unpack_iq(wire, fmt) == wide.astype("<i2").tobytes()
         elif fmt == iq.SIGNED_ROTATED:
             wire = rotated_pairs(samples)
             assert iq.unpack_iq(wire, fmt) == samples.tobytes()
         else:
             wire = (samples.reshape(-1,4)[:,[0,2,1,3]].view("u1") ^ 128).tobytes()
             assert iq.unpack_iq(wire, fmt) == samples.tobytes()
+        frame_size = profile.frame_banks(0) * profile.bank_bytes
+        frames = [memoryview(bytearray(wire[i:i+frame_size])) for i in range(0, len(wire), frame_size)]
+        convert = iq.IQDecimator(factor).cu8_converter(profile)
+        expected = iq.IQDecimator(factor).convert(iq.unpack_iq(wire, fmt), is_wide)
+        assert b"".join(bytes(convert(frame)) for frame in frames) == expected
         start = time.perf_counter()
         for _ in range(96):
-            convert(iq.unpack_iq(wire, fmt), is_wide)
+            for frame in frames:
+                convert(frame)
         throughput = 96*len(samples)/(time.perf_counter()-start)
         print(f"u8 {rate} samples/s: {throughput/1e6:.1f} input Msps")
         assert throughput > rate*factor, (rate, throughput)
@@ -465,8 +475,10 @@ def verify_rtl_dsp():
 def verify_rtl_protocol():
     from contextlib import nullcontext
     from unittest.mock import patch
+    import fcntl
     import queue
     import socket
+    import termios
     import threading
     rtl = rtl_tcp
     with (patch.object(sys, "argv", ["pxs1ud-rtl-tcp", "--lpf", "7", "--port", "0", "--iq-port", "0"]),
@@ -479,6 +491,7 @@ def verify_rtl_protocol():
     shutdown = threading.Event()
     def capture(config, client, stop):
         assert (config.lna, config.mixer, config.lpf) == (2, 6, 1)
+        assert client.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) == 1
         events.put(("tune", config.tuned, config.rate))
         client.sendall(bytes((128,129)))
         stop.wait()
@@ -491,6 +504,7 @@ def verify_rtl_protocol():
         try:
             with socket.create_connection(address,timeout=3) as c:
                 assert c.recv(12,socket.MSG_WAITALL) == struct.pack(">4sII",b"RTL0",5,23)
+                time.sleep(.20)  # A high-RTT first SET_FREQ must win over the 100 MHz default.
                 burst = b"".join(rtl.COMMAND.pack(k,v) for k,v in
                                  [(2,2_390_000),(1,335_000_000),(5,0xfffffffe),(3,1),(4,12)])
                 c.sendall(burst[:7]); c.sendall(burst[7:])
@@ -505,9 +519,13 @@ def verify_rtl_protocol():
                 assert events.get(timeout=3)==("tune",787_998_424,14_800_000)
                 assert c.recv(2,socket.MSG_WAITALL)==bytes((128,129))
                 with socket.create_connection(address,timeout=3) as second:
+                    second.settimeout(1)  # gr-osmosdr's read timeout
                     assert second.recv(12,socket.MSG_WAITALL) == rtl.HEADER
                     assert c.recv(1) == b""
                     assert events.get(timeout=3) == ("idle",)
+                    assert second.recv(2, socket.MSG_WAITALL) == bytes((128,129))
+                    assert events.get(timeout=1) == ("tune",100_000_000,2_400_000)
+                assert events.get(timeout=1) == ("idle",)
         finally:
             shutdown.set()
             thread.join(4)
@@ -544,19 +562,30 @@ def verify_rtl_protocol():
     tx.reset()  # retune discards stale tail except 1 byte needed to close the odd (I, Q) pair
     assert tx.send_frame(lambda: payload(b"\x10\x20\x30\x40")) is True
     assert bytes(fake.sent) == b"\x01\x02\x03\x04\x10\x20\x30\x40" and len(fake.sent) % 2 == 0
-    # Verify real CPython non-blocking socket drops without raising TimeoutError when peer stops reading.
-    writer_sock, reader_sock = socket.socketpair()
-    with writer_sock, reader_sock:
-        writer_sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
-        reader_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-        writer_sock.setblocking(False)
-        live = rtl.LiveSender(writer_sock)
-        t0 = time.monotonic()
-        dropped = 0
-        for _ in range(200):
-            if not live.send_frame(lambda: b"\x80\x80" * 2048):
-                dropped += 1
-        assert dropped > 0 and time.monotonic() - t0 < 0.2
+    assert (tx.sent_frames, tx.dropped_frames, tx.sent_bytes) == (1, 2, len(fake.sent))
+    # A TCP peer with a closed receive window must leave only a bounded Send-Q.
+    with socket.create_server(("127.0.0.1", 0)) as listener, socket.socket() as peer:
+        peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+        peer.connect(listener.getsockname())
+        frame = bytes(21760)  # One full2p4 frame in cu8
+        def flood(settings, client, stop, sender):
+            for _ in range(512):
+                sender.send_frame(lambda: frame)
+            peer.shutdown(socket.SHUT_WR)
+            stop.wait(1)
+
+        with (listener.accept()[0] as sock, patch.object(rtl, "receive", flood),
+              patch.object(rtl.LOG, "warning") as warning):
+            peer.sendall(rtl.COMMAND.pack(1, 399_100_000))
+            rtl.session(sock, threading.Event(), flood)
+            queued, = struct.unpack("i", fcntl.ioctl(sock, termios.TIOCOUTQ, bytes(4)))
+            assert 0 < queued <= 288 * 1024, queued
+            warning.assert_called_once()
+            _, sent, dropped, written = warning.call_args.args
+            assert 0 < sent < 512 and sent + dropped == 512
+            assert sent * len(frame) <= written < (sent + 1) * len(frame)
+        assert peer.recv(len(rtl.HEADER), socket.MSG_WAITALL) == rtl.HEADER
+        assert sum(map(len, iter(lambda: peer.recv(65536), b""))) == written
     print("rtl_tcp protocol, retune, exclusion and backpressure alignment passed")
 
 
@@ -1498,8 +1527,12 @@ def verify_demodulator():
         assert direct.profile == "full2p4" and factor == 1 and direct.lpf == 2 and opts_d["lpf"] == 2
     opts_sub, plan_sub, fac_sub, _, _ = analyzer._resolve_measure_plan(dict(op="stream", profile="raw12", subspan=3_000_000, hz=89_100_000))
     assert plan_sub.profile == "raw14" and fac_sub == 5 and plan_sub.lpf == 2 and opts_sub["lpf"] == 2
-    opts_1m, plan_1m, fac_1m, _, _ = analyzer._resolve_measure_plan(dict(op="stream", profile="raw12", subspan=1_200_000, hz=81_200_000))
-    assert fac_1m == 5 and plan_1m.lpf == 1 and opts_1m["lpf"] == 1
+    _, shifted, factor, _, _ = analyzer._resolve_measure_plan(dict(op="stream", subspan=1_000_000, hz=89_100_000))
+    assert shifted.profile == "raw14" and factor == 10
+    for rate, (name, factor) in wire.RATES.items():
+        if name == "full2p4" and factor > 1:
+            opts, plan, fac, _, _ = analyzer._resolve_measure_plan(dict(op="stream", subspan=rate, hz=89_100_000))
+            assert (plan.profile, fac, plan.lpf, opts["lpf"]) == (name, factor, 1, 1)
     opts_fir, plan_fir, _, _, _ = analyzer._resolve_measure_plan(dict(op="stream", profile="fir4", hz=81_200_000))
     assert plan_fir.profile == "fir4" and plan_fir.lpf == 4 and opts_fir["lpf"] == 4
     opts_ov, plan_ov, _, _, _ = analyzer._resolve_measure_plan(dict(op="stream", profile="raw12", subspan=1_200_000, hz=81_200_000, lpf=5))

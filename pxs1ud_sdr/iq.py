@@ -133,6 +133,7 @@ class Profile:
 
 
 OFFSET_PAIRED, SIGNED_ROTATED, XOR24_12BIT = range(3)
+MAX_FACTOR = 10
 RAW_SLOTS = (0x8000,) * 3
 PROFILES = {
     "fir4": Profile(0, 8, 180000000, 4080, 3, BACKUP, (0x4100,) * 3, 2),
@@ -205,18 +206,33 @@ def overlay_bytes() -> bytes:
     return data_path("isdbt_iq.bin").read_bytes()
 
 
+def _wire_samples(size, fmt):
+    if fmt == XOR24_12BIT:
+        if size % 12:
+            raise ValueError("incomplete XOR24 quartet")
+        return size // 3
+    if fmt not in (OFFSET_PAIRED, SIGNED_ROTATED) or size % 4:
+        raise ValueError("invalid paired I/Q payload")
+    return size // 2
+
+
+def _unpack_into(data, fmt, output):
+    if not len(data):
+        return
+    src = data
+    if isinstance(data, memoryview):
+        src = bytes(data) if data.readonly else ctypes.addressof(ctypes.c_char.from_buffer(data))
+    if fmt == XOR24_12BIT:
+        native("qam").unpack_xor24(src, output, len(data))
+    else:
+        native("qam").unpack_paired(src, output, len(data), fmt)
+
+
 def unpack_iq(data, fmt):
     """Convert wire bytes to interleaved signed lanes (s8 or little-endian s16)."""
-    if fmt == XOR24_12BIT:
-        if len(data) % 12:
-            raise ValueError("incomplete XOR24 quartet")
-        output = ctypes.create_string_buffer(len(data) // 3 * 4)
-        native("qam").unpack_xor24(data, output, len(data))
-        return output.raw
-    if fmt not in (OFFSET_PAIRED, SIGNED_ROTATED) or len(data) % 4:
-        raise ValueError("invalid paired I/Q payload")
-    output = ctypes.create_string_buffer(len(data))
-    native("qam").unpack_paired(data, output, len(data), fmt)
+    samples = _wire_samples(len(data), fmt)
+    output = ctypes.create_string_buffer(samples * (4 if fmt == XOR24_12BIT else 2))
+    _unpack_into(data, fmt, output)
     return output.raw
 
 
@@ -248,12 +264,31 @@ class IQDecimator:
     """One stream of signed I/Q, with shared FIR history and output phase."""
 
     def __init__(self, factor):
-        if factor not in range(1, 7):
-            raise ValueError("decimation must be 1..6")
+        if factor not in range(1, MAX_FACTOR + 1):
+            raise ValueError(f"decimation must be 1..{MAX_FACTOR}")
         self.factor = factor
         self.lib = native("qam")
         self.state = ctypes.create_string_buffer(self.lib.iq_decimator_size())
         self.lib.iq_decimator_init(self.state, factor)
+
+    def cu8_converter(self, profile):
+        """Convert one wire frame. The returned view is valid until the next conversion."""
+        fmt = profile.wire_format
+        wide = fmt == XOR24_12BIT
+        capacity = max(profile.slot_sizes) // profile.sample_bytes
+        lanes = ctypes.create_string_buffer(capacity * (4 if wide else 2))
+        out = ctypes.create_string_buffer(2 * ((capacity + self.factor - 1) // self.factor))
+        view = memoryview(out).cast("B")
+
+        def convert(data):
+            samples = _wire_samples(len(data), fmt)
+            if samples > capacity:
+                raise ValueError("wire frame exceeds profile slot size")
+            _unpack_into(data, fmt, lanes)
+            n = self.lib.iq_to_u8_decim(self.state, lanes, out, samples, wide)
+            return view[:n]
+
+        return convert
 
     def convert(self, lanes, wide=False) -> bytes:
         width = 4 if wide else 2

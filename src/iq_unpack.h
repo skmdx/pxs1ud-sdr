@@ -15,7 +15,7 @@ enum wire_format { WIRE_OFFSET_PAIRED, WIRE_SIGNED_ROTATED, WIRE_XOR24_12BIT };
 void unpack_xor24(const uint8_t *input, uint8_t *output, size_t size);
 void unpack_paired(const uint8_t *input, uint8_t *output, size_t size, int format);
 
-enum { MAX_FACTOR = 6, FIR_HISTORY = 56 * MAX_FACTOR, IQ_BLOCK = 1024, FIR_PAD = 15 };
+enum { MAX_FACTOR = 10, FIR_HISTORY = 56 * MAX_FACTOR, IQ_BLOCK = 1024, FIR_PAD = 15 };
 struct decimator {
     unsigned factor, history, phase;
     unsigned first_tap, last_tap;

@@ -97,7 +97,9 @@ class LiveSender:
     def __init__(self, client):
         self.client = client
         self.pending = memoryview(b"")
+        self._pending_frame = False
         self.last_send = time.monotonic()
+        self.sent_frames = self.dropped_frames = self.sent_bytes = 0
 
     def _flush(self):
         while self.pending:
@@ -108,19 +110,30 @@ class LiveSender:
             if not sent:
                 raise BrokenPipeError("rtl_tcp peer closed")
             self.pending = self.pending[sent:]
+            self.sent_bytes += sent
             self.last_send = time.monotonic()
+        if self._pending_frame:
+            self.sent_frames += 1
+            self._pending_frame = False
         return True
 
-    def send_frame(self, make_payload):
+    def send_frame(self, make_payload, *args):
         if not self._flush():
+            self.dropped_frames += 1
             return False
-        self.pending = memoryview(make_payload())
+        # The converter can now reuse the buffer that backed the preceding frame.
+        self.pending = memoryview(make_payload(*args))
+        self._pending_frame = True
         self._flush()
         return True
 
-    def reset(self):
-        # Drop stale queued samples on retune, keeping at most 1 byte to finish an odd partial I/Q pair.
-        self.pending = self.pending[:1] if len(self.pending) & 1 else memoryview(b"")
+    def reset(self, *, closing=False):
+        # On retune, keep the Q byte if the peer already has its I byte.
+        keep = 0 if closing else len(self.pending) % 2
+        if len(self.pending) > keep:
+            self.dropped_frames += int(self._pending_frame)
+            self._pending_frame = False
+            self.pending = self.pending[:keep]
 
 
 def enable_keepalive(client):
@@ -135,15 +148,13 @@ def enable_keepalive(client):
 
 def receive(settings, client, stop, sender=None):
     name, factor = RATES[settings.rate]
-    fmt = iq.PROFILES[name].wire_format
-    wide = fmt == iq.XOR24_12BIT
-    decimator = iq.IQDecimator(factor)
+    convert = iq.IQDecimator(factor).cu8_converter(iq.PROFILES[name])
     tx = sender if sender is not None else LiveSender(client)
 
     class Output:
         def write(self, data):
             if not stop.is_set():
-                tx.send_frame(lambda: decimator.convert(iq.unpack_iq(bytes(data), fmt), wide))
+                tx.send_frame(convert, data)
             return len(data)
 
         def flush(self):
@@ -164,8 +175,8 @@ def receive(settings, client, stop, sender=None):
 def session(client, shutdown, capture, lna=0, mixer=0, lpf=0):
     desired = Settings(lna=lna, mixer=mixer, lpf=lpf)
     partial = bytearray()
-    delay = 0.10
-    deadline = time.monotonic() + delay
+    awaiting_command = True
+    deadline = time.monotonic() + 0.28
     worker = None
     stopping = threading.Event()
     failures = []
@@ -184,6 +195,13 @@ def session(client, shutdown, capture, lna=0, mixer=0, lpf=0):
 
     client.settimeout(0.75)  # Keep the handshake bounded; streaming uses non-blocking sends + keepalive.
     enable_keepalive(client)
+    try:
+        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    # Linux doubles SO_SNDBUF (~256 KiB kernel cap, ~43 ms at 2.4 Msps cu8).
+    # Absorbs normal Wi-Fi RTT jitter while preventing multi-megabyte Send-Q bloat.
+    client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 128 * 1024)
     client.sendall(HEADER)
     if sender is not None:
         client.setblocking(False)
@@ -218,14 +236,21 @@ def session(client, shutdown, capture, lna=0, mixer=0, lpf=0):
                     for cmd, value in COMMAND.iter_unpack(partial[:length]):
                         new = new.command(cmd, value)
                     del partial[:length]
-                    if new != desired:
+                    if new != desired or (length and awaiting_command and worker is None):
                         desired = new
-                        deadline = time.monotonic() + delay
+                        deadline = time.monotonic() + 0.10
                         stopping.set()
+                    if length:
+                        awaiting_command = False
     finally:
         stopping.set()
         if worker:
             worker.join()
+        if sender is not None:
+            sender.reset(closing=True)
+            log = LOG.warning if sender.dropped_frames else LOG.info
+            log("sent_frames=%d dropped_frames=%d sent_bytes=%d",
+                sender.sent_frames, sender.dropped_frames, sender.sent_bytes)
         if failures:
             LOG.warning("stream ended: %s", failures[0])
 

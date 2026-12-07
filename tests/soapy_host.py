@@ -100,16 +100,15 @@ def session(listener, mode, endpoint, output="CF32", fmt=1, profile="auto", rate
             data(pack(range(1, 25), fmt))
             stop()
         elif mode == "decimate":
-            name = {2: "full12", 1: "raw12", 0: "fir4"}[fmt]
             lo = -2048 if fmt == 2 else -128
             hi = -lo - 1
             lanes = [0] * (2 * 900)
-            lanes[600:602] = [hi, lo]  # Impulse at complex sample 300.
-            raw = pack(lanes + [hi, lo] * 600 + [lo, hi] * 568, fmt)
-            start(profile=name, start=100000000)
+            lanes[720:722] = [hi, lo]  # Sample 360 lies on every advertised decimation phase.
+            raw = pack(lanes + [hi, lo] * 600 + [lo, hi] * 600, fmt)
+            start(profile=wire.RATES[rate][0], start=100000000)
             data(raw)
             stop()
-            start(profile=name, start=1090000000)
+            start(profile=wire.RATES[rate][0], start=1090000000)
             # End frames one byte before and after a 1024-sample FIR block.
             boundary = 1024 * (3 if fmt == 2 else 2)
             data(raw[:boundary-1])
