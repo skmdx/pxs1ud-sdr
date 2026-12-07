@@ -17,33 +17,7 @@ BASE = 0x40260
 TAIL = 0x551a4
 LABEL = 0x52d14
 STOCK = b"SMS-ISDBT 07.03.09 RIO"
-VERSION = b"ISDB-IQ21"
-TUNED_RATE_VERSIONS = (
-    b"ISDB-IQ11", b"ISDB-IQ12", b"ISDB-IQ13", b"ISDB-IQ14",
-    b"ISDB-IQ15", b"ISDB-IQ16", b"ISDB-IQ17", b"ISDB-IQ18",
-    b"ISDB-IQ19", b"ISDB-IQ20", VERSION,
-)
-OLD_STREAMS = tuple(b"ISDB-IQ1" + suffix for suffix in (b"", b"a", b"b", b"c", b"d")) + (
-    b"ISDB-IQ2",
-    b"ISDB-IQ3",
-    b"ISDB-IQ4",
-    b"ISDB-IQ5",
-    b"ISDB-IQ6",
-    b"ISDB-IQ7",
-    b"ISDB-IQ8",
-    b"ISDB-IQ9",
-    b"ISDB-IQ10",
-    b"ISDB-IQ11",
-    b"ISDB-IQ12",
-    b"ISDB-IQ13",
-    b"ISDB-IQ14",
-    b"ISDB-IQ15",
-    b"ISDB-IQ16",
-    b"ISDB-IQ17",
-    b"ISDB-IQ18",
-    b"ISDB-IQ19",
-    b"ISDB-IQ20",
-)
+VERSION = b"ISDB-IQ22"
 
 
 FREQ_MIN, FREQ_MAX = 32_050_000, 1_255_500_000
@@ -135,34 +109,29 @@ class Profile:
         return result
 
     def frame_banks(self, frame, decim):
-        if self.ring_base != DCCM:
-            return 2 * decim
         return (self.slot_sizes[frame % len(self.slot_sizes)] - 28) // self.bank_bytes(decim)
 
     def validate(self, banks, decim, shift):
-        if not 0 <= banks <= self.max_banks or not 0 <= shift <= 4 or decim not in range(1, 5):
+        if not 0 <= banks <= self.max_banks or decim != self.decim or shift != 4:
             raise ValueError("invalid physical bank count, decimation or shift")
-        if self.decim and (decim != self.decim or shift != 4):
-            raise ValueError("profile requires its fixed decimation and shift=4")
 
 
 RAW_SLOTS = (0x8000,) * 3
-LEGACY_RAW12 = Profile(2, 8, 180000000, 680, 3, DCCM, RAW_SLOTS, 1)
-LEGACY_RAW14 = Profile(3, 11, 214000000, 256, 8, DCCM, RAW_SLOTS, 1)
 PROFILES = {
-    "stride": Profile(0, 8, 180000000, 4080, 3, BACKUP, (0x4100,) * 3, 0),
-    "fir4": Profile(1, 8, 180000000, 4080, 3, BACKUP, (0x4100,) * 3, 2),
-    "raw12": Profile(2, 8, 180000000, 204, 10, DCCM, RAW_SLOTS, 1),
-    "raw14": Profile(3, 11, 222000000, 156, 13, DCCM, RAW_SLOTS, 1),
-    "full12": Profile(4, 8, 180000000, 340, 6, DCCM, RAW_SLOTS, 1, 3),
-    "raw16": Profile(5, 12, 244000000, 156, 13, DCCM, RAW_SLOTS, 1),
-    "raw19": Profile(6, 12, 292000000, 120, 17, DCCM, (69 * 512,) * 3, 1,
+    "fir4": Profile(0, 8, 180000000, 4080, 3, BACKUP, (0x4100,) * 3, 2),
+    "raw12": Profile(1, 8, 180000000, 204, 10, DCCM, RAW_SLOTS, 1),
+    "raw14": Profile(2, 11, 222000000, 156, 13, DCCM, RAW_SLOTS, 1),
+    "full12": Profile(3, 8, 180000000, 340, 6, DCCM, RAW_SLOTS, 1, 3),
+    "raw16": Profile(4, 12, 244000000, 156, 13, DCCM, RAW_SLOTS, 1),
+    "raw19": Profile(5, 12, 292000000, 120, 17, DCCM, (69 * 512,) * 3, 1,
                      timer_floor=990000, slot_base=BACKUP),
-    "full2p4": Profile(7, 8, 36000000, 340, 6, DCCM, RAW_SLOTS, 1, 3),
+    "full2p4": Profile(6, 8, 36000000, 340, 6, DCCM, RAW_SLOTS, 1, 3),
 }
 
 
-SIGNED_INTERLEAVED, OFFSET_PAIRED, SIGNED_PAIRED, SIGNED_ROTATED, XOR24_12BIT = range(5)
+OFFSET_PAIRED = 1
+SIGNED_ROTATED = 3
+XOR24_12BIT = 4
 
 
 def validate_pga(code):
@@ -189,33 +158,14 @@ def validate_lpf(stage):
     return stage
 
 
-def profile_for_version(name, version=VERSION):
-    if name == "full2p4" and version != b"ISDB-IQ21":
-        raise ValueError("full2p4 requires ISDB-IQ21")
-    if name == "raw19" and version not in TUNED_RATE_VERSIONS[2:]:
-        raise ValueError("raw19 requires ISDB-IQ13")
-    if name == "raw16" and version not in TUNED_RATE_VERSIONS[1:]:
-        raise ValueError("raw16 requires ISDB-IQ12")
-    if name == "raw14" and version not in (b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", b"ISDB-IQ10", *TUNED_RATE_VERSIONS):
-        return LEGACY_RAW14
-    if name == "raw12" and version not in (b"ISDB-IQ9", b"ISDB-IQ10", *TUNED_RATE_VERSIONS):
-        return LEGACY_RAW12
-    return PROFILES[name]
-
-
-def wire_format(profile, shift, version=VERSION):
+def wire_format(profile):
+    if profile not in PROFILES:
+        raise ValueError(f"unknown profile: {profile!r}")
     if profile in ("full12", "full2p4"):
-        profile_for_version(profile, version)
-        if version not in (b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", b"ISDB-IQ10", *TUNED_RATE_VERSIONS) or shift != 4:
-            raise ValueError(f"unsupported {profile} version or shift (requires shift=4)")
         return XOR24_12BIT
     if profile == "fir4":
         return OFFSET_PAIRED
-    if version in (b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", b"ISDB-IQ10", *TUNED_RATE_VERSIONS) and shift == 4:
-        return SIGNED_ROTATED
-    if version == b"ISDB-IQ3" and shift == 4:
-        return SIGNED_PAIRED
-    return SIGNED_INTERLEAVED
+    return SIGNED_ROTATED
 
 
 def assembler_profiles():
@@ -237,14 +187,14 @@ def assembler_profiles():
         # 64 bytes. The host qualifies the same timer floor before acquisition.
         lap_ticks = p.timer_floor * 15 * p.words * p.ring_banks // p.sysclk
         starts = p.slots + [0] * (3-len(p.slots))
-        caps = [p.frame_banks(i, 1) for i in range(len(p.slots))] + [0] * (3-len(p.slots))
+        caps = [p.frame_banks(i, p.decim) for i in range(len(p.slots))] + [0] * (3-len(p.slots))
         values = (p.words, p.ring_banks, p.ring_base, p.ring_base+4*p.words*p.ring_banks,
                   p.selector, p.sysclk, lap_ticks-2, p.max_banks, p.decim, len(p.slots), *starts, *caps)
         lines.append(".long " + ", ".join(map(str, values)))
     lines.append("full_range_formats:")
     for index, (name, p) in enumerate(PROFILES.items()):
-        assert p.number == index and all(p.words % (4*d) == 0 for d in ((p.decim,) if p.decim else range(1,5)))
-        lines.append(f".byte {wire_format(name, 4)}")
+        assert p.number == index and p.decim > 0 and p.words % (4 * p.decim) == 0
+        lines.append(f".byte {wire_format(name)}")
     return "\n".join(lines) + "\n.balign 4\n"
 
 
@@ -261,9 +211,7 @@ def unpack_iq(data, fmt):
         output = ctypes.create_string_buffer(len(data) // 3 * 4)
         native("qam").unpack_xor24(data, output, len(data))
         return output.raw
-    if fmt == SIGNED_INTERLEAVED:
-        return data
-    if fmt not in (OFFSET_PAIRED, SIGNED_PAIRED, SIGNED_ROTATED) or len(data) % 4:
+    if fmt not in (OFFSET_PAIRED, SIGNED_ROTATED) or len(data) % 4:
         raise ValueError("invalid paired I/Q payload")
     output = ctypes.create_string_buffer(len(data))
     native("qam").unpack_paired(data, output, len(data), fmt)
@@ -395,28 +343,18 @@ def build(stock):
 
 def recording_metadata(directory):
     meta = json.loads((directory / "capture.json").read_text())
-    legacy = meta["version"] == "ISDB-IQ1"
-    words = 4096 if legacy else PROFILES["stride"].words
-    ratios = (1, 2) if legacy else (1, 2, 3, 4)
-    if (meta["version"].encode() not in (*OLD_STREAMS, VERSION) or meta["status"] != "ok" or
-            meta["banks"] != meta["received"] or meta["overrun"] or meta["decim"] not in ratios):
-        raise ValueError("incomplete I/Q recording")
-    version = meta["version"].encode()
-    if version in (b"ISDB-IQ3", b"ISDB-IQ4", b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", b"ISDB-IQ10", *TUNED_RATE_VERSIONS):
-        profile = profile_for_version(meta["profile"], version)
-        profile.validate(meta["banks"], meta["decim"], meta["shift"])
-        clock = meta["effective_sysclk_hz"] if version in TUNED_RATE_VERSIONS else profile.sysclk
-        rate = Fraction(clock, 15 * meta["decim"])
-        if (meta["rate_num"], meta["rate_den"]) != (rate.numerator, rate.denominator):
-            raise ValueError("recording rate disagrees with profile")
-        words = profile.words
-        if meta["wire_format"] != wire_format(meta["profile"], meta["shift"], version):
-            raise ValueError("recording wire format disagrees with profile and shift")
-    else:
-        meta["profile"] = meta.get("filter", "stride")
-        meta["wire_format"] = wire_format(meta["profile"], meta.get("shift"), version)
-        profile = PROFILES[meta["profile"]]
-    if (directory / profile.filename).stat().st_size != profile.sample_bytes * meta["banks"] * words // meta["decim"]:
+    if (meta["version"] != VERSION.decode() or meta["status"] != "ok" or
+            meta["banks"] != meta["received"] or meta["overrun"] or
+            meta["profile"] not in PROFILES):
+        raise ValueError("unsupported or incomplete I/Q recording")
+    profile = PROFILES[meta["profile"]]
+    profile.validate(meta["banks"], meta["decim"], meta["shift"])
+    rate = Fraction(meta["effective_sysclk_hz"], 15 * meta["decim"])
+    if (meta["rate_num"], meta["rate_den"]) != (rate.numerator, rate.denominator):
+        raise ValueError("recording rate disagrees with profile")
+    if meta["wire_format"] != wire_format(meta["profile"]):
+        raise ValueError("recording wire format disagrees with profile")
+    if (directory / profile.filename).stat().st_size != profile.sample_bytes * meta["banks"] * profile.words // meta["decim"]:
         raise ValueError("sample file length does not match verified capture")
     return meta
 
@@ -426,9 +364,9 @@ def decode(directory, output):
 
     meta = recording_metadata(directory)
     profile = meta["profile"]
-    p = profile_for_version(profile, meta["version"].encode())
+    p = PROFILES[profile]
     nominal = p.rate(meta["decim"])
-    rate = Fraction(meta["rate_num"], meta["rate_den"]) if meta["version"].encode() in TUNED_RATE_VERSIONS else nominal
+    rate = Fraction(meta["rate_num"], meta["rate_den"])
     data = unpack_iq((directory / p.filename).read_bytes(), meta["wire_format"])
     raw = np.frombuffer(data, dtype="<i2" if p.bit_depth == 12 else "i1")
     lanes = raw.reshape(-1, 2).astype(np.float32)

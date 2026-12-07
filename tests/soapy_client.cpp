@@ -79,9 +79,9 @@ void batches(Device &d, Stream *s, T scale)
     check(read(8, 1000000) == 8, "short read across ring end");
     for (int j = 0; j < 16; ++j) check(lanes[j] == (j+1)*scale, "wrapped lane");
     auto start = std::chrono::steady_clock::now();
-    check(read(8, 20000) == 3, "partial batch at timeout");
+    check(read(8, 20000) == 4, "partial batch at timeout");
     check(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(20), "early partial batch");
-    for (int j = 0; j < 6; ++j) check(lanes[j] == (j+17)*scale, "partial lane");
+    for (int j = 0; j < 8; ++j) check(lanes[j] == (j+17)*scale, "partial lane");
     check(read(8, 1000) == SOAPY_SDR_TIMEOUT, "empty batch at timeout");
 }
 
@@ -134,9 +134,8 @@ void controls(Device &d)
     d.setSampleRate(rx, 0, 16266667);
     d.setSampleRate(rx, 0, 19466667);
     d.setSampleRate(rx, 0, 6000000);
-    d.writeSetting("profile", "stride");
-    d.setSampleRate(rx, 0, 4000000);
-    d.setSampleRate(rx, 0, 3000000);
+    d.writeSetting("profile", "full2p4");
+    d.setSampleRate(rx, 0, 2400000);
     d.writeSetting("profile", "full12");
     d.setSampleRate(rx, 0, 12000000);
     check(d.readSetting("profile") == "full12" && d.readSetting("fast_tune") == "true", "setting readback");

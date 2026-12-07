@@ -47,13 +47,12 @@ SECTIONS {
         && SIZEOF(.diag)==8 && SIZEOF(.resize)==4 && SIZEOF(.demod)==4
         && SIZEOF(.version)==4 && SIZEOF(.demod_tick)==4
         && SIZEOF(.rf_tune)==6 && SIZEOF(.rf_trim)==4 && SIZEOF(.rf_write)==4, "wrong hook width")
-    ASSERT(profile_stride_ring_end <= profile_stride_slots_start &&
-           profile_fir4_ring_end <= profile_fir4_slots_start, "low-rate DMA/TX overlap")
+    ASSERT(profile_fir4_ring_end <= profile_fir4_slots_start, "low-rate DMA/TX overlap")
     ASSERT(profile_raw12_ring_end <= dccm+8192 && profile_raw14_ring_end <= dccm+8192,
            "wideband DMA outside borrowed pages")
     ASSERT(profile_raw12_slots_start >= backup+8192 && profile_raw14_slots_start >= backup+8192,
            "wideband TX overwrites backup")
-    ASSERT(profile_stride_slots_end <= state && profile_fir4_slots_end <= state &&
+    ASSERT(profile_fir4_slots_end <= state &&
            profile_raw12_slots_end <= state && profile_raw14_slots_end <= state, "TX overwrites state")
     ASSERT(. <= 0x5a000, "overlay exceeds application extent")
     ASSERT(backup >= 0xe50eb0 && backup+8192 == 0xe53000, "TS/backup overlap")

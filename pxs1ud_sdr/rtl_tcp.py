@@ -136,7 +136,7 @@ def enable_keepalive(client):
 def receive(settings, client, stop, sender=None):
     name, factor = RATES[settings.rate]
     profile = iq.PROFILES[name]
-    fmt = iq.wire_format(name, 4)
+    fmt = iq.wire_format(name)
     decimator = iq.IQDecimator(factor)
     tx = sender if sender is not None else LiveSender(client)
 

@@ -52,8 +52,8 @@ def verify_source_tree():
         (ROOT / "overlay/isdbt_iq.ld").read_text(),
         iq.assembler_profiles(),
     )
-    assert built == assembled and len(built) == 7570
-    assert iq.sha256(built).hexdigest() == "873aa8609271fcceb0ca993564d7ed5c671ba2688f72e774a39dc78bf238e681"
+    assert built == assembled and len(built) == 7006
+    assert iq.sha256(built).hexdigest() == "532538ef4970f6fe94fb08fffcfe2b34c47f742ad6622c6a9af728f9158dffa4"
     assert data_path("web", "index.html").is_file() and data_path("web", "analyzer.js").is_file()
 
 
@@ -101,12 +101,12 @@ def host(work, isdbc_exe):
         else:
             raise AssertionError("accepted truncated USB transfer")
     hz, token = 778000000, 7
-    for name, shift, wire, counts in (("stride", 2, 0, [4,4,1]), ("stride", 4, 3, [4,4,1]),
+    for name, shift, wire, counts in (
             ("fir4", 4, 1, [4,4,1]), ("raw12", 4, 3, [80,80,80,2]), ("raw14", 4, 3, [104,104,5]),
             ("raw16", 4, 3, [104,104,5]), ("raw19", 4, 3, [147,147,5]), ("full12", 4, 4, [32,32,3]),
             ("full2p4", 4, 4, [32,32,3])):
         p = iq.PROFILES[name]
-        ratio, banks = p.decim or 2, sum(counts)
+        ratio, banks = p.decim, sum(counts)
         settings = pack(probe.STREAM, token, p.number, banks, ratio, shift, hz, 0x0407051f)
         rate = p.rate(ratio)
         meta = dict(id=token, profile=name, hz=hz, banks=banks, decim=ratio, shift=shift,
@@ -149,7 +149,7 @@ def host(work, isdbc_exe):
         assert len(data)==banks*p.bank_bytes(ratio) and m["received_frames"]==len(counts)
         canonical = iq.unpack_iq(data, wire)
         if wire != iq.XOR24_12BIT:
-            known = {0: bytes([0,255,128,129]), 1: bytes([128,0,127,1]), 3: bytes([240,24,15,8])}
+            known = {1: bytes([128,0,127,1]), 3: bytes([240,24,15,8])}
             assert canonical == known[wire] * (len(data)//4)
         assert m["wire_format"] == wire
         assert collect([*packets, terminal()], canonical=True)[1] == canonical
@@ -178,7 +178,7 @@ def host(work, isdbc_exe):
     with patch.object(probe.time, "sleep") as fake_sleep:
         p = iq.PROFILES["fir4"]
         ratio = p.decim
-        fmt = iq.wire_format("fir4", 4)
+        fmt = iq.wire_format("fir4")
         fb = p.frame_banks(0, ratio)
         total_frames = 25
         total_banks = fb * total_frames
@@ -203,7 +203,7 @@ def host(work, isdbc_exe):
         assert meta["interrupted"] and fake_sleep.call_count == 2, fake_sleep.call_count
     payload = bytes(range(240)) + pack(1)
     image = pack(0, len(payload), iq.BASE) + payload
-    for initial in (iq.STOCK, b"ISDB-IQ0", *iq.OLD_STREAMS, iq.VERSION):
+    for initial in (iq.STOCK, b"ISDB-IQ0", b"ISDB-IQ21", iq.VERSION):
         staged = bytearray()
         executed = []
 
@@ -255,19 +255,21 @@ def host(work, isdbc_exe):
 
 
 def verify_host_retune():
-    assert iq.VERSION == b"ISDB-IQ21"
-    p = iq.profile_for_version("full2p4", b"ISDB-IQ21")
-    assert p.number == 7 and p.bit_depth == 12 and iq.wire_format("full2p4", 4) == iq.XOR24_12BIT
+    assert iq.VERSION == b"ISDB-IQ22"
+    p = iq.PROFILES["full2p4"]
+    assert p.number == 6 and p.bit_depth == 12 and iq.wire_format("full2p4") == iq.XOR24_12BIT
     def shifted_clock(kind, body):
         assert (kind, body) == (503, probe.pack(probe.RF_CLOCK, 0))
         return probe.pack(probe.RF_CLOCK, 92)
     assert probe.tuned_rate(shifted_clock, p, 1) == 2_400_000
+    for bad_fmt in (0, 2, 5):
+        with np.testing.assert_raises(ValueError):
+            iq.unpack_iq(bytes(4), bad_fmt)
+    for bad_fw in (b"", b"FM -A-R,07.03.16 RIO"):
+        with np.testing.assert_raises(ValueError):
+            probe.reload_firmware(lambda *_: bad_fw, lambda *_: None, bytes(16), previous=bad_fw)
     with np.testing.assert_raises(ValueError):
-        iq.profile_for_version("full2p4", b"ISDB-IQ20")
-    with np.testing.assert_raises(ValueError):
-        iq.wire_format("full2p4", 4, b"ISDB-IQ20")
-    with np.testing.assert_raises(ValueError):
-        iq.wire_format("full2p4", 3, b"ISDB-IQ21")
+        iq.wire_format("stride")
     hz = 435_000_000
     for enabled, status in ((False, None), (True, 0), (True, 1), (True, 2), (True, 3)):
         calls = []
@@ -340,60 +342,36 @@ def verify_host_retune():
 
 def verify_archives(work):
     rng = np.random.default_rng(12)
-    for version, name, fmt in (("ISDB-IQ2", "stride", 0), ("ISDB-IQ2", "fir4", 1),
-                               ("ISDB-IQ3", "raw12", 2), ("ISDB-IQ4", "raw14", 3),
-                               ("ISDB-IQ5", "full12", 4), ("ISDB-IQ7", "raw14", 3),
-                               ("ISDB-IQ8", "raw12", 3), ("ISDB-IQ8", "raw14", 3),
-                               ("ISDB-IQ9", "raw12", 3), ("ISDB-IQ9", "raw14", 3),
-                               ("ISDB-IQ10", "raw12", 3), ("ISDB-IQ11", "full12", 4),
-                               ("ISDB-IQ12", "raw16", 3), ("ISDB-IQ13", "raw19", 3),
-                               ("ISDB-IQ14", "raw16", 3), ("ISDB-IQ14", "raw19", 3),
-                               ("ISDB-IQ15", "raw16", 3), ("ISDB-IQ15", "raw19", 3),
-                               ("ISDB-IQ16", "raw16", 3), ("ISDB-IQ16", "raw19", 3),
-                               ("ISDB-IQ17", "raw16", 3), ("ISDB-IQ17", "raw19", 3),
-                               ("ISDB-IQ18", "raw16", 3), ("ISDB-IQ18", "raw19", 3),
-                               ("ISDB-IQ19", "raw16", 3), ("ISDB-IQ19", "raw19", 3),
-                               ("ISDB-IQ20", "raw16", 3), ("ISDB-IQ20", "raw19", 3)):
-        p = iq.profile_for_version(name, version.encode())
-        decim = p.decim or 1
+    for name, p in iq.PROFILES.items():
+        fmt = iq.wire_format(name)
         limit = 1 << (p.bit_depth - 1)
-        lanes = rng.integers(-limit, limit, (p.words // decim, 2), dtype="<i2" if fmt == 4 else "i1")
+        lanes = rng.integers(-limit, limit, (p.words // p.decim, 2), dtype="<i2" if fmt == 4 else "i1")
         if fmt == 4:
             payload = xor24(lanes)
         elif fmt == 3:
             payload = rotated_pairs(lanes)
-        elif fmt in (1, 2):
-            payload = (lanes.reshape(-1, 4)[:, [0, 2, 1, 3]].view("u1") ^ (128 if fmt == 1 else 0)).tobytes()
         else:
-            payload = lanes.tobytes()
+            payload = (lanes.reshape(-1, 4)[:, [0, 2, 1, 3]].view("u1") ^ 128).tobytes()
         with TemporaryDirectory(dir=work) as temp:
             directory = Path(temp)
             (directory/p.filename).write_bytes(payload)
-            rate = p.rate(decim)
-            meta = dict(version=version, status="ok", hz=0, profile=name, filter=name, banks=1,
-                        received=1, decim=decim, shift=4, overrun=0, wire_format=fmt,
-                        rate_num=rate.numerator, rate_den=rate.denominator)
-            if version == "ISDB-IQ11":
-                meta.update(effective_sysclk_hz=184000000, rate_num=36800000, rate_den=3)
-            elif version in ("ISDB-IQ12", "ISDB-IQ13", "ISDB-IQ14", "ISDB-IQ15", "ISDB-IQ16", "ISDB-IQ17", "ISDB-IQ18", "ISDB-IQ19", "ISDB-IQ20"):
-                meta.update(effective_sysclk_hz=p.sysclk)
-                assert (rate.numerator, rate.denominator) == (48800000 if name == "raw16" else 58400000, 3)
+            clock = 184_000_000 if name == "full12" else p.sysclk
+            rate = iq.Fraction(clock, 15 * p.decim)
+            meta = dict(version=iq.VERSION.decode(), status="ok", hz=0, profile=name, banks=1,
+                        received=1, decim=p.decim, shift=4, overrun=0, wire_format=fmt,
+                        effective_sysclk_hz=clock, rate_num=rate.numerator, rate_den=rate.denominator)
             manifest = directory/"capture.json"
             manifest.write_text(json.dumps(meta))
             archive = directory/"decoded.npz"
             iq.decode(directory, archive)
             with np.load(archive) as rec:
                 assert np.array_equal(rec["iq"].view("<f4").reshape(-1, 2), lanes)
-                assert (rec["rate_num"], rec["rate_den"]) == (meta["rate_num"], meta["rate_den"])
-                assert rec["nominal_sample_rate"] == float(rate)
-            if version != "ISDB-IQ2":
-                manifest.write_text(json.dumps(dict(meta, wire_format=0)))
-                try:
+                assert (rec["rate_num"], rec["rate_den"]) == (rate.numerator, rate.denominator)
+                assert rec["nominal_sample_rate"] == float(p.rate(p.decim))
+            for bad in (dict(meta, wire_format=0), dict(meta, wire_format=2), dict(meta, version="ISDB-IQ21")):
+                manifest.write_text(json.dumps(bad))
+                with np.testing.assert_raises(ValueError):
                     iq.recording_metadata(directory)
-                except ValueError:
-                    pass
-                else:
-                    raise AssertionError("accepted wrong version's wire format")
 
 
 def verify_fir_outputs(samples, factor, taps):
@@ -416,7 +394,7 @@ def verify_fir_outputs(samples, factor, taps):
     lib = iq.native("qam")
     lib.iq_to_cs16_decim.argtypes = lib.iq_to_float_decim.argtypes
     lib.iq_to_cs16_decim.restype = ctypes.c_size_t
-    group = 4 if wide else 1
+    group = 4 if wide else 2
     cuts = [group, 2*group, 1024-group, 1024, 1024+group, 2052]
     for blocks in ([samples], np.split(samples, cuts)):
         cs, cf, uc = (iq.IQDecimator(factor) for _ in range(3))
@@ -429,7 +407,7 @@ def verify_fir_outputs(samples, factor, taps):
             n = lib.iq_to_cs16_decim(cs.state, lanes, out.ctypes.data, len(block), wide)
             assert n == end - start and out[:n].tobytes() == s16[start:end].tobytes()
             wire, fmt = ((xor24(block), iq.XOR24_12BIT) if wide else
-                         (lanes, iq.SIGNED_INTERLEAVED))
+                         (rotated_pairs(block), iq.SIGNED_ROTATED))
             assert cf.complex_float(wire, fmt) == f32[start:end].tobytes()
             if u8 is not None:
                 assert uc.convert(lanes) == u8[start:end].tobytes()
@@ -463,7 +441,7 @@ def verify_rtl_dsp():
         assert ripple < .1 and stop_db >= 45, (factor, ripple, stop_db)
         print(f"FIR /{factor}: passband ±{ripple:.3f} dB, rejection {stop_db:.1f} dB")
     for rate, (name, factor) in rtl.RATES.items():
-        fmt = iq.wire_format(name, 4)
+        fmt = iq.wire_format(name)
         wire = (rotated_pairs(samples) if fmt == iq.SIGNED_ROTATED else
                 (samples.reshape(-1,4)[:,[0,2,1,3]].view("u1") ^ 128).tobytes())
         convert = iq.IQDecimator(factor).convert
@@ -767,17 +745,11 @@ def verify_spectrum_analyzer(work):
                     return result
 
                 for name, profile in iq.PROFILES.items():
-                    settings = (
-                        [(d, s) for d in range(1, 5) for s in range(5)]
-                        if name == "stride"
-                        else [(profile.decim, 4)]
-                    )
-                    for d, s in settings:
-                        send(op="stream", profile=name, decim=d, shift=s, hz=435000000, banks=1, lna=3, mixer=5, pga=31, lpf=4)
-                        start, data, terminal, _ = records()
-                        assert start["format"] == iq.wire_format(name, s)
-                        assert (start["lna"], start["mixer"], start["pga"], start["lpf"]) == (3, 5, 31, 4)
-                        assert len(data["data"]) == profile.bank_bytes(d) and terminal["received"] == 1
+                    send(op="stream", profile=name, decim=profile.decim, shift=4, hz=435000000, banks=1, lna=3, mixer=5, pga=31, lpf=4)
+                    start, data, terminal, _ = records()
+                    assert start["format"] == iq.wire_format(name)
+                    assert (start["lna"], start["mixer"], start["pga"], start["lpf"]) == (3, 5, 31, 4)
+                    assert len(data["data"]) == profile.bank_bytes(profile.decim) and terminal["received"] == 1
                 send(op="stream", profile="raw14", hz=411000000, id=1)
                 assert wire.record(reader)["event"] == "start"
                 send(op="sweep", start_hz=312000000, stop_hz=360000000, step_hz=2000000, banks=1, id=2)
@@ -1764,10 +1736,6 @@ def disassemble(fd, image, symbols):
     full_range = [op for pc, op in tail.items() if symbols["pack_full_range"] < pc < symbols["full_range_last"]]
     assert (len(full_range), sum(op.startswith("LD") for op in full_range),
             sum(op.startswith("ST") for op in full_range)) == (14, 4, 2), full_range
-    checked = [op for pc, op in tail.items() if symbols["pack_checked"] < pc < symbols["pack_checked_end"]]
-    assert not any(op.startswith(("B", "J")) for op in checked), checked
-    assert len(checked) == 40 and sum(op.startswith("LD") for op in checked) == 4, checked
-    assert [op.split()[0] for op in checked if op.startswith("ST")] == ["ST.AB"] * 2
     xor_ops = [op.split()[0] for pc,op in tail.items() if symbols["pack_xor24"] < pc < symbols["xor24_last"]]
     assert len(xor_ops)==17 and xor_ops.count("LD.AB.DI")==4 and xor_ops.count("ST.AB")==3, xor_ops
     externals = set()
@@ -1780,7 +1748,7 @@ def disassemble(fd, image, symbols):
     assert externals == {0x445f0, 0x425c8, 0x505e4, 0x509c6, 0xb64, 0xb94, 0x10d0, 0x9260, 0x4f4c0, 0x46068, 0x4c564, 0x4dbf8, 0x47194, 0x4915a, 0x491b6, 0x4367e, 0x50d62, 0x50d54, 0x50da0, 0x440c8, 0x40dac, 0x451d4, 0x451a8, 0x453c8, 0x454ac, 0x454b0}, externals
 
 
-LOOPS = (("pack_checked", "pack_checked_end"), ("pack_full_range", "full_range_last"),
+LOOPS = (("pack_full_range", "full_range_last"),
          ("pack_xor24","xor24_last"), ("fir_loop", "fir_end"), ("copy_loop","copy_end"),
          ("check_loan_loop","checked_loan"), ("restore_loan_loop","restored_loan"))
 
@@ -2396,16 +2364,6 @@ def firmware(language, image, syms):
         def produce_bank():
             nonlocal seen, history
             values = np.random.default_rng(seen).integers(-2048,2048,(p.words,2),dtype=np.int32)
-            if name == "stride" and shift < 4:
-                edges = np.array([-2048, -129<<shift, -128<<shift, (-128<<shift)+1,
-                                  (128<<shift)-1, 128<<shift, (128<<shift)+1, 2047])
-                if fault == "clip":
-                    values[:] = np.where(values < 0,-2048,2047)
-                elif fault == "all_levels":
-                    codes = (np.arange(p.words)//decim + seen*(p.words//decim)) % 4096 - 2048
-                    values[:] = np.column_stack((codes, -1-codes))
-                else:
-                    values[:len(edges)*decim:decim] = np.column_stack((edges, edges[::-1]))
             words = ((values[:,0]&4095) | ((values[:,1]&4095)<<16) | 0x70007000).astype("<u4")
             m.write(base+(seen%p.ring_banks)*size,words.tobytes())
             if name=="fir4":
@@ -2417,7 +2375,7 @@ def firmware(language, image, syms):
                 expected.extend(xor24(values))
             else:
                 lanes = (values[::decim]>>shift).clip(-128,127).astype("i1")
-                expected.extend(rotated_pairs(lanes) if shift == 4 else lanes.tobytes())
+                expected.extend(rotated_pairs(lanes))
             seen += 1
 
         backlog_pending = 0
@@ -2487,7 +2445,7 @@ def firmware(language, image, syms):
             assert ptr==desc+32*slot and ptr not in pending and m.word(ptr+28)==1
             addr,zero,offset,length = struct.unpack("<4I",m.read(m.word(ptr+8),16))
             count = min(p.frame_banks(len(slot_sequence),decim),banks-sent)
-            fmt = p.number | decim<<8 | shift<<16 | iq.wire_format(name,shift)<<24
+            fmt = p.number | decim<<8 | shift<<16 | iq.wire_format(name)<<24
             assert (addr,zero,offset,length)==(p.slots[slot],0,0,28+count*p.bank_bytes(decim))
             assert probe.HEADER.unpack(m.read(ptr,8))==(693,11,1,length+8,5)
             body = m.read(addr,length)
@@ -2612,8 +2570,6 @@ def firmware(language, image, syms):
         if fault=="diagnostic": m.word(state+4,0)
         m.word(0x40240,16000000)
         return code,stage
-    for ratio in range(1,5):
-        assert burst("stride",1,ratio,4)==(0,0)
     for word in (0x200c5a02, 0x200c5c02):
         assert burst("full2p4", 1, 1, 4, "delayed_tx", original_pll2=word) == (0, 0)
     for fault, banks, result in (("xtal", 1, (6,8)), ("gate_off", 1, (6,8)),
@@ -2674,18 +2630,13 @@ def firmware(language, image, syms):
     assert burst("full12",97,1,4,"queue",lpf=4) == (5,0)
     assert burst("full12",97,1,4,"queue",lpf=11,preapplied_narrow=True) == (5,0)
     for invalid in (1, 5, 6 << 8, 8 << 16, 12 << 24, 0x80000000, 7 << 16 | 5 << 8 | 90):
-        body = pack(probe.STREAM,27,4,1,1,4,hz,invalid)
+        body = pack(probe.STREAM,27,iq.PROFILES["full12"].number,1,1,4,hz,invalid)
         m.capture_writes = []
         reply = m.request(503,body+bytes(probe.TERMINAL.size))
         assert reply == body + pack(4) + bytes(probe.TERMINAL.size-4)
         assert not m.capture_writes
         m.capture_writes = None
-    for shift in range(4):
-        assert burst("stride",3,2,shift,"all_levels")== (0,0)
-        assert burst("stride",1,2,shift)==(0,0)
-        assert burst("stride",1,2,shift,"clip")== (0,0)
-    for name, banks, ratio, shift in (("stride",4,3,2),("stride",1,1,0),
-                                      ("fir4",5,2,4),("raw12",241,1,4),("raw14",106,1,4),
+    for name, banks, ratio, shift in (("fir4",5,2,4),("raw12",241,1,4),("raw14",106,1,4),
                                       ("raw16",106,1,4),("raw19",149,1,4),("full12",98,1,4)):
         assert burst(name,banks,ratio,shift)==(0,0)
     assert burst("raw19",1,1,4,"nonuniform")== (4,10)

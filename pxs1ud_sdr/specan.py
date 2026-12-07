@@ -238,7 +238,7 @@ def _clean_sweep(endpoint, options):
                         step_hz=1_000_000,
                     )
                     buf = bytearray()
-                    fmt = iq.wire_format(seg_prof, 4)
+                    fmt = iq.wire_format(seg_prof)
                     unlocked = False
                     transient = None
                     grid = None
@@ -715,7 +715,7 @@ def _probe_best_lo(sock, reader, base_wire_opts, plan, target_hz, span_hz, mode,
         sock.sendall(wire.line(cmd))
         raw = bytearray()
         fs_c = float(p.rate(plan.decim))
-        fmt_c = iq.wire_format(plan.profile, plan.shift)
+        fmt_c = iq.wire_format(plan.profile)
         ok = True
         for msg in iter(lambda: wire.record(reader), None):
             ev = msg["event"]
@@ -862,7 +862,7 @@ def measure(endpoint, options):
             pcm_buf = bytearray()
             last = 0.0
             converter = iq.IQDecimator(factor)
-            hz, fmt = plan.start, iq.wire_format(plan.profile, plan.shift)
+            hz, fmt = plan.start, iq.wire_format(plan.profile)
             demodder = None
             seen_ver = -1
             last_level = -120.0

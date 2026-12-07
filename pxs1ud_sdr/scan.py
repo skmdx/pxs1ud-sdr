@@ -812,7 +812,7 @@ def _capture_centers(endpoint, centers, profile, banks, nfft, win, scale, pga=0,
                     step_hz=1_000_000,
                 )
                 buf = bytearray()
-                fmt = iq.wire_format(profile, 4)
+                fmt = iq.wire_format(profile)
                 grid = None
                 unlocked = False
                 transient_error = None
@@ -1766,7 +1766,7 @@ def iter_entropy_centers(
                 slices = []
                 n_total_slices = 0
                 buf = np.empty(0, dtype=np.complex64)
-                fmt = iq.wire_format(profile, 4)
+                fmt = iq.wire_format(profile)
                 grid = None
                 dt_slice = 0.0
                 t_start = None

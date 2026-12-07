@@ -369,14 +369,8 @@ valid_pga:
     cmp r2,r1
     bhi invalid
     ld r0,[r14,24]
-    sub r2,r0,1
-    cmp r2,3
-    bhi invalid
     ld r2,[r14,28]
-    cmp r2,4
-    bhi invalid
     ld r1,[r16,32]
-    breq r1,0,claim
     cmp r0,r1
     bne invalid
     cmp r2,4
@@ -657,13 +651,11 @@ gains_ready:
     st.di r0,[r15]
     /* Pre-initialize constant IQB3 header words and scatter descriptors before starting DMA. */
     ld r5,[r14,16]
-    ld r1,[r14,28]
-    brne r1,4,init_fmt_ready
     mov r3,full_range_formats
     ldb r3,[r3,r5]
     asl r3,r3,24
     or r5,r5,r3
-init_fmt_ready:
+    mov r1,4
     asl r1,r1,16
     or r5,r5,r1
     ld r1,[r14,24]
@@ -803,12 +795,6 @@ slot_ready:
     ld r4,[r1,40]
     st r4,[r13,80]
     ld r0,[r1,52]
-    ld r1,[r16,8]
-    cmp r1,dccm
-    beq frame_capacity
-    ld r0,[r14,24]
-    asl r0,r0,1
-frame_capacity:
     ld r1,[r14,20]
     breq r1,0,frame_banks_ready
     ld r2,[r14,packed_count]
@@ -829,7 +815,6 @@ append_bank:
     mov r1,r18
     cmp r16,profiles+64*profile_raw19
     bne select_packer
-    mov r12,4
     mov lp_count,profile_raw19_words/4-1
     mov r7,0x0ff00ff0
     b load_quartet
@@ -838,44 +823,40 @@ select_packer:
     beq xor24_setup
     cmp r16,profiles+64*profile_full2p4
     beq xor24_setup
-    cmp r16,profiles+64*profile_stride
-    beq stride_bank
     cmp r16,profiles+64*profile_fir4
     beq fir_bank
     ld r4,[r16]
-    mov r12,4
-full_range_setup:
     lsr r10,r4,2
     sub lp_count,r10,1
     mov r7,0x0ff00ff0
     ld.di r23,[timer]
     mov.f r23,r23
 load_quartet:
-    ld.ab.di r0,[r1,r12]
-    ld.ab.di r3,[r1,r12]
-    ld.ab.di r4,[r1,r12]
-    ld.ab.di r8,[r1,r12]
+    ld.ab.di r0,[r1,4]
+    ld.ab.di r3,[r1,4]
+    ld.ab.di r4,[r1,4]
+    ld.ab.di r8,[r1,4]
     .macro signed_quad prefetch
     and r5,r0,r7
     and r6,r3,r7
     .if \prefetch
-    ld.ab.di r0,[r1,r12]
+    ld.ab.di r0,[r1,4]
     .endif
     and r9,r4,r7
     ror r6,r6,24
     .if \prefetch
-    ld.ab.di r3,[r1,r12]
+    ld.ab.di r3,[r1,4]
     .endif
     and r11,r8,r7
     or r5,r5,r6
     .if \prefetch
-    ld.ab.di r4,[r1,r12]
+    ld.ab.di r4,[r1,4]
     .endif
     ror r11,r11,24
     st.ab r5,[r2,4]
     or r9,r9,r11
     .if \prefetch
-    ld.ab.di r8,[r1,r12]
+    ld.ab.di r8,[r1,4]
     .endif
     st.ab r9,[r2,4]
     .endm
@@ -955,63 +936,6 @@ fir_end:
     .irp R,16,17,18,19
     ld r\R,[r13,56+4*(\R-16)]
     .endr
-    b packed
-stride_bank:
-    ld r0,[r14,24]
-    ld r3,[r14,28]
-    /* Keep DMA loads uncached. */
-    asl r12,r0,2             /* source stride in bytes */
-    ld r4,[r16]
-    cmp r0,2
-    mov.eq r4,profile_stride_words/2
-    cmp r0,3
-    mov.eq r4,profile_stride_words/3
-    cmp r0,4
-    mov.eq r4,profile_stride_words/4
-    cmp r3,4
-    beq full_range_setup
-    lsr r10,r4,2
-    sub lp_count,r10,1
-    rsub r11,r3,4
-    ld.di r23,[timer]
-    /* Consume the peripheral read before starting consecutive SRAM reads. */
-    mov.f r23,r23
-    ld.ab.di r4,[r1,r12]
-    ld.ab.di r5,[r1,r12]
-    .macro checked_pair a,b,nexta,nextb,prefetch
-    asl r0,\a,20
-    .if \prefetch
-    ld.ab.di \nexta,[r1,r12]
-    .endif
-    asl r3,\b,20
-    asl \a,\a,4
-    .if \prefetch
-    ld.ab.di \nextb,[r1,r12]
-    .endif
-    asl \b,\b,4
-    /* Saturating the left-aligned lanes places each signed result in bits 31:24. */
-    asls r0,r0,r11
-    asls \a,\a,r11
-    asls r3,r3,r11
-    asls \b,\b,r11
-    lsr r0,r0,24
-    lsr \a,\a,24
-    lsr r3,r3,24
-    and \b,\b,0xff000000
-    asl \a,\a,8
-    asl r3,r3,16
-    or r0,r0,\a
-    or r3,r3,\b
-    or r0,r0,r3
-    st.ab r0,[r2,4]
-    .endm
-pack_checked:
-    lp pack_checked_end
-    checked_pair r4,r5,r6,r7,1
-    checked_pair r6,r7,r4,r5,1
-pack_checked_end:
-    checked_pair r4,r5,r6,r7,1
-    checked_pair r6,r7,r4,r5,0
     b packed
 
 /* Each XOR puts one nibble from each lane of d into the unused high bits.

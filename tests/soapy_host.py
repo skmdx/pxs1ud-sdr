@@ -20,9 +20,8 @@ def pack(lanes, fmt):
         return b"".join(struct.pack("<3I", *[(words[i+k] ^ (words[i+3] << shift)) & 0xffffffff
                                             for k, shift in enumerate((12, 8, 4))])
                         for i in range(0, len(words), 4))
+    assert fmt in (1, 3)
     raw = bytes(x % 256 for x in lanes)
-    if fmt == 0:
-        return raw
     paired = bytes(raw[i+k] for i in range(0, len(raw), 4) for k in (0, 2, 1, 3))
     if fmt == 1:
         paired = bytes(x ^ 128 for x in paired)
@@ -44,7 +43,7 @@ def client(mode, endpoint, output, fmt, *args):
             proc.kill()
 
 
-def session(listener, mode, endpoint, output="CF32", fmt=0, profile="auto", rate=12000000):
+def session(listener, mode, endpoint, output="CF32", fmt=3, profile="auto", rate=12000000):
     args = (profile, rate) if mode == "samples" else ()
     if mode == "decimate":
         args = (profile, rate, wire.RATES[rate][1])
@@ -100,7 +99,7 @@ def session(listener, mode, endpoint, output="CF32", fmt=0, profile="auto", rate
             for _ in range(27):
                 data(zeros)
             data(zeros[:-8])  # Leave the read head four samples before the ring end.
-            data(bytes(range(1, 23)))
+            data(pack(range(1, 25), fmt))
             stop()
         elif mode == "decimate":
             name = {4: "full12", 3: "raw12", 1: "fir4"}[fmt]
@@ -126,7 +125,7 @@ def session(listener, mode, endpoint, output="CF32", fmt=0, profile="auto", rate
                        dict(pga=0), dict(pga=27), dict(pga=89)]
             updates += [dict(lpf=i) for i in (*range(1, 12), 0)]
             updates += [dict(fast_tune=True), dict(profile="raw14"), dict(profile="raw16"), dict(profile="raw19"),
-                        dict(profile="fir4", decim=2), dict(profile="stride"), dict(decim=3), dict(decim=4),
+                        dict(profile="fir4", decim=2), dict(profile="full2p4", decim=1),
                         dict(profile="full12", decim=1), {}]  # 2.4 -> 12 Msps changes only the client FIR.
             expected = {k: getattr(plan, k) for k in ("profile", "decim", "start", "ppm", "lna", "mixer",
                                                       "pga", "lpf", "fast_tune")}
@@ -178,7 +177,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as unix
         assert not select.select([unix, tcp], [], [], 0)[0], "discovery/setup stole the receiver"
     for output in ("CS8", "CS16", "CF32"):
         session(unix, "batches", path, output)
-        for fmt in range(5):
+        for fmt in (1, 3, 4):
             listener, endpoint = (unix, "auto") if fmt % 2 else (tcp, addr)
             session(listener, "samples", endpoint, output, fmt, "full12" if fmt == 4 else "raw12")
         for profile in ("auto", "full2p4"):
@@ -193,8 +192,6 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as unix
         expected = {rate for rate, (p, _) in wire.RATES.items() if profile == "auto" or p == name}
         if profile == "full2p4":
             expected = {2400000}
-        if profile in ("stride", "auto"):
-            expected.update((12000000, 6000000, 4000000, 3000000))
         listed = subprocess.check_output([sys.argv[1], "rates", path, profile, "0"], text=True)
         assert sorted(expected) == list(map(int, listed.split())), (profile, listed)
     os.environ["PXS1UD_IQ_ENDPOINT"] = addr

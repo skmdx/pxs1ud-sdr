@@ -161,7 +161,7 @@ void RxStream::receive(unsigned factor)
                 bool effective = h.value[EFFECTIVE_NUM] >= 0 || h.value[EFFECTIVE_DEN] >= 0;
                 auto num = h.value[effective ? EFFECTIVE_NUM : RATE_NUM];
                 auto den = h.value[effective ? EFFECTIVE_DEN : RATE_DEN];
-                if (format >= 0 || f < 0 || f > 4 || num <= 0 || den <= 0)
+                if (format >= 0 || (f != 1 && f != 3 && f != 4) || num <= 0 || den <= 0)
                     throw std::runtime_error("invalid native start");
                 format = int(f);
                 std::lock_guard lock(mutex);
@@ -171,18 +171,13 @@ void RxStream::receive(unsigned factor)
                 auto n = h.value[LENGTH];
                 if (format < 0 || n <= 0 || n > 65536 || fread(payload.data() + carry, 1, n, input) != size_t(n))
                     throw std::runtime_error("invalid or truncated native data");
-                size_t group = format == 4 ? 12 : format == 0 ? 2 : 4;
+                size_t group = format == 4 ? 12 : 4;
                 size_t total = carry + n;
                 carry = total % group;
                 size_t bytes = total - carry;
-                const auto *lanes = payload.data();
-                if (format == 4) {
-                    unpack_xor24(lanes, decoded.data(), bytes);
-                    lanes = decoded.data();
-                } else if (format != 0) {
-                    unpack_paired(lanes, decoded.data(), bytes, format);
-                    lanes = decoded.data();
-                }
+                if (format == 4) unpack_xor24(payload.data(), decoded.data(), bytes);
+                else unpack_paired(payload.data(), decoded.data(), bytes, format);
+                const auto *lanes = decoded.data();
                 size_t count = bytes / (format == 4 ? 3 : 2);
                 count = iq_to_cs16_decim(&fir, lanes, filtered.data(), count, format == 4);
                 if (count) append(filtered.data(), count);

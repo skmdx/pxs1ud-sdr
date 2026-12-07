@@ -45,10 +45,10 @@ void unpack_xor24(const byte *restrict input, byte *restrict output, size_t size
 /* Paired lanes on the wire, signed interleaved lanes at the DSP boundary. */
 void unpack_paired(const byte *restrict input, byte *restrict output, size_t size, int format)
 {
+    assert(format == 1 || format == 3);
     for (size_t i = 0; i < size; i += 4) {
         uint32_t w = read_le32(input + i);
-        if (format == 3) w = (w >> 4) | (w << 28);
-        if (format == 1) w ^= 0x80808080u;
+        w = format == 3 ? ((w >> 4) | (w << 28)) : (w ^ 0x80808080u);
         output[i] = w;
         output[i + 1] = w >> 16;
         output[i + 2] = w >> 8;

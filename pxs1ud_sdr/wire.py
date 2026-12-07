@@ -75,7 +75,7 @@ class Plan:
         if end < start or step <= 0 or (end - start) // step > 16384:
             raise ValueError("invalid sweep range or step")
         decim, shift, banks = (
-            integer("decim", p.decim or 2),
+            integer("decim", p.decim),
             integer("shift", 4),
             integer("banks", 32 if sweep else 0),
         )
@@ -106,7 +106,7 @@ class Plan:
             lna=self.lna,
             mixer=self.mixer,
             lpf=self.lpf,
-            format=iq.wire_format(self.profile, self.shift),
+            format=iq.wire_format(self.profile),
             rate_num=rate.numerator,
             rate_den=rate.denominator,
             banks=self.banks,

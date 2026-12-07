@@ -6,7 +6,7 @@ PLEX **PX-S1UD**（Siano SMS2270 RIO）を広帯域 SDR（**32.05–1,255.5 MHz*
 - **受信確認済み範囲**: 基本波 76.5 MHz（FM）〜 1,090 MHz（Mode S）、高調波混合で 2,402 / 2,426 MHz（BLE 広告）→ [測定条件](docs/hardware-limits.md#5-rf-フロントエンド周波数範囲ゲインif-特性)
 
 > [!NOTE]
-> 純正ファームウェアやビルド済みバイナリは同梱していません。実行時に `/lib/firmware/isdbt_rio.inp`（`SMS-ISDBT 07.03.09 RIO`）へ RAM パッチ（`ISDB-IQ21`）をメモリ上で合成してロードします。
+> 純正ファームウェアやビルド済みバイナリは同梱していません。実行時に `/lib/firmware/isdbt_rio.inp`（`SMS-ISDBT 07.03.09 RIO`）へ RAM パッチ（`ISDB-IQ22`）をメモリ上で合成してロードします。
 
 ## 対応ハードウェア
 

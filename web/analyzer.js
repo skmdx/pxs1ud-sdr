@@ -52,7 +52,6 @@ function activeSpanMhz() {
   const prof = el('profile').value;
   const sub = Number(prof);
   if (sub > 0) return sub / 1e6;
-  if (prof === 'stride') return 12 / Math.max(1, num('decim') || 2);
   return PROFILE_SPAN_MHZ[prof] || 12;
 }
 
@@ -538,9 +537,6 @@ function updateAdvMeta() {
       el('range').value +
       ' dB';
   }
-  const isStride = sel.value === 'stride' && !isEntropy();
-  el('decim').disabled = el('shift').disabled = !isStride;
-  el('decimWrap').hidden = el('shiftWrap').hidden = !isStride;
 }
 
 function reset() {
@@ -690,7 +686,7 @@ async function start(jumping = false, autoLo = false) {
   } else {
     cmd = {
       op: swp ? 'sweep' : 'stream',
-      profile: swp && clean && (profile === 'raw12' || profile === 'full12' || profile === 'stride') ? 'auto' : profile,
+      profile: swp && clean && (profile === 'raw12' || profile === 'full12') ? 'auto' : profile,
       fft: swp && clean ? Math.max(4096, num('fft')) : num('fft'),
       average: num('avg'),
       if_correction: el('corr').checked,
@@ -702,10 +698,6 @@ async function start(jumping = false, autoLo = false) {
       cmd.demod = demodPayload();
       if (autoLo && !isNarrowLpf()) cmd.auto_lo = true;
       if (num('profile')) cmd.subspan = num('profile');
-    }
-    if (profile === 'stride' && !(swp && clean)) {
-      cmd.decim = num('decim');
-      cmd.shift = num('shift');
     }
     if (swp) {
       Object.assign(cmd, {
@@ -1368,7 +1360,7 @@ el('lpf').onchange = () => {
   updateAdvMeta();
   if (running) start();
 };
-for (const id of ['hz', 'profile', 'pga', 'lna', 'mixer', 'decim', 'shift', 'fft', 'avg', 'corr', 'lo', 'hi', 'step', 'banks', 'dwell', 'zThresh', 'singleLo'])
+for (const id of ['hz', 'profile', 'pga', 'lna', 'mixer', 'fft', 'avg', 'corr', 'lo', 'hi', 'step', 'banks', 'dwell', 'zThresh', 'singleLo'])
   el(id).onchange = () => {
     updateAdvMeta();
     if (running) start();

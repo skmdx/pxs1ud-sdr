@@ -24,7 +24,6 @@ from .iq import (
     FREQ_MIN,
     FREQ_MAX,
     IQDecimator,
-    OLD_STREAMS,
     PROFILES,
     STOCK,
     VERSION,
@@ -141,7 +140,7 @@ def reload_firmware(request, send, image, *, previous=_UNSET):
     if previous is None:
         base = struct.unpack_from("<I", image, 8)[0]
     else:
-        if previous not in (STOCK, b"ISDB-IQ0", *OLD_STREAMS, VERSION):
+        if not isinstance(previous, bytes) or (previous != STOCK and not previous.startswith(b"ISDB-IQ")):
             raise ValueError(f"unsupported reload source: {previous!r}")
         if request(702) != b"":
             raise ValueError("reload start failed")
@@ -260,7 +259,7 @@ def collect(send, read, output, meta, stop=None, canonical=False, end_of_data=No
     banks, ratio = meta["banks"], meta["decim"]
     profile = PROFILES[meta["profile"]]
     profile.validate(banks, ratio, meta["shift"])
-    fmt = meta["wire_format"] = wire_format(meta["profile"], meta["shift"])
+    fmt = meta["wire_format"] = wire_format(meta["profile"])
     header_format = profile.number | ratio << 8 | meta["shift"] << 16 | fmt << 24
     meta["received_frames"] = 0
     gains = meta.get("pga", 0) | meta.get("lna", 0) << 8 | meta.get("mixer", 0) << 16 | meta.get("lpf", 0) << 24
@@ -417,7 +416,7 @@ class TuneUnlocked(TimeoutError):
 
 
 def tune(request, hz, settle_ms):
-    if request(776, pack(hz, 8, int(PROFILES["stride"].rate(1)), 0)) != bytes(4):
+    if request(776, pack(hz, 8, int(PROFILES["raw12"].rate(1)), 0)) != bytes(4):
         raise ValueError("tune rejected")
     time.sleep(min(settle_ms, 12) / 1000)
     deadline = time.monotonic() + 2
@@ -528,7 +527,7 @@ def acquire(connection, hz, banks, filtering, ratio, shift, settle_ms, output, *
             else:
                 raise ValueError(f"QAM band centre outside acquisition range: {offsets} Hz")
             meta["qualification_offsets_hz"] = offsets
-        fmt = wire_format(filtering, shift) if streaming else None
+        fmt = wire_format(filtering) if streaming else None
         # Allow half a second of sink latency at the actual frame cadence.
         buffer_banks = math.ceil(rate * ratio / (2 * profile.words))
         frame_banks = min(profile.frame_banks(i, ratio) for i in range(len(profile.slot_sizes)))
@@ -638,13 +637,11 @@ def main():
         command.add_argument("hz", type=int)
         command.add_argument("--settle-ms", type=int, default=150)
     cap.add_argument("outdir", type=Path)
-    for command, default in ((cap, "stride"), (stream, "raw12")):
-        command.add_argument("--profile", choices=PROFILES, default=default)
+    for command in (cap, stream):
+        command.add_argument("--profile", choices=PROFILES, default="raw12")
         length = command.add_mutually_exclusive_group()
         length.add_argument("--banks", type=int, help="physical DMA banks")
         length.add_argument("--seconds", type=Fraction)
-    cap.add_argument("--decim", type=int, choices=(1, 2, 3, 4))
-    cap.add_argument("--shift", type=int, choices=range(5))
     decoder = commands.add_parser("decode", help="decode a verified capture directory to complex64 NPZ")
     decoder.add_argument("directory", type=Path)
     decoder.add_argument("output", type=Path)
@@ -680,10 +677,8 @@ def main():
     if not FREQ_MIN <= args.hz <= FREQ_MAX or not 0 <= args.settle_ms <= 5000:
         parser.error("expected 32.05–1255.5 MHz in Hz and 0–5000 ms settling")
     profile = PROFILES[args.profile]
-    ratio = getattr(args, "decim", None) or profile.decim or 2
-    shift = getattr(args, "shift", None)
-    if shift is None:
-        shift = 4 if profile.decim or args.command=="stream" else 2
+    ratio = profile.decim
+    shift = 4
     banks = args.banks if args.banks is not None else (0 if args.command == "stream" else 120)
     if args.seconds is not None:
         if args.seconds < 0:
