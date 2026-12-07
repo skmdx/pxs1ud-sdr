@@ -150,8 +150,8 @@ static char *wire_string(char **cursor)
 bool parse_header(char *line, wire_header *h)
 {
     static const char *const names[WIRE_FIELDS] = {
-        "id", "hz", "rate_num", "rate_den", "format", "banks", "decim", "shift",
-        "n", "received", "overrun", "code", "effective_rate_num", "effective_rate_den"
+        "id", "hz", "rate_num", "rate_den", "format", "banks",
+        "n", "received", "overrun", "code"
     };
     h->event = h->profile = h->cause = h->reason = NULL;
     for (int i = 0; i < WIRE_FIELDS; i++)

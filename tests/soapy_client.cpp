@@ -54,7 +54,7 @@ void samples(Device &d, Stream *s, const std::string &output, int format)
         auto iq = sample(d, s, output);
         for (int lane = 0; lane < 2; ++lane) {
             auto index = (2*i + lane) % 8;
-            int value = format == 4 ? wide[index] * 16 : narrow[index] * 256;
+            int value = format == 2 ? wide[index] * 16 : narrow[index] * 256;
             if (output == "CS8") value = int8_t(uint16_t(value) >> 8) * 256;
             check(iq[lane] == value, "unfiltered lane");
         }
@@ -97,7 +97,7 @@ void decimation(Device &d, Stream *s, const std::string &output, int format, int
     const auto single = capture();
     const auto peak = std::max_element(single.begin(), single.begin() + 900 / factor);
     check(peak - single.begin() == 300 / factor + 28, "FIR impulse phase");
-    const float hi = format == 4 && output != "CS8" ? 32752 : 32512;
+    const float hi = format == 2 && output != "CS8" ? 32752 : 32512;
     check(single.at(900 / factor + 57) == IQ{hi, -32768}, "FIR positive DC");
     check(single.at(1500 / factor + 57) == IQ{-32768, hi}, "FIR negative DC");
     float limit = output == "CS8" ? 32512 : 32767;
@@ -182,7 +182,7 @@ int main(int argc, char **argv) try
     auto *s = d.setupStream(rx, output);
     if (mode == "find") { d.closeStream(s); return 0; }
     double scale;
-    bool wide = mode == "samples" || mode == "decimate" || mode == "batches" ? format == 4 : output != "CS8";
+    bool wide = mode == "samples" || mode == "decimate" || mode == "batches" ? format == 2 : output != "CS8";
     check(d.getNativeStreamFormat(rx, 0, scale) == (wide ? "CS16" : "CS8") && scale == (wide ? 32768 : 128),
           "native format/scale");
     std::array<float, 2> spare{};

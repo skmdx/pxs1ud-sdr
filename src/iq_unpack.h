@@ -11,6 +11,7 @@ static inline uint32_t read_le32(const uint8_t *p)
 #ifdef __cplusplus
 extern "C" {
 #endif
+enum wire_format { WIRE_OFFSET_PAIRED, WIRE_SIGNED_ROTATED, WIRE_XOR24_12BIT };
 void unpack_xor24(const uint8_t *input, uint8_t *output, size_t size);
 void unpack_paired(const uint8_t *input, uint8_t *output, size_t size, int format);
 
@@ -25,7 +26,7 @@ struct decimator {
 size_t iq_decimator_size(void);
 void iq_decimator_init(struct decimator *s, unsigned factor);
 /* UC8 and float return bytes (IQDecimator ABI). CS16 returns complex samples. */
-size_t iq_to_u8_decim(struct decimator *s, const uint8_t *in, uint8_t *out, size_t samples);
+size_t iq_to_u8_decim(struct decimator *s, const uint8_t *in, uint8_t *out, size_t samples, int wide);
 size_t iq_to_float_decim(struct decimator *s, const uint8_t *in, float *out, size_t samples, int wide);
 size_t iq_to_cs16_decim(struct decimator *s, const uint8_t *in, int16_t *out, size_t samples, int wide);
 #ifdef __cplusplus

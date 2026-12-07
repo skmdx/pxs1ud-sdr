@@ -16,7 +16,7 @@
 namespace {
 using namespace SoapySDR;
 using Names = std::vector<std::string>;
-struct Profile { const char *name; int decim; unsigned factor; double rate; int bits; };
+struct Profile { const char *name; unsigned factor; double rate; int bits; };
 #include "profiles.inc"
 constexpr double bandwidths[] = {0, 1.8e6, 3.4e6, 5e6, 7.2e6, 10e6, 10.8e6, 11.4e6,
                                  282e3, 346e3, 392e3, 486e3};
@@ -69,8 +69,7 @@ struct Config {
     StreamPlan plan() const
     {
         const auto &p = selected();
-        return {"\"profile\":\"" + std::string(p.name) + "\",\"decim\":" + std::to_string(p.decim)
-            + ",\"hz\":" + std::to_string(hz) + ",\"ppm\":" + std::to_string(ppm)
+        return {"\"profile\":\"" + std::string(p.name) + "\",\"hz\":" + std::to_string(hz) + ",\"ppm\":" + std::to_string(ppm)
             + ",\"lna\":" + std::to_string(lna) + ",\"mixer\":" + std::to_string(mixer)
             + ",\"pga\":" + std::to_string(agc ? 0 : pga) + ",\"lpf\":" + std::to_string(lpf)
             + ",\"fast_tune\":" + (fast ? "true" : "false"), p.factor};

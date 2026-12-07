@@ -10,8 +10,8 @@ from . import iq
 FREQ_MIN, FREQ_MAX = iq.FREQ_MIN, iq.FREQ_MAX
 MAX_LINE = 4096
 RATES = {
-    round(iq.PROFILES[name].rate(iq.PROFILES[name].decim) / factor): (name, factor)
-    for name, factors in (("raw12", (1, 5)), ("fir4", (1, 2, 3, 4, 5, 6)), ("raw14", (1,)), ("raw16", (1,)), ("raw19", (1,)))
+    round(iq.PROFILES[name].rate / factor): (name, factor)
+    for name, factors in (("full2p4", (1,)), ("fir4", (1, 2, 3, 4, 5, 6)), ("raw12", (1,)), ("raw14", (1,)), ("raw16", (1,)), ("raw19", (1,)))
     for factor in factors
 }
 
@@ -35,8 +35,6 @@ class Plan:
     op: str
     id: int
     profile: str
-    decim: int
-    shift: int
     banks: int
     ppm: int
     start: int
@@ -74,16 +72,12 @@ class Plan:
             raise ValueError("frequency outside 32.05–1255.5 MHz")
         if end < start or step <= 0 or (end - start) // step > 16384:
             raise ValueError("invalid sweep range or step")
-        decim, shift, banks = (
-            integer("decim", p.decim),
-            integer("shift", 4),
-            integer("banks", 32 if sweep else 0),
-        )
-        p.validate(banks, decim, shift)
+        banks = integer("banks", 32 if sweep else 0)
+        p.validate(banks)
         if sweep and not banks:
             raise ValueError("sweep requires finite banks")
         pga = iq.validate_pga(integer("pga", 0))
-        return cls(op, integer("id", 0), name, decim, shift, banks, ppm, start, end, step,
+        return cls(op, integer("id", 0), name, banks, ppm, start, end, step,
                    pga, iq.validate_lna(integer("lna", 0)), iq.validate_mixer(integer("mixer", 0)),
                    iq.validate_lpf(integer("lpf", 0)), use_fast_tune(op, pga, obj.get("fast_tune", False)))
 
@@ -92,21 +86,20 @@ class Plan:
         if (self.stop - self.start) % self.step:
             yield self.stop
 
-    def header(self, hz):
-        rate = iq.PROFILES[self.profile].rate(self.decim)
+    def header(self, hz, rate=None):
+        p = iq.PROFILES[self.profile]
+        rate = p.rate if rate is None else rate
         return dict(
             event="start",
             id=self.id,
             hz=hz,
             tuned_hz=corrected(hz, self.ppm),
             profile=self.profile,
-            decim=self.decim,
-            shift=self.shift,
             pga=self.pga,
             lna=self.lna,
             mixer=self.mixer,
             lpf=self.lpf,
-            format=iq.wire_format(self.profile),
+            format=p.wire_format,
             rate_num=rate.numerator,
             rate_den=rate.denominator,
             banks=self.banks,
@@ -114,8 +107,6 @@ class Plan:
 
 
 def sample_rate(header):
-    if "effective_rate_num" in header:
-        return header["effective_rate_num"] / header["effective_rate_den"]
     return header["rate_num"] / header["rate_den"]
 
 

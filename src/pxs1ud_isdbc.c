@@ -1360,7 +1360,7 @@ static void mix_input(demod_ctx *d, const void *input, enum input_format format,
             if (format == XOR24)
                 unpack_xor24((const uint8_t *)input + 3*(b+j), (uint8_t *)wide, 3*(count-j));
             if (format == ROTATED)
-                unpack_paired((const uint8_t *)input + 2 * (b + j), (uint8_t *)iq, 2 * (count - j), 3);
+                unpack_paired((const uint8_t *)input + 2 * (b + j), (uint8_t *)iq, 2 * (count - j), WIRE_SIGNED_ROTATED);
             size_t first = j;
             for (; j < count; j++) {
                 size_t k = b + j;
@@ -1551,19 +1551,19 @@ typedef struct {
 } capture_profile;
 
 static const capture_profile capture_profiles[] = {
-    {"raw12", 204, 12000000, 1, 3},
-    {"raw14", 156, 14800000, 1, 3},
-    {"raw16", 156, 48800000, 3, 3},
-    {"raw19", 120, 58400000, 3, 3},
-    {"full12", 340, 12000000, 1, 4},
+    {"raw12", 204, 12000000, 1, WIRE_SIGNED_ROTATED},
+    {"raw14", 156, 14800000, 1, WIRE_SIGNED_ROTATED},
+    {"raw16", 156, 48800000, 3, WIRE_SIGNED_ROTATED},
+    {"raw19", 120, 58400000, 3, WIRE_SIGNED_ROTATED},
+    {"full12", 340, 12000000, 1, WIRE_XOR24_12BIT},
 };
 
 static const char *request_stream(sock_reader *sr, int id, uint64_t hz,
-                                  const capture_profile *profile, uint64_t banks)
+                                  const capture_profile *profile, uint64_t banks, double *fs_out)
 {
     char req[256], line[4097];
     snprintf(req, sizeof(req),
-             "{\"op\":\"stream\",\"id\":%d,\"hz\":%llu,\"profile\":\"%s\",\"decim\":1,\"shift\":4,\"banks\":%llu}\n",
+             "{\"op\":\"stream\",\"id\":%d,\"hz\":%llu,\"profile\":\"%s\",\"banks\":%llu}\n",
              id, (unsigned long long)hz, profile->name, (unsigned long long)banks);
     if (write_all(sr->fd, req, strlen(req)))
         return "failed to request receiver stream";
@@ -1584,52 +1584,35 @@ static const char *request_stream(sock_reader *sr, int id, uint64_t hz,
     }
     if (!strcmp(h.event, "start") && h.value[ID] == id && h.profile &&
         !strcmp(h.profile, profile->name) && h.value[HZ] == (long long)hz &&
-        h.value[BANKS] == (long long)banks && h.value[DECIM] == 1 && h.value[SHIFT] == 4 &&
-        h.value[RATE_NUM] == profile->rate_num && h.value[RATE_DEN] == profile->rate_den &&
-        h.value[FORMAT] == profile->format)
+        h.value[BANKS] == (long long)banks && h.value[RATE_NUM] > 0 && h.value[RATE_DEN] > 0 &&
+        h.value[FORMAT] == profile->format) {
+        if (fs_out)
+            *fs_out = (double)h.value[RATE_NUM] / (double)h.value[RATE_DEN];
         return NULL;
+    }
     return "receiver did not start the requested stream";
 }
 
 static int open_stream(const char *endpoint, uint64_t hz, const capture_profile *profile,
-                       uint64_t banks, sock_reader *sr)
+                       uint64_t banks, sock_reader *sr, double *fs_out)
 {
-    const int max_busy_retries = 200; /* Older servers can reply busy. */
     char line[4097];
-
-    for (int attempt = 0; attempt <= max_busy_retries && !g_stop; attempt++) {
-        int fd = native_connect(endpoint, watch_receiver);
-        if (fd < 0) {
-            fprintf(stderr, "pxs1ud-isdbc: failed to connect to %s: %s\n", endpoint, strerror(errno));
-            return -1;
-        }
-        sr->pos = sr->len = 0;
-        sr->fd = fd;
-        wire_header h;
-        const char *error = read_receiver_header(sr, line, sizeof(line), &h);
-        if (error) {
-            close_receiver(fd);
-            fprintf(stderr, "pxs1ud-isdbc: %s\n", error);
-            return -1;
-        }
-        if (!strcmp(h.event, "busy")) {
-            close_receiver(fd);
-            if (attempt == max_busy_retries) {
-                fprintf(stderr, "pxs1ud-isdbc: receiver busy after %d retries\n", max_busy_retries);
-                return -1;
-            }
-            struct timespec ts = {0, 15000000L};
-            nanosleep(&ts, NULL);
-            continue;
-        }
-        error = !strcmp(h.event, "ready") ? request_stream(sr, 1, hz, profile, banks)
-                                          : "unexpected receiver greeting";
-        if (!error)
-            return fd;
-        fprintf(stderr, "pxs1ud-isdbc: %s\n", error);
-        close_receiver(fd);
+    int fd = native_connect(endpoint, watch_receiver);
+    if (fd < 0) {
+        fprintf(stderr, "pxs1ud-isdbc: failed to connect to %s: %s\n", endpoint, strerror(errno));
         return -1;
     }
+    sr->pos = sr->len = 0;
+    sr->fd = fd;
+    wire_header h;
+    const char *error = read_receiver_header(sr, line, sizeof(line), &h);
+    if (!error)
+        error = !strcmp(h.event, "ready") ? request_stream(sr, 1, hz, profile, banks, fs_out)
+                                          : "unexpected receiver greeting";
+    if (!error)
+        return fd;
+    fprintf(stderr, "pxs1ud-isdbc: %s\n", error);
+    close_receiver(fd);
     return -1;
 }
 
@@ -1709,9 +1692,9 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
 
     /* Finite banks only if requested AND non-zero, otherwise 0 = indefinite streaming. */
-    bool is_full12 = profile->format == 4;
+    bool is_full12 = profile->format == WIRE_XOR24_12BIT;
     unsigned bank_words = profile->bank_words;
-    const double fs = (double)profile->rate_num / profile->rate_den;
+    double fs = (double)profile->rate_num / profile->rate_den;
     uint64_t banks = (uint64_t)ceil(max_seconds * fs / bank_words);
 
     sock_reader sr;
@@ -1720,7 +1703,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "pxs1ud-isdbc: output initialization failed\n");
         return 1;
     }
-    int fd = open_stream(endpoint, hz, profile, banks, &sr);
+    int fd = open_stream(endpoint, hz, profile, banks, &sr, &fs);
     if (fd < 0) {
         tsmf_close(&tsmf);
         return g_stop ? 0 : 1;
@@ -1815,7 +1798,7 @@ int main(int argc, char **argv)
             } else {
                 ns = use / 2;
                 if (!calibrated) {
-                    unpack_paired(wire, unp_buf, use, 3);
+                    unpack_paired(wire, unp_buf, use, WIRE_SIGNED_ROTATED);
                     const int8_t *p = (const int8_t *)unp_buf;
                     for (size_t k = 0; k < 2 * ns; k++)
                         flt_buf[k] = (float)p[k];
@@ -1832,7 +1815,7 @@ int main(int argc, char **argv)
                     if (!demod_calibrate(&dem, cal_buf, cal_samples, &p4_snr)) {
                         if (cal_retries < 2 && !g_stop) {
                             cal_retries++;
-                            error = request_stream(&sr, 1 + cal_retries, hz, profile, banks);
+                            error = request_stream(&sr, 1 + cal_retries, hz, profile, banks, NULL);
                             if (error) {
                                 if (!g_stop)
                                     fprintf(stderr, "pxs1ud-isdbc: %s\n", error);

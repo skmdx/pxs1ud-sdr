@@ -6,7 +6,7 @@ PLEX **PX-S1UD**（Siano SMS2270 RIO）を広帯域 SDR（**32.05–1,255.5 MHz*
 - **受信確認済み範囲**: 基本波 76.5 MHz（FM）〜 1,090 MHz（Mode S）、高調波混合で 2,402 / 2,426 MHz（BLE 広告）→ [測定条件](docs/hardware-limits.md#5-rf-フロントエンド周波数範囲ゲインif-特性)
 
 > [!NOTE]
-> 純正ファームウェアやビルド済みバイナリは同梱していません。実行時に `/lib/firmware/isdbt_rio.inp`（`SMS-ISDBT 07.03.09 RIO`）へ RAM パッチ（`ISDB-IQ22`）をメモリ上で合成してロードします。
+> 純正ファームウェアやビルド済みバイナリは同梱していません。実行時に `/lib/firmware/isdbt_rio.inp`（`SMS-ISDBT 07.03.09 RIO`）へ RAM パッチ（`ISDB-IQ23`）をメモリ上で合成してロードします。
 
 ## 対応ハードウェア
 
@@ -174,9 +174,9 @@ dump1090 --device-type soapy \
   --device "driver=pxs1ud,endpoint=/run/pxs1ud/pxs1ud-iq.sock" \
   --bandwidth 5000000 --quiet --stats
 
-# 12 Msps からクライアント側 FIR で 1/5 間引きする場合（profile=full12 / raw12）や AGC 利用時
+# AGC を使う場合
 dump1090 --device-type soapy \
-  --device "driver=pxs1ud,endpoint=/run/pxs1ud/pxs1ud-iq.sock,profile=raw12" \
+  --device "driver=pxs1ud,endpoint=/run/pxs1ud/pxs1ud-iq.sock" \
   --bandwidth 5000000 --enable-agc --quiet --stats
 ```
 
@@ -184,7 +184,7 @@ dump1090 --device-type soapy \
 
 ### 方法 2: SoapySDR 無効の `dump1090`（`rtl_tcp` ポートからパイプ入力）
 
-`pxs1ud-rtl-tcp` の `:1234`（サーバー側で `2.4 Msps UC8` へ間引き、約 4.8 MB/s）を `dump1090 --ifile - --iformat UC8` へ渡します。
+`pxs1ud-rtl-tcp` の `:1234`（`full2p4` 直接取得を `2.4 Msps UC8` へ変換、約 4.8 MB/s）を `dump1090 --ifile - --iformat UC8` へ渡します。
 
 ```sh
 python3 -c '

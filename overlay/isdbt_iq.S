@@ -6,34 +6,34 @@
     .equ timer, 0x880040
     .equ done, 0x400
     .equ vco_high_start, 313000000
-    .equ stream_tag, 0x33535142
+    .equ stream_tag, 0x34535142
     .equ clock_tag, 0x31545142
     .equ rfclock_tag, 0x31435142
     .equ retune_tag, 0x31525142
     .equ filter_tag, 0x31465142
-    .equ block_tag, 0x33425149
+    .equ block_tag, 0x34425149
     /* Request/terminal offsets include the eight-byte Siano header. */
-    .equ gains,36              /* low to high bytes: PGA, LNA, mixer, LPF */
+    .equ gains,28              /* low to high bytes: PGA, LNA, mixer, LPF */
     .equ rf_gain,0x852000
     .equ rf04,0x852004
     .equ rf2c,0x85202c
     .equ rf40,0x852040
     .equ stock_lpf_ram,0xf6cddc
-    .equ status,40
-    .equ stage,44
-    .equ packed_count,48
-    .equ submitted,56
-    .equ frames,64
-    .equ completions,72
-    .equ elapsed,80
-    .equ first_ready,88
-    .equ pack_min,92
-    .equ pack_max,96
-    .equ pack_sum,100
-    .equ cursor,108
-    .equ producer,112
-    .equ sysclk,120
-    .equ pll2_m,124
+    .equ status,32
+    .equ stage,36
+    .equ packed_count,40
+    .equ submitted,48
+    .equ frames,56
+    .equ completions,64
+    .equ elapsed,72
+    .equ first_ready,80
+    .equ pack_min,84
+    .equ pack_max,88
+    .equ pack_sum,92
+    .equ cursor,100
+    .equ producer,104
+    .equ sysclk,112
+    .equ pll2_m,116
     .equ saved_gain,96
     .equ hold_banks,100
     .equ saved_irq,104
@@ -183,7 +183,7 @@ select_503:
     cmp r0,retune_tag
     beq retune
     brne r0,stream_tag,version
-    cmp r13,128
+    cmp r13,120
     bne version
     bl stream
     b stock_reply
@@ -203,7 +203,7 @@ version:
 
 /* Pre-apply or restore the ultra-narrow analog LPF (rf40[30] + rf04[5:3])
    while idle so stock periodic AGC settles against the narrowband signal
-   before BQS3 starts DMA. Code 0 restores wideband; 8..11 enable narrowband. */
+   before BQS4 starts DMA. Code 0 restores wideband; 8..11 enable narrowband. */
 filter:
     cmp r13,16
     bne version
@@ -337,7 +337,7 @@ stream:
     mov r13,state
     mov r15,dma
     mov r0,0
-    .irp off,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124
+    .irp off,32,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116
     st r0,[r14,\off]
     .endr
     ld r0,[r14,gains]
@@ -368,13 +368,6 @@ valid_pga:
     ld r2,[r14,20]
     cmp r2,r1
     bhi invalid
-    ld r0,[r14,24]
-    ld r2,[r14,28]
-    ld r1,[r16,32]
-    cmp r0,r1
-    bne invalid
-    cmp r2,4
-    bne invalid
 claim:
     bl irq_lock
     mov r18,r0
@@ -395,7 +388,7 @@ claim:
     cmp r0,tx_done
     bne busy
     ld r0,[0xf6b258]
-    ld r1,[r14,32]
+    ld r1,[r14,24]
     cmp r1,r0
     bne busy
     ld r0,[0xf6cd1c]
@@ -580,7 +573,7 @@ lpf_applied:
 apply_rf_lna:
     ldb r0,[r14,gains+1]
     breq r0,0,apply_main_gain
-    ld r1,[r14,32]
+    ld r1,[r14,24]
     cmp r1,band3_start
     bhs apply_main_gain
     ld r2,[r13,rf40_mask]
@@ -649,18 +642,12 @@ gains_ready:
     st.di r0,[r15]
     mov r0,0
     st.di r0,[r15]
-    /* Pre-initialize constant IQB3 header words and scatter descriptors before starting DMA. */
+    /* Pre-initialize constant IQB4 header words and scatter descriptors before starting DMA. */
     ld r5,[r14,16]
-    mov r3,full_range_formats
+    mov r3,profile_formats
     ldb r3,[r3,r5]
-    asl r3,r3,24
+    asl r3,r3,8
     or r5,r5,r3
-    mov r1,4
-    asl r1,r1,16
-    or r5,r5,r1
-    ld r1,[r14,24]
-    asl r1,r1,8
-    or r5,r5,r1
     mov r6,0
     ld r7,[r16,36]
 init_slots:
@@ -672,7 +659,7 @@ init_slots:
     st r0,[r4]
     ld r0,[r14,12]
     st r0,[r4,4]
-    ld r0,[r14,32]
+    ld r0,[r14,24]
     st r0,[r4,20]
     st r5,[r4,24]
     mov r0,0x010b02b5

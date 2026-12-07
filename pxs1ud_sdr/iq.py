@@ -17,7 +17,7 @@ BASE = 0x40260
 TAIL = 0x551a4
 LABEL = 0x52d14
 STOCK = b"SMS-ISDBT 07.03.09 RIO"
-VERSION = b"ISDB-IQ22"
+VERSION = b"ISDB-IQ23"
 
 
 FREQ_MIN, FREQ_MAX = 32_050_000, 1_255_500_000
@@ -83,11 +83,27 @@ class Profile:
     def filename(self):
         return f"stream.iq{self.bit_depth}"
 
-    def bank_bytes(self, decim):
-        return self.words // decim * self.sample_bytes
+    @property
+    def wire_format(self):
+        if self.sample_bytes == 3:
+            return XOR24_12BIT
+        return OFFSET_PAIRED if self.decim == 2 else SIGNED_ROTATED
 
-    def rate(self, decim):
-        return Fraction(self.sysclk, 15 * decim)
+    @property
+    def bank_samples(self):
+        return self.words // self.decim
+
+    @property
+    def bank_bytes(self):
+        return self.bank_samples * self.sample_bytes
+
+    @property
+    def adc_rate(self):
+        return Fraction(self.sysclk, 15)
+
+    @property
+    def rate(self):
+        return Fraction(self.sysclk, 15 * self.decim)
 
     @property
     def uses_tuned_clock(self):
@@ -108,14 +124,15 @@ class Profile:
             addr += size
         return result
 
-    def frame_banks(self, frame, decim):
-        return (self.slot_sizes[frame % len(self.slot_sizes)] - 28) // self.bank_bytes(decim)
+    def frame_banks(self, frame):
+        return (self.slot_sizes[frame % len(self.slot_sizes)] - 28) // self.bank_bytes
 
-    def validate(self, banks, decim, shift):
-        if not 0 <= banks <= self.max_banks or decim != self.decim or shift != 4:
-            raise ValueError("invalid physical bank count, decimation or shift")
+    def validate(self, banks):
+        if not 0 <= banks <= self.max_banks:
+            raise ValueError("invalid physical bank count")
 
 
+OFFSET_PAIRED, SIGNED_ROTATED, XOR24_12BIT = range(3)
 RAW_SLOTS = (0x8000,) * 3
 PROFILES = {
     "fir4": Profile(0, 8, 180000000, 4080, 3, BACKUP, (0x4100,) * 3, 2),
@@ -127,11 +144,6 @@ PROFILES = {
                      timer_floor=990000, slot_base=BACKUP),
     "full2p4": Profile(6, 8, 36000000, 340, 6, DCCM, RAW_SLOTS, 1, 3),
 }
-
-
-OFFSET_PAIRED = 1
-SIGNED_ROTATED = 3
-XOR24_12BIT = 4
 
 
 def validate_pga(code):
@@ -158,16 +170,6 @@ def validate_lpf(stage):
     return stage
 
 
-def wire_format(profile):
-    if profile not in PROFILES:
-        raise ValueError(f"unknown profile: {profile!r}")
-    if profile in ("full12", "full2p4"):
-        return XOR24_12BIT
-    if profile == "fir4":
-        return OFFSET_PAIRED
-    return SIGNED_ROTATED
-
-
 def assembler_profiles():
     """Emit the fixed-width records consumed by the ARC polling loop."""
     lines = [f".equ dccm, {DCCM}", f".equ backup, {BACKUP}", ".global state",
@@ -187,14 +189,14 @@ def assembler_profiles():
         # 64 bytes. The host qualifies the same timer floor before acquisition.
         lap_ticks = p.timer_floor * 15 * p.words * p.ring_banks // p.sysclk
         starts = p.slots + [0] * (3-len(p.slots))
-        caps = [p.frame_banks(i, p.decim) for i in range(len(p.slots))] + [0] * (3-len(p.slots))
+        caps = [p.frame_banks(i) for i in range(len(p.slots))] + [0] * (3-len(p.slots))
         values = (p.words, p.ring_banks, p.ring_base, p.ring_base+4*p.words*p.ring_banks,
                   p.selector, p.sysclk, lap_ticks-2, p.max_banks, p.decim, len(p.slots), *starts, *caps)
         lines.append(".long " + ", ".join(map(str, values)))
-    lines.append("full_range_formats:")
-    for index, (name, p) in enumerate(PROFILES.items()):
+    lines.append("profile_formats:")
+    for index, p in enumerate(PROFILES.values()):
         assert p.number == index and p.decim > 0 and p.words % (4 * p.decim) == 0
-        lines.append(f".byte {wire_format(name)}")
+        lines.append(f".byte {p.wire_format}")
     return "\n".join(lines) + "\n.balign 4\n"
 
 
@@ -233,7 +235,7 @@ def native(component):
         lib.iq_decimator_size.restype = size
         lib.iq_decimator_init.argtypes = [ptr, ctypes.c_uint]
         lib.iq_decimator_init.restype = None
-        lib.iq_to_u8_decim.argtypes = [ptr, ptr, ptr, size]
+        lib.iq_to_u8_decim.argtypes = [ptr, ptr, ptr, size, ctypes.c_int]
         lib.iq_to_u8_decim.restype = size
         lib.iq_to_float_decim.argtypes = [ptr, ptr, ptr, size, ctypes.c_int]
         lib.iq_to_float_decim.restype = size
@@ -253,12 +255,13 @@ class IQDecimator:
         self.state = ctypes.create_string_buffer(self.lib.iq_decimator_size())
         self.lib.iq_decimator_init(self.state, factor)
 
-    def convert(self, lanes) -> bytes:
-        if len(lanes) % 2:
+    def convert(self, lanes, wide=False) -> bytes:
+        width = 4 if wide else 2
+        if len(lanes) % width:
             raise ValueError("incomplete I/Q sample")
-        samples = len(lanes) // 2
+        samples = len(lanes) // width
         out = ctypes.create_string_buffer(2 * ((samples+self.factor-1)//self.factor))
-        length = self.lib.iq_to_u8_decim(self.state, lanes, out, samples)
+        length = self.lib.iq_to_u8_decim(self.state, lanes, out, samples, int(wide))
         return memoryview(out).cast("B")[:length].tobytes()
 
     def complex_float(self, wire, fmt) -> bytes:
@@ -348,13 +351,13 @@ def recording_metadata(directory):
             meta["profile"] not in PROFILES):
         raise ValueError("unsupported or incomplete I/Q recording")
     profile = PROFILES[meta["profile"]]
-    profile.validate(meta["banks"], meta["decim"], meta["shift"])
-    rate = Fraction(meta["effective_sysclk_hz"], 15 * meta["decim"])
+    profile.validate(meta["banks"])
+    rate = Fraction(meta["effective_sysclk_hz"], 15 * profile.decim)
     if (meta["rate_num"], meta["rate_den"]) != (rate.numerator, rate.denominator):
         raise ValueError("recording rate disagrees with profile")
-    if meta["wire_format"] != wire_format(meta["profile"]):
+    if meta["wire_format"] != profile.wire_format:
         raise ValueError("recording wire format disagrees with profile")
-    if (directory / profile.filename).stat().st_size != profile.sample_bytes * meta["banks"] * profile.words // meta["decim"]:
+    if (directory / profile.filename).stat().st_size != meta["banks"] * profile.bank_bytes:
         raise ValueError("sample file length does not match verified capture")
     return meta
 
@@ -365,12 +368,11 @@ def decode(directory, output):
     meta = recording_metadata(directory)
     profile = meta["profile"]
     p = PROFILES[profile]
-    nominal = p.rate(meta["decim"])
     rate = Fraction(meta["rate_num"], meta["rate_den"])
     data = unpack_iq((directory / p.filename).read_bytes(), meta["wire_format"])
     raw = np.frombuffer(data, dtype="<i2" if p.bit_depth == 12 else "i1")
     lanes = raw.reshape(-1, 2).astype(np.float32)
     with output.open("xb") as out:
         np.savez(out, iq=lanes[:, 0] + 1j * lanes[:, 1], hz=meta["hz"],
-                 nominal_sample_rate=float(nominal), rate_num=rate.numerator, rate_den=rate.denominator, profile=profile,
-                 decim=meta["decim"], shift=meta["shift"], bit_depth=p.bit_depth)
+                 nominal_sample_rate=float(p.rate), rate_num=rate.numerator, rate_den=rate.denominator,
+                 profile=profile, bit_depth=p.bit_depth)

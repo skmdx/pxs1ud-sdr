@@ -135,15 +135,15 @@ def enable_keepalive(client):
 
 def receive(settings, client, stop, sender=None):
     name, factor = RATES[settings.rate]
-    profile = iq.PROFILES[name]
-    fmt = iq.wire_format(name)
+    fmt = iq.PROFILES[name].wire_format
+    wide = fmt == iq.XOR24_12BIT
     decimator = iq.IQDecimator(factor)
     tx = sender if sender is not None else LiveSender(client)
 
     class Output:
         def write(self, data):
             if not stop.is_set():
-                tx.send_frame(lambda: decimator.convert(iq.unpack_iq(bytes(data), fmt)))
+                tx.send_frame(lambda: decimator.convert(iq.unpack_iq(bytes(data), fmt), wide))
             return len(data)
 
         def flush(self):
@@ -151,7 +151,7 @@ def receive(settings, client, stop, sender=None):
 
     try:
         with probe.receiver() as connection:
-            acquire(connection, settings.tuned, 0, name, profile.decim, 4, 100, Output(),
+            acquire(connection, settings.tuned, 0, name, 100, Output(),
                     stop=stop.is_set, pga=settings.gain_code if settings.manual_gain else 0,
                     lna=settings.lna, mixer=settings.mixer, lpf=settings.lpf)
     except probe.TuneUnlocked as error:
@@ -253,15 +253,13 @@ def native_capture(plan, emit, stop):
                 break
             header = plan.header(hz)
             def started(rate):
-                emit(dict(header, effective_rate_num=rate.numerator, effective_rate_den=rate.denominator))
+                emit(plan.header(hz, rate))
             try:
                 m = acquire(
                     conn,
                     header["tuned_hz"],
                     plan.banks,
                     plan.profile,
-                    plan.decim,
-                    plan.shift,
                     80,
                     output,
                     stop=stop.is_set,

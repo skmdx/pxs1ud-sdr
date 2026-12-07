@@ -205,10 +205,10 @@ def _clean_sweep(endpoint, options):
     req_id = 0
     for seg_lo, seg_hi, seg_prof in segments:
         p = iq.PROFILES[seg_prof]
-        fs = float(p.rate(p.decim or 2))
+        fs = float(p.rate)
         banks = max(
-            math.ceil(nfft * (p.decim or 2) / p.words),
-            math.ceil(dwell_s * fs * (p.decim or 2) / p.words),
+            math.ceil(nfft / p.bank_samples),
+            math.ceil(dwell_s * fs / p.bank_samples),
         )
         pb = scan.PROFILE_PASSBAND_HZ[seg_prof]
         centers = scan.plan_centers(seg_lo, seg_hi, fs, nfft, pb, profile=seg_prof if profile == "auto" else None)
@@ -230,15 +230,13 @@ def _clean_sweep(endpoint, options):
                         mixer=mixer,
                         lpf=lpf,
                         fast_tune=fast_tune,
-                        decim=p.decim or 2,
-                        shift=4,
                         banks=banks,
                         start_hz=int(hz),
                         stop_hz=int(hz),
                         step_hz=1_000_000,
                     )
                     buf = bytearray()
-                    fmt = iq.wire_format(seg_prof)
+                    fmt = p.wire_format
                     unlocked = False
                     transient = None
                     grid = None
@@ -269,9 +267,6 @@ def _clean_sweep(endpoint, options):
                                     transient = reason
                                     break
                                 raise RuntimeError(reason)
-                            elif ev == "busy":
-                                transient = "busy"
-                                break
                     except EOFError as exc:
                         if attempt < 2:
                             transient = str(exc)
@@ -316,7 +311,7 @@ def _clean_sweep(endpoint, options):
                 pb,
                 threshold_db=threshold_db,
                 keep_cw=keep_cw,
-                bank_rate_hz=fs * (p.decim or 2) / p.words,
+                bank_rate_hz=fs / p.bank_samples,
             )
             seg_results.append(grid)
             all_dets.extend(grid.detections)
@@ -385,7 +380,7 @@ def _entropy_sweep(endpoint, options):
     total_steps = 0
     for seg_lo, seg_hi, seg_prof in segments:
         p = iq.PROFILES[seg_prof]
-        fs = float(p.rate(p.decim or 2))
+        fs = float(p.rate)
         pb = scan.PROFILE_PASSBAND_HZ[seg_prof]
         centers = scan.plan_centers(seg_lo, seg_hi, fs, nfft, pb)
         planned.append((seg_lo, seg_hi, seg_prof, fs, pb, centers))
@@ -395,11 +390,6 @@ def _entropy_sweep(endpoint, options):
     reader = sock.makefile("rb")
     try:
         greeting = wire.record(reader)
-        if greeting["event"] == "busy":
-            reader.close()
-            sock.close()
-            yield greeting
-            return
         if greeting["event"] != "ready":
             raise ValueError("invalid receiver greeting")
     except BaseException:
@@ -696,8 +686,8 @@ def _probe_best_lo(sock, reader, base_wire_opts, plan, target_hz, span_hz, mode,
     if len(cands) < 2:
         return plan.start, None
     p = iq.PROFILES[plan.profile]
-    samples_per_bank = p.words // plan.decim
-    frame_banks = p.frame_banks(0, plan.decim)
+    samples_per_bank = p.bank_samples
+    frame_banks = p.frame_banks(0)
     probe_banks = max(frame_banks, math.ceil(32_768 / samples_per_bank))
     probe_banks = min(p.max_banks, math.ceil(probe_banks / frame_banks) * frame_banks)
     probe_pga = plan.pga if plan.pga else 50
@@ -714,8 +704,8 @@ def _probe_best_lo(sock, reader, base_wire_opts, plan, target_hz, span_hz, mode,
         )
         sock.sendall(wire.line(cmd))
         raw = bytearray()
-        fs_c = float(p.rate(plan.decim))
-        fmt_c = iq.wire_format(plan.profile)
+        fs_c = float(p.rate)
+        fmt_c = p.wire_format
         ok = True
         for msg in iter(lambda: wire.record(reader), None):
             ev = msg["event"]
@@ -750,7 +740,7 @@ def _probe_best_lo(sock, reader, base_wire_opts, plan, target_hz, span_hz, mode,
 
 def _auto_narrow_lpf(profile, fs, subspan):
     """Match hardware analog LPF to narrowband FIR display spans when LPF is automatic."""
-    if not subspan and profile != "fir4":
+    if not subspan and profile not in ("fir4", "full2p4"):
         return 0
     if fs <= 1_500_000:
         return 1
@@ -771,7 +761,7 @@ def _resolve_measure_plan(options):
         profile, factor = wire.RATES[subspan]
         if factor == 1:
             raise ValueError("choose a native profile for the full span")
-        options = dict(options, profile=profile, decim=iq.PROFILES[profile].decim, shift=4)
+        options = dict(options, profile=profile)
     plan = wire.Plan.parse(options)
     n = options.get("fft", 4096)
     avg = options.get("average", 4)
@@ -786,18 +776,18 @@ def _resolve_measure_plan(options):
     hits_shift = iq.PROFILES[plan.profile].uses_tuned_clock and scan.in_sel8_shift(tuned_lo, tuned_hi)
     if hits_shift:
         raw14 = iq.PROFILES["raw14"]
-        patched = dict(options, profile="raw14", decim=raw14.decim, shift=4)
+        patched: dict = {**options, "profile": "raw14"}
         if plan.op == "sweep":
             min_banks = math.ceil(n / raw14.words)
             patched["banks"] = max(plan.banks, min_banks)
         elif subspan:
-            factor = min(6, max(1, round(float(raw14.rate(raw14.decim)) / subspan)))
+            factor = min(6, max(1, round(float(raw14.rate) / subspan)))
         else:
             factor = 1
         options = patched
         plan = wire.Plan.parse(options)
     if plan.lpf == 0:
-        eff_fs = float(iq.PROFILES[plan.profile].rate(plan.decim)) / factor
+        eff_fs = float(iq.PROFILES[plan.profile].rate) / factor
         auto_lpf = _auto_narrow_lpf(plan.profile, eff_fs, subspan)
         if auto_lpf:
             options = dict(options, lpf=auto_lpf)
@@ -816,10 +806,10 @@ def measure(endpoint, options):
     options, plan, factor, n, avg = _resolve_measure_plan(options)
     clean_live = bool(options.get("clean", False))
     p = iq.PROFILES[plan.profile]
-    fs = float(p.rate(plan.decim)) / factor
+    fs = float(p.rate) / factor
     sweep = plan.op == "sweep"
     if sweep and (
-        plan.start == plan.stop or plan.banks > 512 or plan.banks * p.words // plan.decim < n
+        plan.start == plan.stop or plan.banks > 512 or plan.banks * p.bank_samples < n
     ):
         raise ValueError("sweep needs a span and enough samples for one FFT (maximum 512 banks)")
 
@@ -847,7 +837,7 @@ def measure(endpoint, options):
         # Send only the native wire fields so receiver protocol stays strict.
         wire_opts = {
             k: options[k]
-            for k in ("op", "id", "profile", "decim", "shift", "banks", "ppm", "pga", "lna", "mixer", "lpf", "fast_tune", "hz", "start_hz", "stop_hz", "step_hz")
+            for k in ("op", "id", "profile", "banks", "ppm", "pga", "lna", "mixer", "lpf", "fast_tune", "hz", "start_hz", "stop_hz", "step_hz")
             if k in options
         }
         powers = deque(maxlen=avg)
@@ -862,7 +852,7 @@ def measure(endpoint, options):
             pcm_buf = bytearray()
             last = 0.0
             converter = iq.IQDecimator(factor)
-            hz, fmt = plan.start, iq.wire_format(plan.profile)
+            hz, fmt = plan.start, p.wire_format
             demodder = None
             seen_ver = -1
             last_level = -120.0
@@ -874,13 +864,7 @@ def measure(endpoint, options):
             try:
                 with wire.connect(endpoint) as sock, sock.makefile("rb") as reader:
                     greeting = wire.record(reader)
-                    if greeting["event"] == "busy":
-                        if not sweep and recoveries > 0 and consec_recoveries < max_consec_recoveries:
-                            retry_reason = "busy"
-                        else:
-                            yield greeting
-                            return
-                    elif greeting["event"] != "ready":
+                    if greeting["event"] != "ready":
                         raise ValueError("invalid receiver greeting")
                     else:
                         if (
@@ -1008,7 +992,7 @@ def measure(endpoint, options):
                                 return
                             else:
                                 yield msg
-                                if e in ("busy", "end"):
+                                if e == "end":
                                     return
             except (EOFError, TimeoutError, ConnectionResetError, BrokenPipeError) as exc:
                 if not sweep and (saw_data or recoveries > 0) and consec_recoveries < max_consec_recoveries:

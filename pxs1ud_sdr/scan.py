@@ -763,24 +763,18 @@ def analyze_captures(
     return res.detections, res.rejected
 
 
-def _open_receiver(endpoint, retries=5):
-    for attempt in range(retries):
-        sock = wire.connect(endpoint)
-        reader = sock.makefile("rb")
-        try:
-            greeting = wire.record(reader)
-            if greeting["event"] == "ready":
-                return sock, reader
-        except BaseException:
-            reader.close()
-            sock.close()
-            raise
+def _open_receiver(endpoint):
+    sock = wire.connect(endpoint)
+    reader = sock.makefile("rb")
+    try:
+        greeting = wire.record(reader)
+        if greeting["event"] != "ready":
+            raise RuntimeError(f"receiver not ready: {greeting}")
+        return sock, reader
+    except BaseException:
         reader.close()
         sock.close()
-        if greeting["event"] != "busy" or attempt + 1 == retries:
-            raise RuntimeError(f"receiver not ready: {greeting}")
-        time.sleep(0.25)
-    raise RuntimeError("receiver busy")
+        raise
 
 
 def _capture_centers(endpoint, centers, profile, banks, nfft, win, scale, pga=0, lna=0, mixer=0, lpf=0, fast_tune=False):
@@ -799,8 +793,6 @@ def _capture_centers(endpoint, centers, profile, banks, nfft, win, scale, pga=0,
                     op="sweep",
                     id=idx * 10 + attempt,
                     profile=profile,
-                    decim=p.decim or 2,
-                    shift=4,
                     banks=banks,
                     pga=pga,
                     lna=lna,
@@ -812,7 +804,7 @@ def _capture_centers(endpoint, centers, profile, banks, nfft, win, scale, pga=0,
                     step_hz=1_000_000,
                 )
                 buf = bytearray()
-                fmt = iq.wire_format(profile)
+                fmt = p.wire_format
                 grid = None
                 unlocked = False
                 transient_error = None
@@ -822,7 +814,7 @@ def _capture_centers(endpoint, centers, profile, banks, nfft, win, scale, pga=0,
                         ev = msg["event"]
                         if ev == "start":
                             fmt = msg["format"]
-                            grid = sweep_fft_grid(nfft, profile, float(p.rate(p.decim or 2)), wire.sample_rate(msg), scale)
+                            grid = sweep_fft_grid(nfft, profile, float(p.rate), wire.sample_rate(msg), scale)
                             buf.clear()
                         elif ev == "data":
                             if grid is None:
@@ -841,9 +833,6 @@ def _capture_centers(endpoint, centers, profile, banks, nfft, win, scale, pga=0,
                                 transient_error = reason
                                 break
                             raise RuntimeError(f"receiver error at {hz / 1e6:.3f} MHz: {reason}")
-                        elif ev == "busy":
-                            transient_error = "busy"
-                            break
                 except EOFError as exc:
                     if attempt < 2:
                         transient_error = str(exc)
@@ -901,8 +890,8 @@ def _probe_subharmonics(endpoint, detections, covered_ranges, profile, dwell_s, 
     for w_lo, w_hi in windows:
         for seg_lo, seg_hi, seg_prof in split_profile_ranges(w_lo, w_hi, profile):
             p = iq.PROFILES[seg_prof]
-            fs = float(p.rate(p.decim or 2))
-            banks = banks_override if banks_override is not None else max(1, math.ceil(dwell_s * fs * (p.decim or 2) / p.words))
+            fs = float(p.rate)
+            banks = banks_override if banks_override is not None else max(1, math.ceil(dwell_s * fs / p.bank_samples))
             pb = PROFILE_PASSBAND_HZ[seg_prof]
             centers = plan_centers(seg_lo, seg_hi, fs, nfft, pb, profile=seg_prof if profile == "auto" else None)
             _, win, scale = if_scale(nfft, fs, seg_prof)
@@ -917,7 +906,7 @@ def _probe_subharmonics(endpoint, detections, covered_ranges, profile, dwell_s, 
                     pb,
                     threshold_db=threshold_db,
                     keep_cw=keep_cw,
-                    bank_rate_hz=fs * (p.decim or 2) / p.words,
+                    bank_rate_hz=fs / p.bank_samples,
                 )
                 probed_funds.extend(sub_dets)
 
@@ -992,10 +981,10 @@ def scan_band(
     used_profiles = []
     for seg_lo, seg_hi, seg_prof in segments:
         p = iq.PROFILES[seg_prof]
-        fs = float(p.rate(p.decim or 2))
-        seg_banks = banks if banks is not None else max(1, math.ceil(dwell_s * fs * (p.decim or 2) / p.words))
-        p.validate(seg_banks, p.decim or 2, 4)
-        min_banks = math.ceil(nfft * (p.decim or 2) / p.words)
+        fs = float(p.rate)
+        seg_banks = banks if banks is not None else max(1, math.ceil(dwell_s * fs / p.bank_samples))
+        p.validate(seg_banks)
+        min_banks = math.ceil(nfft / p.bank_samples)
         if seg_banks < min_banks:
             raise ValueError(f"banks={seg_banks} too small for nfft={nfft} (minimum {min_banks})")
 
@@ -1012,7 +1001,7 @@ def scan_band(
             pb,
             threshold_db=threshold_db,
             keep_cw=keep_cw,
-            bank_rate_hz=fs * (p.decim or 2) / p.words,
+            bank_rate_hz=fs / p.bank_samples,
         )
         all_dets.extend(dets)
         all_rej.extend(rej)
@@ -1715,12 +1704,12 @@ class _ReceiverSession:
         if sock is not None and reader is not None:
             self.sock, self.reader = sock, reader
         else:
-            self.sock, self.reader = _open_receiver(endpoint, retries=retries)
+            self.sock, self.reader = _open_receiver(endpoint)
 
     def reopen(self):
         self.close()
         time.sleep(0.25)
-        self.sock, self.reader = _open_receiver(self.endpoint, retries=self.retries)
+        self.sock, self.reader = _open_receiver(self.endpoint)
 
     def close(self):
         self.reader.close()
@@ -1750,7 +1739,7 @@ def iter_entropy_centers(
     """Stream multi-second STFT entropy captures across LO centers, yielding step/progress/capture/skip events."""
     fast_tune = wire.use_fast_tune("sweep", pga, fast_tune)
     p = iq.PROFILES[profile]
-    fs = float(p.rate(p.decim or 2))
+    fs = float(p.rate)
     dec = iq.IQDecimator(1)
     tot = total_steps or len(centers)
 
@@ -1766,7 +1755,7 @@ def iter_entropy_centers(
                 slices = []
                 n_total_slices = 0
                 buf = np.empty(0, dtype=np.complex64)
-                fmt = iq.wire_format(profile)
+                fmt = p.wire_format
                 grid = None
                 dt_slice = 0.0
                 t_start = None
@@ -1786,17 +1775,11 @@ def iter_entropy_centers(
                         mixer=mixer,
                         lpf=lpf,
                         fast_tune=fast_tune,
-                        decim=p.decim or 2,
-                        shift=4,
                         hz=int(hz),
                     )
                     session.sock.sendall(wire.line(req))
                     for msg in iter(lambda: wire.record(session.reader), None):
                         ev = msg["event"]
-                        if ev == "busy":
-                            transient = "busy"
-                            reconnect = True
-                            break
                         if msg.get("id") != req_id:
                             continue
                         if ev == "start":
@@ -1969,7 +1952,7 @@ def scan_entropy_band(
     total_steps = 0
     for seg_lo, seg_hi, seg_prof in segments:
         p = iq.PROFILES[seg_prof]
-        fs = float(p.rate(p.decim or 2))
+        fs = float(p.rate)
         pb = PROFILE_PASSBAND_HZ[seg_prof]
         centers = plan_centers(seg_lo, seg_hi, fs, nfft, pb)
         planned.append((seg_lo, seg_hi, seg_prof, fs, pb, centers))

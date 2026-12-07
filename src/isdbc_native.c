@@ -222,7 +222,7 @@ int usb_forward(struct receiver *r, struct stream_plan *s, int fd,
         unsigned tag = p[0] + (p[1]<<8);
         unsigned char *body = p + offset;
         if (tag != 693) {
-            if (tag == 504 && len >= 12 && !memcmp(body, "BQS3", 4) &&
+            if (tag == 504 && len >= 12 && !memcmp(body, "BQS4", 4) &&
                 (p[2] != 11 || p[3] != 0 || flags || (unsigned)len != 8 + s->terminal_bytes ||
                  usb_le32(body+4) != s->id))
                 return LIBUSB_ERROR_OVERFLOW;
@@ -235,7 +235,7 @@ int usb_forward(struct receiver *r, struct stream_plan *s, int fd,
             count = (uint32_t)(s->banks - s->received);
         if (p[2] != 11 || p[3] != 1 || (flags & ~0x300u) != 5 || !count ||
             (uint64_t)len != 8 + 28 + (uint64_t)count*s->bank_bytes ||
-            memcmp(body, "IQB3", 4) || usb_le32(body+4) != s->id ||
+            memcmp(body, "IQB4", 4) || usb_le32(body+4) != s->id ||
             ((uint64_t)usb_le32(body+12)<<32 | usb_le32(body+8)) != s->received+1 ||
             usb_le32(body+16) != count || usb_le32(body+20) != s->hz ||
             usb_le32(body+24) != s->format)

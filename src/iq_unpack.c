@@ -45,10 +45,10 @@ void unpack_xor24(const byte *restrict input, byte *restrict output, size_t size
 /* Paired lanes on the wire, signed interleaved lanes at the DSP boundary. */
 void unpack_paired(const byte *restrict input, byte *restrict output, size_t size, int format)
 {
-    assert(format == 1 || format == 3);
+    assert(format == WIRE_OFFSET_PAIRED || format == WIRE_SIGNED_ROTATED);
     for (size_t i = 0; i < size; i += 4) {
         uint32_t w = read_le32(input + i);
-        w = format == 3 ? ((w >> 4) | (w << 28)) : (w ^ 0x80808080u);
+        w = format == WIRE_SIGNED_ROTATED ? ((w >> 4) | (w << 28)) : (w ^ 0x80808080u);
         output[i] = w;
         output[i + 1] = w >> 16;
         output[i + 2] = w >> 8;
@@ -227,8 +227,8 @@ static inline void filter_outputs(const struct decimator *s, unsigned p, unsigne
             dst[at+1] = rounded_s16(aq[j], shift);
         } else {
             byte *dst = out;
-            dst[at] = rounded_u8(ai[j]);
-            dst[at+1] = rounded_u8(aq[j]);
+            dst[at] = wide ? (byte)(((unsigned)rounded_s16(ai[j], 11) >> 8) ^ 128u) : rounded_u8(ai[j]);
+            dst[at+1] = wide ? (byte)(((unsigned)rounded_s16(aq[j], 11) >> 8) ^ 128u) : rounded_u8(aq[j]);
         }
     }
 }
@@ -247,7 +247,7 @@ static size_t decimate(struct decimator *s, const byte *restrict in, void *out,
         else if (format == CS16)
             for (size_t k = 0; k < 2*samples; ++k) s16[k] = lane(in+k*stride,wide)*(wide ? 16 : 256);
         else
-            for (size_t k = 0; k < 2*samples; ++k) u8[k] = in[k] ^ 128;
+            for (size_t k = 0; k < 2*samples; ++k) u8[k] = (byte)((wide ? lane(in+2*k, 1) >> 4 : (int8_t)in[k]) ^ 128);
         return 2*samples;
     }
     size_t written = 0;
@@ -273,9 +273,9 @@ static size_t decimate(struct decimator *s, const byte *restrict in, void *out,
     return written;
 }
 
-size_t iq_to_u8_decim(struct decimator *s, const byte *in, byte *out, size_t samples)
+size_t iq_to_u8_decim(struct decimator *s, const byte *in, byte *out, size_t samples, int wide)
 {
-    return decimate(s, in, out, samples, 0, UC8);
+    return decimate(s, in, out, samples, wide, UC8);
 }
 
 size_t iq_to_float_decim(struct decimator *s, const byte *in, float *out, size_t samples, int wide)

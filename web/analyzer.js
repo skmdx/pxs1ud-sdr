@@ -3,7 +3,7 @@
 const el = (id) => document.getElementById(id),
   num = (id) => Number(el(id).value);
 const DEFAULT_BW_KHZ = { wfm: 180, nfm: 12, am: 6, usb: 2.7, lsb: 2.7 };
-const PROFILE_SPAN_MHZ = { raw12: 12, raw14: 14.8, raw16: 16.27, raw19: 19.47, full12: 12, fir4: 6 };
+const PROFILE_SPAN_MHZ = { raw12: 12, raw14: 14.8, raw16: 16.27, raw19: 19.47, full12: 12, fir4: 6, full2p4: 2.4 };
 let appMode = 'live',
   running = null,
   sessionId = null,
@@ -40,7 +40,7 @@ const presets = [
   ['TV', 470, 710],
   ['LTE', 850, 960],
 ];
-for (const rate of [1, 1.2, 1.5, 2, 2.4, 3]) {
+for (const rate of [1, 1.2, 1.5, 2, 3]) {
   el('subspans').append(new Option(rate.toFixed(1) + ' Msps FIR', String(rate * 1e6)));
 }
 
@@ -78,7 +78,7 @@ function loCandidateGridMhz(mhz) {
 
 function isSel8Profile() {
   const prof = el('profile').value;
-  return !['raw14', 'raw16', 'raw19'].includes(prof);
+  return !['raw14', 'raw16', 'raw19', 'full2p4'].includes(prof);
 }
 
 function inSel8HarmonicCollision(mhz) {
@@ -135,7 +135,7 @@ function offsetCenterMhz(targetMhz, preferredLoMhz = null) {
   ) {
     return preferredLoMhz;
   }
-  const narrow = el('profile').value === 'fir4' || Boolean(num('profile'));
+  const narrow = ['fir4', 'full2p4'].includes(el('profile').value) || Boolean(num('profile'));
   const off = narrow ? Math.min(0.35, 0.32 * span) : 1.0;
   const minOff = Math.min(0.15, 0.15 * span);
   const maxOff = 0.42 * span;
@@ -559,7 +559,6 @@ function message(m) {
     el('status').textContent = '自動再接続中 (' + (m.count || 1) + ') · ' + (m.reason || 'overrun');
     return;
   }
-  if (m.event === 'busy') throw Error('デバイス使用中: 他のクライアントを終了してから開始してください');
   if (m.event === 'audio') {
     playAudio(m.rate, m.pcm);
     el('audioMeter').textContent =
@@ -715,7 +714,6 @@ async function start(jumping = false, autoLo = false) {
   cmd.mixer = num('mixer');
   cmd.lpf = num('lpf');
   try {
-    let retryUntil = replacing ? performance.now() + 2300 : 0;
     for (;;) {
       acquired = skipped = 0;
       el('status').textContent = '接続中…';
@@ -728,7 +726,6 @@ async function start(jumping = false, autoLo = false) {
       if (!res.ok) throw Error('HTTP ' + res.status);
       const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
       let text = '',
-        again = false,
         ended = false;
       for (;;) {
         const { done, value } = await reader.read();
@@ -738,18 +735,13 @@ async function start(jumping = false, autoLo = false) {
         while ((newline = text.indexOf('\n')) >= 0) {
           const m = JSON.parse(text.slice(0, newline));
           text = text.slice(newline + 1);
-          if (m.event === 'busy' && performance.now() < retryUntil) {
-            again = true;
-            continue;
-          }
           if (m.event === 'end') ended = true;
           message(m);
         }
       }
-      if (!again && !ended) throw Error('データの受信途中で接続が切れました');
-      if (!again && !(swp && el('repeat').checked)) break;
-      if (ended) retryUntil = performance.now() + 2300;
-      await new Promise((r) => setTimeout(r, again ? 180 : 100));
+      if (!ended) throw Error('データの受信途中で接続が切れました');
+      if (!(swp && el('repeat').checked)) break;
+      await new Promise((r) => setTimeout(r, 100));
     }
     if (ent && lastDetections) {
       el('status').textContent =
