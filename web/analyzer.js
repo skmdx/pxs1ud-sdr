@@ -6,6 +6,7 @@ const DEFAULT_BW_KHZ = { wfm: 180, nfm: 12, am: 6, usb: 2.7, lsb: 2.7 };
 const PROFILE_SPAN_MHZ = { raw12: 12, raw14: 14.8, raw16: 16.27, raw19: 19.47, full12: 12, fir4: 6, full2p4: 2.4 };
 let appMode = 'live',
   running = null,
+  pendingAutoLo = false,
   sessionId = null,
   trace = null,
   high = [],
@@ -125,15 +126,10 @@ function offsetCenterMhz(targetMhz, preferredLoMhz = null) {
   const minMhz = Number(el('hz').min);
   const maxMhz = Number(el('hz').max);
   const avoidSel8 = isSel8Profile();
-  if (
-    preferredLoMhz !== null &&
-    preferredLoMhz >= minMhz &&
-    preferredLoMhz <= maxMhz &&
-    Math.abs(preferredLoMhz - targetMhz) >= 0.15 &&
-    Math.abs(preferredLoMhz - targetMhz) <= 0.43 * span &&
-    !(avoidSel8 && inSel8HarmonicCollision(preferredLoMhz))
-  ) {
-    return preferredLoMhz;
+  for (const lo of Array.isArray(preferredLoMhz) ? preferredLoMhz : [preferredLoMhz]) {
+    const off = Math.abs(lo - targetMhz);
+    if (lo >= minMhz && lo <= maxMhz && off >= 0.15 && off <= 0.43 * span &&
+        !(avoidSel8 && inSel8HarmonicCollision(lo))) return lo;
   }
   const narrow = ['fir4', 'full2p4'].includes(el('profile').value) || Boolean(num('profile'));
   const off = narrow ? Math.min(0.35, 0.32 * span) : 1.0;
@@ -194,12 +190,13 @@ function applyDemodMode(m) {
 
 function setCenter(mhz, autoLo = false) {
   el('hz').value = clampFreqMhz(mhz).toFixed(6);
-  if (running) start(false, autoLo);
+  pendingAutoLo = autoLo;
+  if (running) start();
 }
 
 for (const [label, mhz, dmode, desc, prefLo] of [
   ['FM COCOLO', 76.5, 'wfm', 'FM COCOLO'],
-  ['FM802', 80.2, 'wfm', 'FM802'],
+  ['FM802', 80.2, 'wfm', 'FM802 (LTE 11次高調波回避 LO 81.75 / 81.0 MHz)', [81.75, 81.0]],
   ['FM大阪', 85.1, 'wfm', 'FM大阪'],
   ['NHK-FM', 88.1, 'wfm', 'NHK-FM 大阪'],
   ['MBS', 90.6, 'wfm', 'MBSラジオ (ワイドFM)'],
@@ -659,7 +656,8 @@ function message(m) {
   draw();
 }
 
-async function start(jumping = false, autoLo = false) {
+async function start(jumping = false, autoLo = pendingAutoLo) {
+  pendingAutoLo = false;
   const replacing = jumping === true || Boolean(running);
   stop();
   reset();
@@ -1339,6 +1337,7 @@ for (const id of ['ref', 'range', 'showLive', 'showMax', 'showMin'])
   };
 el('lpf').onchange = () => {
   const cur = num('lpf');
+  if (isNarrowLpf()) pendingAutoLo = false;
   if (cur < 8) {
     prevWideLpf = cur;
   } else if (!isBandMode()) {
@@ -1354,6 +1353,7 @@ el('lpf').onchange = () => {
 };
 for (const id of ['hz', 'profile', 'pga', 'lna', 'mixer', 'fft', 'avg', 'corr', 'lo', 'hi', 'step', 'banks', 'dwell', 'zThresh', 'singleLo'])
   el(id).onchange = () => {
+    if (id === 'hz') pendingAutoLo = false;
     updateAdvMeta();
     if (running) start();
   };

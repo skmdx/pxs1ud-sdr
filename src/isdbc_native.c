@@ -14,7 +14,9 @@
 #include <poll.h>
 #include <sys/uio.h>
 #include <time.h>
-enum { DEPTH = 32, MAX_PACKET = 65536, BATCH = 6 };
+/* At full12 even DEPTH - BATCH posted URBs cover the 100 ms socket poll.
+   A power of two keeps the ready ring aligned when head and tail wrap. */
+enum { DEPTH = 128, MAX_PACKET = 65536, BATCH = 6 };
 int usb_queue_depth(void) { return DEPTH; }
 struct receiver {
     libusb_context *ctx;

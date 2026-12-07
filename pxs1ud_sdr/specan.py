@@ -4,11 +4,14 @@
 import argparse
 import base64
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import cycle
 import json
 import math
+import queue
+import socket
 import threading
 import time
 
@@ -587,7 +590,7 @@ def _if_gain_db(selector, offset_hz):
     return float(np.interp(offset_hz / 1e6, xs, ys))
 
 
-def _probe_lo_candidates(target_hz, initial_lo_hz, profile, span_hz, mode="am", max_candidates=4):
+def _probe_lo_candidates(target_hz, initial_lo_hz, profile, span_hz, mode="am", max_candidates=6):
     """Build up to max_candidates same-band PLL grid LO candidates around target_hz."""
     cands = [int(initial_lo_hz)]
     zone = _bqr1_zone(initial_lo_hz)
@@ -599,7 +602,7 @@ def _probe_lo_candidates(target_hz, initial_lo_hz, profile, span_hz, mode="am", 
         return cands
     k_lo = math.ceil((target_hz - max_off) / grid)
     k_hi = math.floor((target_hz + max_off) / grid)
-    pool = []
+    below, above = [], []
     for k in range(k_lo, k_hi + 1):
         lo = k * grid
         if lo == initial_lo_hz:
@@ -613,36 +616,24 @@ def _probe_lo_candidates(target_hz, initial_lo_hz, profile, span_hz, mode="am", 
             continue
         if uses_tuned_clock and (scan.in_sel8_shift(lo) or _sel8_harmonic_collision(lo)):
             continue
-        pool.append(lo)
-    if not pool:
-        return cands
-    # Prefer well-separated LOs on both sides of target_hz (avoiding extreme IF rolloff when possible).
-    ideal_off = 900_000.0 if mode == "wfm" else min(0.28 * span_hz, max(1_100_000.0, 1.5 * grid))
-    below = sorted(
-        (lo for lo in pool if lo < target_hz),
-        key=lambda lo: (abs(abs(lo - target_hz) - ideal_off), not _is_integer_n_lo(lo)),
-    )
-    above = sorted(
-        (lo for lo in pool if lo > target_hz),
-        key=lambda lo: (abs(abs(lo - target_hz) - ideal_off), not _is_integer_n_lo(lo)),
-    )
-    first, second = (above, below) if initial_lo_hz < target_hz else (below, above)
-    ordered = []
-    for i in range(max(len(first), len(second))):
-        if i < len(first):
-            ordered.append(first[i])
-        if i < len(second):
-            ordered.append(second[i])
-    for lo in ordered:
-        if len(cands) >= max_candidates:
+        (below if lo < target_hz else above).append(lo)
+    sides = (above, below) if initial_lo_hz < target_hz else (below, above)
+    near = 900_000 if mode == "wfm" else min(0.28 * span_hz, max(1_100_000, 1.5 * grid))
+    for offset in cycle((near, 0.34 * span_hz)):
+        if not any(sides) or len(cands) >= max_candidates:
             break
-        if all(abs(lo - c) >= grid for c in cands):
-            cands.append(lo)
-    for lo in ordered:
-        if len(cands) >= max_candidates:
-            break
-        if lo not in cands:
-            cands.append(lo)
+
+        def rank(lo):
+            # Allow one grid step of displacement for an SD=0 LO.
+            fractional = not _is_integer_n_lo(lo)
+            distance = abs(abs(lo - target_hz) - offset)
+            return abs(lo - initial_lo_hz) < grid, distance + fractional * grid, fractional
+
+        for side in sides:
+            if side and len(cands) < max_candidates:
+                lo = min(side, key=rank)
+                side.remove(lo)
+                cands.append(lo)
     return cands
 
 
@@ -795,6 +786,43 @@ def _resolve_measure_plan(options):
     return options, plan, factor, n, avg
 
 
+@contextmanager
+def _live_records(sock, reader):
+    # 128 full12 frames absorb ~116 ms of DSP or HTTP latency without losing I/Q.
+    records = queue.Queue(maxsize=128)
+    stopped = threading.Event()
+
+    def read():
+        try:
+            while not stopped.is_set():
+                msg = wire.record(reader)
+                records.put(msg)
+                if msg["event"] in ("end", "error"):
+                    return
+        except Exception as exc:
+            records.put(exc)
+
+    def receive():
+        while True:
+            item = records.get()
+            if isinstance(item, Exception):
+                raise item
+            yield item
+
+    worker = threading.Thread(target=read)
+    worker.start()
+    try:
+        yield receive()
+    finally:
+        stopped.set()
+        # Release the single producer whether it is waiting in read() or put().
+        with suppress(OSError):
+            sock.shutdown(socket.SHUT_RD)
+        with suppress(queue.Empty):
+            records.get_nowait()
+        worker.join()
+
+
 def measure(endpoint, options):
     if options.get("op") == "entropy":
         yield from _entropy_sweep(endpoint, options)
@@ -862,7 +890,7 @@ def measure(endpoint, options):
             retry_reason = None
 
             try:
-                with wire.connect(endpoint) as sock, sock.makefile("rb") as reader:
+                with wire.connect(endpoint) as sock, sock.makefile("rb") as reader, ExitStack() as stack:
                     greeting = wire.record(reader)
                     if greeting["event"] != "ready":
                         raise ValueError("invalid receiver greeting")
@@ -886,7 +914,10 @@ def measure(endpoint, options):
                         periodogram = None
                         if sweep:
                             yield dict(event="gaps", ranges=[])
-                        for msg in iter(lambda: wire.record(reader), None):
+                            records = iter(lambda: wire.record(reader), None)
+                        else:
+                            records = stack.enter_context(_live_records(sock, reader))
+                        for msg in records:
                             e = msg["event"]
                             if e == "start":
                                 hz = msg["hz"]
@@ -985,7 +1016,11 @@ def measure(endpoint, options):
                                 yield msg
                             elif e == "error":
                                 reason = str(msg.get("reason", ""))
-                                if not sweep and "overrun" in reason.lower() and consec_recoveries < max_consec_recoveries:
+                                if (
+                                    not sweep and msg.get("cause") != "preempted"
+                                    and reason.startswith(("device stopped: overrun,", "device stopped: usb_queue_full,"))
+                                    and consec_recoveries < max_consec_recoveries
+                                ):
                                     retry_reason = reason
                                     break
                                 yield msg
@@ -1081,9 +1116,12 @@ def handler(endpoint):
             self.send_header("Content-Type", "application/x-ndjson")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
+            # A browser that stops reading must eventually release its receiver.
+            self.connection.settimeout(10)
             try:
-                for msg in measure(endpoint, options):
-                    self.wfile.write(wire.line(msg))
+                with closing(measure(endpoint, options)) as messages:
+                    for msg in messages:
+                        self.wfile.write(wire.line(msg))
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except (ValueError, TypeError, OSError, EOFError, KeyError, RuntimeError) as error:

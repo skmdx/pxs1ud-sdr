@@ -312,7 +312,7 @@ def native_session(client, shutdown, capture):
     if client.family == socket.AF_UNIX:
         # Unix sockets have no TCP receive window. Buffer the incoming I/Q
         # while the client calibrates and replays its first 131072 samples.
-        client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * 1024 * 1024)
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
     emit = NativeSender(client, shutdown)
     stopping = threading.Event()
 

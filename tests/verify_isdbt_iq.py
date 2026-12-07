@@ -2,6 +2,7 @@
 """Offline tests for the ISDB overlay, its Siano frames and its ARC machine code."""
 import argparse
 import ctypes
+import errno
 from collections import deque
 from collections.abc import Callable
 from typing import Any
@@ -636,7 +637,7 @@ def verify_takeover(work, isdbc_exe):
 
 
 def verify_spectrum_analyzer(work):
-    from contextlib import nullcontext
+    from contextlib import ExitStack, nullcontext
     from unittest.mock import patch
     import socket
     import threading
@@ -681,6 +682,8 @@ def verify_spectrum_analyzer(work):
             raise probe.TuneUnlocked()
         profile = iq.PROFILES[name]
         on_start(profile.rate)
+        if hz == 117_000_000:
+            raise OSError(errno.ETIMEDOUT, "socket stream write failed")
         if not banks:
             if name == "raw14" and 120_000_000 <= hz <= 140_000_000:
                 assert (lna, mixer, lpf, fast_tune) == (4, 2, 1, False)
@@ -778,6 +781,10 @@ def verify_spectrum_analyzer(work):
                 time.sleep(0.01)
             else:
                 raise AssertionError("receiver did not become idle")
+            events = list(analyzer.measure(local_path, dict(op="stream", profile="full12", hz=117_000_000)))
+            assert [e["event"] for e in events] == ["start", "error"], events
+            assert events[-1]["reason"] == str(OSError(errno.ETIMEDOUT, "socket stream write failed"))
+            assert "cause" not in events[-1]
             for options in (dict(op="stream", hz=365_000_000, banks=32),
                             dict(op="sweep", clean=True, start_hz=365_000_000, stop_hz=366_000_000, dwell_s=0.005)):
                 calls.clear()
@@ -822,40 +829,25 @@ def verify_spectrum_analyzer(work):
             stop_event.set()
             thread.join(3)
         assert not thread.is_alive()
-    # Live-stream auto-recovery on transient overrun / busy / EOFError, cap at 5 retries, and no retry in sweep.
-    class FakeSock:
-        def __init__(self, script):
-            self.script = iter(script)
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            return False
-        def makefile(self, _mode):
-            return self
-        def sendall(self, _data):
-            pass
-
     def run_recovery_case(scripts, opts):
-        idx = 0
-        def fake_connect(_ep):
-            nonlocal idx
-            s = FakeSock(scripts[idx])
-            idx += 1
-            return s
-        def fake_record(reader):
-            try:
-                item = next(reader.script)
-            except StopIteration:
-                return None
-            if isinstance(item, Exception):
-                raise item
-            return item
-        with (
-            patch.object(wire, "connect", side_effect=fake_connect),
-            patch.object(wire, "record", side_effect=fake_record),
-            patch.object(analyzer.time, "sleep", return_value=None),
-        ):
-            return list(analyzer.measure("dummy:1235", opts)), idx
+        attempts = iter(scripts)
+        with ExitStack() as stack:
+            def connect(_endpoint):
+                peer, client = socket.socketpair()
+                stack.enter_context(peer)
+                stack.enter_context(client)
+                for item in next(attempts):
+                    msg = dict(item)
+                    payload = msg.pop("data", b"")
+                    if payload:
+                        msg["n"] = len(payload)
+                    peer.sendall(wire.line(msg) + payload)
+                peer.shutdown(socket.SHUT_WR)
+                return client
+
+            with (patch.object(wire, "connect", side_effect=connect) as connections,
+                  patch.object(analyzer.time, "sleep")):
+                return list(analyzer.measure("local", opts)), connections.call_count
 
     plan = wire.Plan.parse(dict(op="stream", profile="raw12", hz=119_100_000))
     assert plan.fast_tune is False
@@ -879,66 +871,54 @@ def verify_spectrum_analyzer(work):
                     pass
                 else:
                     raise AssertionError(f"accepted invalid {field} stage {bad!r}")
-    iq_chunk = bytes(4096 * 2)
-    live_opts = {"op": "stream", "profile": "raw12", "hz": 119_100_000, "fft": 4096, "session_id": "rec-test"}
-    evs, conns = run_recovery_case(
-        [
-            [
-                {"event": "ready"},
-                start_header,
-                {"event": "data", "data": iq_chunk},
-                {"event": "error", "reason": "device stopped: overrun, sent=2963328, stage=6"},
-            ],
-            [
-                {"event": "ready"},
-                start_header,
-                {"event": "data", "data": iq_chunk},
-                {"event": "end"},
-            ],
-        ],
-        live_opts,
-    )
-    assert conns == 2
-    recs = [e for e in evs if e["event"] == "recover"]
-    assert [(r["count"], "overrun" in r["reason"]) for r in recs] == [(1, True)]
-    assert sum(1 for e in evs if e["event"] == "spectrum") == 2
-    assert evs[-1]["event"] == "end" and not any(e["event"] == "error" for e in evs)
-    assert "rec-test" not in analyzer._SESSIONS
+    overrun = {"event": "error", "reason": "device stopped: overrun, sent=2963328, stage=6"}
+    queue_full = {"event": "error", "reason": "device stopped: usb_queue_full, sent=5713856, stage=0"}
+    full_opts = dict(op="stream", profile="full12", hz=117_000_000, fft=4096, session="rec-test")
+    full_plan = wire.Plan.parse(full_opts)
+    full_stream = [{"event": "ready"}, full_plan.header(full_plan.start),
+                   {"event": "data", "data": bytes(32640)}]
+    for terminal, reason in (([queue_full], queue_full["reason"]), ([overrun], overrun["reason"]),
+                             ([], "receiver disconnected")):
+        evs, conns = run_recovery_case([full_stream + terminal, full_stream + [{"event": "end"}]], full_opts)
+        assert conns == 2 and [(e["count"], e["reason"]) for e in evs if e["event"] == "recover"] == [(1, reason)]
+        assert sum(e["event"] == "spectrum" for e in evs) == 2
+        assert evs[-1]["event"] == "end" and not any(e["event"] == "error" for e in evs)
+        assert "rec-test" not in analyzer._SESSIONS
 
-    evs_eof, conns_eof = run_recovery_case(
-        [
-            [
-                {"event": "ready"},
-                start_header,
-                {"event": "data", "data": iq_chunk},
-                EOFError("closed"),
-            ],
-            [
-                {"event": "ready"},
-                start_header,
-                {"event": "data", "data": iq_chunk},
-                {"event": "end"},
-            ],
-        ],
-        {"op": "stream", "profile": "raw12", "hz": 119_100_000, "fft": 4096},
-    )
-    assert conns_eof == 2 and sum(1 for e in evs_eof if e["event"] == "recover") == 1 and evs_eof[-1]["event"] == "end"
-
-    overrun_script = [
-        {"event": "ready"},
-        start_header,
-        {"event": "data", "data": iq_chunk},
-        {"event": "error", "reason": "device stopped: overrun, sent=100, stage=6"},
-    ]
-    evs_cap, conns_cap = run_recovery_case([overrun_script] * 6, {"op": "stream", "profile": "raw12", "hz": 119_100_000, "fft": 4096})
+    # Pause the consumer while sending more than the socket buffer. Preserve every
+    # frame, then cancel with the producer blocked on either the socket or the FIFO.
+    for fill in (False, True):
+        client, peer = socket.socketpair()
+        with client, peer, client.makefile("rb") as reader, analyzer._live_records(client, reader) as frames:
+            peer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            peer.settimeout(3)
+            header = wire.line(dict(event="data", n=32640))
+            for i in range(32):
+                peer.sendall(header + bytes([i]) * 32640)
+            for i in range(32):
+                assert next(frames)["data"] == bytes([i]) * 32640
+            if fill:
+                peer.sendall((header + bytes(32640)) * 129)
+    evs_cap, conns_cap = run_recovery_case([full_stream + [overrun], full_stream + [queue_full]] * 3, full_opts)
     assert conns_cap == 6 and [e["count"] for e in evs_cap if e["event"] == "recover"] == [1, 2, 3, 4, 5]
     assert evs_cap[-1]["event"] == "error"
 
-    evs_sw, conns_sw = run_recovery_case(
-        [overrun_script],
-        {"op": "sweep", "profile": "raw12", "start_hz": 115_000_000, "stop_hz": 123_000_000, "step_hz": 4_000_000, "banks": 32, "fft": 4096},
-    )
-    assert conns_sw == 1 and not any(e["event"] == "recover" for e in evs_sw) and evs_sw[-1]["event"] == "error"
+    sweep_opts = dict(op="sweep", profile="full12", start_hz=117_000_000, stop_hz=123_000_000,
+                      step_hz=3_000_000, banks=32, fft=4096)
+    for err in (overrun, queue_full):
+        evs_sw, conns_sw = run_recovery_case([full_stream + [err]], sweep_opts)
+        assert conns_sw == 1 and not any(e["event"] == "recover" for e in evs_sw) and evs_sw[-1] == err
+
+    for status in ("busy", "invalid_request", "clock_error", "restore_error"):
+        err = {"event": "error", "reason": f"device stopped: {status}, sent=0, stage=0"}
+        events, conns = run_recovery_case([full_stream + [err]], full_opts)
+        assert conns == 1 and events[-1] == err
+    try:
+        run_recovery_case([full_stream + [dict(queue_full, cause="preempted")]], full_opts)
+    except wire.ReceiverPreempted:
+        pass
+    else:
+        raise AssertionError("retried or ignored receiver preemption")
 
     # auto_lo runs short fixed-gain BQR1 probes on the open socket before continuous stream,
     # switches away from strong interference, keeps clean initial LO via hysteresis, and exits cleanly if preempted.
@@ -968,6 +948,8 @@ def verify_spectrum_analyzer(work):
             return False
         def makefile(self, _mode):
             return self
+        def shutdown(self, _how):
+            pass
         def sendall(self, data):
             cmd = json.loads(data.decode())
             self.sent.append(cmd)
@@ -981,7 +963,7 @@ def verify_spectrum_analyzer(work):
                 jam = 0.25 if lo_hz in self.jammed_los else 0.0
                 self.queue.append({"event": "data", "data": make_probe_wire(lo_hz, self.target_hz, jam)})
             else:
-                self.queue.append({"event": "data", "data": iq_chunk})
+                self.queue.append({"event": "data", "data": bytes(4096 * 2)})
             self.queue.append({"event": "end"})
 
     def run_auto_lo(target_hz, init_lo, jammed_los, preempt_on=None):
@@ -998,7 +980,7 @@ def verify_spectrum_analyzer(work):
 
     # Jammed collision initial LO (119.25 MHz) + jammed 117.0 MHz -> picks clean non-collision LO and streams with AGC.
     evs_sw_lo, sent_sw = run_auto_lo(118_100_000, 119_250_000, {119_250_000, 117_000_000})
-    assert len(sent_sw) == 5 and all(c.get("fast_tune") is True and c.get("pga") == 50 for c in sent_sw[:4]), sent_sw
+    assert len(sent_sw) == 7 and all(c.get("fast_tune") is True and c.get("pga") == 50 for c in sent_sw[:-1]), sent_sw
     assert sent_sw[-1].get("fast_tune") is None and sent_sw[-1]["hz"] not in {119_250_000, 117_000_000}, sent_sw[-1]
     assert any(e["event"] == "start" and e["hz"] == sent_sw[-1]["hz"] for e in evs_sw_lo)
     # Clean initial LO (133.5 MHz for 128.6 MHz ATIS) -> hysteresis retains 133.5 MHz.
@@ -1463,11 +1445,23 @@ def verify_demodulator():
         assert analyzer._lo_candidate_grid_hz(hz_lo) == cand_step, hz_lo
         assert analyzer._is_integer_n_lo(hz_lo) is is_int, hz_lo
     cands_twr = analyzer._probe_lo_candidates(118_100_000, 119_250_000, "raw12", 12_000_000.0, mode="am")
-    assert cands_twr[0] == 119_250_000 and len(cands_twr) == 4, cands_twr
+    assert cands_twr[0] == 119_250_000 and len(cands_twr) == 6, cands_twr
     assert all(not analyzer._sel8_harmonic_collision(c) and analyzer._bqr1_zone(c) == 1 for c in cands_twr[1:]), cands_twr
     assert 117_000_000 in cands_twr and 122_250_000 in cands_twr, cands_twr
     cands_60 = analyzer._probe_lo_candidates(60_000_000, 60_000_000, "raw12", 12_000_000.0, mode="am")
     assert all(not analyzer._sel8_harmonic_collision(c) and analyzer._bqr1_zone(c) == 0 for c in cands_60[1:]), cands_60
+    fm = 80_200_000
+    fm_cands = analyzer._probe_lo_candidates(fm, 79_875_000, "fir4", 6_000_000, mode="wfm")
+    assert {81_000_000, 81_750_000} <= set(fm_cands)
+    for side in (-1, 1):
+        offsets = [side * (lo - fm) for lo in fm_cands[1:] if analyzer._is_integer_n_lo(lo)]
+        assert any(350_000 <= d <= 1_000_000 for d in offsets), fm_cands
+        assert any(0.28 * 6_000_000 <= d <= 0.42 * 6_000_000 for d in offsets), fm_cands
+    for edge in (84_000_000, 150_000_000, 313_000_000, 356_000_000):
+        for initial in (edge - 1, edge):
+            candidates = analyzer._probe_lo_candidates(edge, initial, "raw14", 14_800_000)
+            assert candidates[0] == initial and len(set(candidates)) == len(candidates) > 1
+            assert all((lo < edge) == (initial < edge) for lo in candidates)
     # IF-rolloff compensation: flat noise attenuated by measured IF_RESPONSE at 4.9 MHz must score same as at 1.1 MHz.
     n_sc = 32_768
     z_flat = (0.02 * (rng_am.standard_normal(n_sc) + 1j * rng_am.standard_normal(n_sc))).astype(np.complex64)
