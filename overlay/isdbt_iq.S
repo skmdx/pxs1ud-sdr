@@ -43,6 +43,9 @@
     .equ saved_rf40,120
     .equ rf04_mask,124
     .equ saved_rf04,128
+    .equ saved_pll2,132
+    .equ pll2,0x900004
+    .equ pll_gate,0x90001c
     .section .entry,"ax"
     jl start
     .section .ts,"ax"
@@ -76,6 +79,7 @@ start:
     st r0,[state+gain_mask]
     st r0,[state+rf40_mask]
     st r0,[state+rf04_mask]
+    st r0,[state+saved_pll2]
     st r0,[full_vco_table]
     mov r1,descs+28
     mov_s r2,3
@@ -356,7 +360,7 @@ valid_pga:
     cmp r0,0
     beq invalid
     ld r0,[r14,16]
-    cmp r0,profile_raw19
+    cmp r0,profile_full2p4
     bhi invalid
     asl r0,r0,6
     add r16,r0,profiles
@@ -482,6 +486,8 @@ save_full_loan:
     mov r1,backup
     bl copy_pages
 configure:
+    cmp r16,profiles+64*profile_full2p4
+    beq configure_full2p4
     ld r0,[r16,16]
     cmp r0,8
     beq read_clock
@@ -506,6 +512,26 @@ stock_clock_report:
     bl get_clock
     ld r0,[0xf6cc58]
     ldw r1,[0xf6ccb8]
+    b report_clocks
+configure_full2p4:
+    ld r0,[0x40240]
+    cmp r0,12000000
+    bne clock_error
+    bl irq_lock
+    mov r17,r0
+    ld.di r1,[pll_gate]
+    tst r1,16
+    bz pll2_unavailable
+    ld.di r1,[pll2]
+    tst r1,255
+    bz pll2_unavailable
+    st r1,[r13,saved_pll2]
+    mov r20,0x20304802      /* R=2, M=72, P=12, enabled */
+    bl write_pll2
+    cmp r0,0
+    beq clock_error
+    mov r0,36000000
+    mov r1,72
 report_clocks:
     st r0,[r14,sysclk]
     ld r2,[r16,20]
@@ -809,6 +835,8 @@ append_bank:
     b load_quartet
 select_packer:
     cmp r16,profiles+64*profile_full12
+    beq xor24_setup
+    cmp r16,profiles+64*profile_full2p4
     beq xor24_setup
     cmp r16,profiles+64*profile_stride
     beq stride_bank
@@ -1298,6 +1326,9 @@ restored_gains:
     mov r0,r17
     bl irq_unlock
     b return_loan
+pll2_unavailable:
+    mov r0,r17
+    bl irq_unlock
 clock_error:
     mov r19,6
     mov r0,8
@@ -1321,6 +1352,11 @@ restore_full_loan:
     mov r1,dccm
     bl copy_pages
 flush_or_drop_tx:
+    /* Any clock change requires all HIF completions and the settle interval. */
+    ld r17,[r13,saved_pll2]
+    ld r0,[r16,16]
+    cmp r0,8
+    mov.ne r17,1
     breq r19,0,drain_queued_tx
     .irp off,28,60,92
     ld r0,[descs+\off]
@@ -1328,10 +1364,7 @@ flush_or_drop_tx:
     mov.eq r0,0
     st r0,[descs+\off]
     .endr
-    ld r0,[r16,16]
-    cmp r0,8
-    beq release_owner
-    b start_wait_tx
+    b check_clock_restore
 drain_queued_tx:
     bl try_kick_hif
     ld r0,[descs+28]
@@ -1340,8 +1373,8 @@ drain_queued_tx:
     breq r0,2,start_wait_tx
     breq r1,2,start_wait_tx
     breq r2,2,start_wait_tx
-    ld r0,[r16,16]
-    cmp r0,8
+check_clock_restore:
+    cmp r17,0
     beq release_owner
 start_wait_tx:
     /* Completion callbacks run with interrupts enabled. Keep the USB clock
@@ -1368,8 +1401,7 @@ wait_all:
     breq r0,2,wait_tx
     breq r1,2,wait_tx
     breq r2,2,wait_tx
-    ld r3,[r16,16]
-    breq r3,8,release_owner
+    breq r17,0,release_owner
     or r0,r0,r1
     or.f r0,r0,r2
     bnz wait_tx
@@ -1382,6 +1414,8 @@ settle_tx:
     sub r0,r20,r0
     cmp r0,2000
     blo settle_tx
+    ld r20,[r13,saved_pll2]
+    brne r20,0,restore_pll2
     mov r0,8
     bl change_clock
     cmp r0,1
@@ -1393,6 +1427,14 @@ settle_tx:
     mov r0,90
     stw r0,[0xf6ccb8]
     b release_owner
+restore_pll2:
+    bl irq_lock
+    mov r17,r0
+    bl write_pll2
+    mov r1,0
+    st r1,[r13,saved_pll2]
+    cmp r0,0
+    bne release_owner
 restore_failed:
     mov r19,7
     mov r0,9
@@ -1412,6 +1454,31 @@ release_owner:
     bl irq_unlock
     mov r0,r19
     b finish
+/* Caller holds irq_lock (token r17). Program only PLL2 from the packed word
+   in r20, then unlock and check both its divider and the independent gate. */
+    .balign 4
+write_pll2:
+    push_s blink
+    mov r0,1
+    lsr r1,r20,26
+    and r1,r1,2
+    and r2,r20,255
+    lsr r3,r20,8
+    and r3,r3,0x3ff
+    lsr r4,r20,18
+    and r4,r4,255
+    lsr r5,r20,29
+    and r5,r5,1
+    bl pll_set
+    mov r0,r17
+    bl irq_unlock
+    ld.di r0,[pll_gate]
+    and r0,r0,16
+    ld.di r1,[pll2]
+    cmp r1,r20
+    mov.ne r0,0
+    pop_s blink
+    j_s [blink]
     .balign 4
 change_clock:
     push_s blink

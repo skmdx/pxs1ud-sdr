@@ -6,7 +6,7 @@ PLEX **PX-S1UD**（Siano SMS2270 RIO）を広帯域 SDR（**32.05–1,255.5 MHz*
 - **受信確認済み範囲**: 基本波 76.5 MHz（FM）〜 1,090 MHz（Mode S）、高調波混合で 2,402 / 2,426 MHz（BLE 広告）→ [測定条件](docs/hardware-limits.md#5-rf-フロントエンド周波数範囲ゲインif-特性)
 
 > [!NOTE]
-> 純正ファームウェアやビルド済みバイナリは同梱していません。実行時に `/lib/firmware/isdbt_rio.inp`（`SMS-ISDBT 07.03.09 RIO`）へ RAM パッチ（`ISDB-IQ20`）をメモリ上で合成してロードします。
+> 純正ファームウェアやビルド済みバイナリは同梱していません。実行時に `/lib/firmware/isdbt_rio.inp`（`SMS-ISDBT 07.03.09 RIO`）へ RAM パッチ（`ISDB-IQ21`）をメモリ上で合成してロードします。
 
 ## 対応ハードウェア
 
@@ -91,7 +91,7 @@ pxs1ud-scan 118M 137M --entropy --dwell 3.0   # 時間エントロピーで微�
 ### SDR アプリ（SDR++ / GQRX / SoapySDR）
 
 - **`rtl_tcp` 接続**: ホスト `127.0.0.1`・ポート `1234`（8 bit 符号なし I/Q、`1–19.47 Msps` 対応）
-- **SoapySDR 接続**（12 bit `full12` 対応）:
+- **SoapySDR 接続**（12 bit `full12` / `full2p4` 対応）:
 
 ```sh
 SoapySDRUtil --find="driver=pxs1ud"
@@ -166,15 +166,15 @@ tuners:
 
 ### 方法 1: `dump1090-fa` + SoapySDR 直結（推奨）
 
-`SOAPYSDR=yes` でビルドした上流 `flightaware/dump1090`（実行ファイル名 `dump1090`）から `driver=pxs1ud` で直接 **2.4 Msps `CS16`** を受信できます。`2.4 Msps` はネイティブポートの 12 Msps をクライアント側 FIR で 1/5 に間引くため、**ローカル Unix ソケット**または十分な帯域の LAN で実行してください。
+`SOAPYSDR=yes` でビルドした上流 `flightaware/dump1090`（実行ファイル名 `dump1090`）から `driver=pxs1ud` で直接 **2.4 Msps `CS16`** を受信できます。既定（`profile=auto`）では `full2p4`（PLL2 直接分周 `2.4 Msps`・12 bit 可逆 `XOR24`・約 **7.2 MB/s**、クライアント側 FIR なし）が選ばれるため、ローカル Unix ソケットだけでなく LAN 経由でも低負荷で動作します。
 
 ```sh
-# 既定（full12 / 12 bit、手動ゲイン最大 41.5 dB）
+# 既定（full2p4 / 2.4 Msps 12 bit 直接取得、手動ゲイン最大 41.5 dB）
 dump1090 --device-type soapy \
   --device "driver=pxs1ud,endpoint=/run/pxs1ud/pxs1ud-iq.sock" \
   --bandwidth 5000000 --quiet --stats
 
-# 8 bit 転送（raw12）や AGC を使う場合
+# 12 Msps からクライアント側 FIR で 1/5 間引きする場合（profile=full12 / raw12）や AGC 利用時
 dump1090 --device-type soapy \
   --device "driver=pxs1ud,endpoint=/run/pxs1ud/pxs1ud-iq.sock,profile=raw12" \
   --bandwidth 5000000 --enable-agc --quiet --stats

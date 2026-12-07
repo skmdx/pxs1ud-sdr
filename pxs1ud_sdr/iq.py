@@ -17,11 +17,11 @@ BASE = 0x40260
 TAIL = 0x551a4
 LABEL = 0x52d14
 STOCK = b"SMS-ISDBT 07.03.09 RIO"
-VERSION = b"ISDB-IQ20"
+VERSION = b"ISDB-IQ21"
 TUNED_RATE_VERSIONS = (
     b"ISDB-IQ11", b"ISDB-IQ12", b"ISDB-IQ13", b"ISDB-IQ14",
     b"ISDB-IQ15", b"ISDB-IQ16", b"ISDB-IQ17", b"ISDB-IQ18",
-    b"ISDB-IQ19", VERSION,
+    b"ISDB-IQ19", b"ISDB-IQ20", VERSION,
 )
 OLD_STREAMS = tuple(b"ISDB-IQ1" + suffix for suffix in (b"", b"a", b"b", b"c", b"d")) + (
     b"ISDB-IQ2",
@@ -42,6 +42,7 @@ OLD_STREAMS = tuple(b"ISDB-IQ1" + suffix for suffix in (b"", b"a", b"b", b"c", b
     b"ISDB-IQ17",
     b"ISDB-IQ18",
     b"ISDB-IQ19",
+    b"ISDB-IQ20",
 )
 
 
@@ -115,6 +116,10 @@ class Profile:
         return Fraction(self.sysclk, 15 * decim)
 
     @property
+    def uses_tuned_clock(self):
+        return self.selector == 8 and self.sysclk == 180_000_000
+
+    @property
     def max_banks(self):
         return 340 * self.sysclk // (15 * self.words)
 
@@ -153,6 +158,7 @@ PROFILES = {
     "raw16": Profile(5, 12, 244000000, 156, 13, DCCM, RAW_SLOTS, 1),
     "raw19": Profile(6, 12, 292000000, 120, 17, DCCM, (69 * 512,) * 3, 1,
                      timer_floor=990000, slot_base=BACKUP),
+    "full2p4": Profile(7, 8, 36000000, 340, 6, DCCM, RAW_SLOTS, 1, 3),
 }
 
 
@@ -184,9 +190,11 @@ def validate_lpf(stage):
 
 
 def profile_for_version(name, version=VERSION):
-    if name == "raw19" and version not in (b"ISDB-IQ13", b"ISDB-IQ14", b"ISDB-IQ15", b"ISDB-IQ16", b"ISDB-IQ17", b"ISDB-IQ18", b"ISDB-IQ19", VERSION):
+    if name == "full2p4" and version != b"ISDB-IQ21":
+        raise ValueError("full2p4 requires ISDB-IQ21")
+    if name == "raw19" and version not in TUNED_RATE_VERSIONS[2:]:
         raise ValueError("raw19 requires ISDB-IQ13")
-    if name == "raw16" and version not in (b"ISDB-IQ12", b"ISDB-IQ13", b"ISDB-IQ14", b"ISDB-IQ15", b"ISDB-IQ16", b"ISDB-IQ17", b"ISDB-IQ18", b"ISDB-IQ19", VERSION):
+    if name == "raw16" and version not in TUNED_RATE_VERSIONS[1:]:
         raise ValueError("raw16 requires ISDB-IQ12")
     if name == "raw14" and version not in (b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", b"ISDB-IQ10", *TUNED_RATE_VERSIONS):
         return LEGACY_RAW14
@@ -196,9 +204,10 @@ def profile_for_version(name, version=VERSION):
 
 
 def wire_format(profile, shift, version=VERSION):
-    if profile == "full12":
+    if profile in ("full12", "full2p4"):
+        profile_for_version(profile, version)
         if version not in (b"ISDB-IQ5", b"ISDB-IQ6", b"ISDB-IQ7", b"ISDB-IQ8", b"ISDB-IQ9", b"ISDB-IQ10", *TUNED_RATE_VERSIONS) or shift != 4:
-            raise ValueError("full12 requires IQ5 or newer with shift=4")
+            raise ValueError(f"unsupported {profile} version or shift (requires shift=4)")
         return XOR24_12BIT
     if profile == "fir4":
         return OFFSET_PAIRED

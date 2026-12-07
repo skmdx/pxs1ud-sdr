@@ -359,7 +359,7 @@ def collect(send, read, output, meta, stop=None, canonical=False, end_of_data=No
                         first_ready_ticks=first, pack_min=minimum, pack_max=maximum, pack_sum=total,
                         dma_cursor=cursor, producer_banks=producer, sysclk_hz=sysclk, pll2_m=multiplier,
                         done_count=done, submitted_frames=frames)
-            if packed and profile.selector == 8 and 2_000_000 * multiplier * meta["rate_den"] != meta["rate_num"] * ratio * 15:
+            if packed and profile.uses_tuned_clock and 2_000_000 * multiplier * meta["rate_den"] != meta["rate_num"] * ratio * 15:
                 terminal_error = ClockError(f"PLL2 changed before DMA start (M={multiplier})")
             elif stopping and not stage and (
                 (code == 5 and sent >= meta["received"])
@@ -451,7 +451,7 @@ def set_narrow_lpf(request, lpf):
 
 
 def tuned_rate(request, profile, decim):
-    if profile.selector != 8:
+    if not profile.uses_tuned_clock:
         return profile.rate(decim)
     tag, multiplier = struct.unpack("<II", request(503, pack(RF_CLOCK, 0)))
     if tag != RF_CLOCK or not multiplier:
@@ -633,7 +633,7 @@ def main():
     stock.add_argument("path", nargs="?", type=Path)
     stock.add_argument("--stock", type=Path)
     cap = commands.add_parser("capture")
-    stream = commands.add_parser("stream", help="write interleaved signed I/Q (full12: little-endian int16)")
+    stream = commands.add_parser("stream", help="write interleaved signed I/Q (12-bit profiles use little-endian int16)")
     for command in (cap, stream):
         command.add_argument("hz", type=int)
         command.add_argument("--settle-ms", type=int, default=150)

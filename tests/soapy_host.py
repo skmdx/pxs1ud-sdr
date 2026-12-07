@@ -45,7 +45,9 @@ def client(mode, endpoint, output, fmt, *args):
 
 
 def session(listener, mode, endpoint, output="CF32", fmt=0, profile="auto", rate=12000000):
-    args = (profile, rate, wire.RATES[rate][1]) if mode == "decimate" else ()
+    args = (profile, rate) if mode == "samples" else ()
+    if mode == "decimate":
+        args = (profile, rate, wire.RATES[rate][1])
     with (client(mode, endpoint, output, fmt, *args) as (ack, reply),
           listener.accept()[0] as sock, sock.makefile("rb") as src):
         sock.settimeout(5)
@@ -63,7 +65,9 @@ def session(listener, mode, endpoint, output="CF32", fmt=0, profile="auto", rate
             for key, value in expected.items():
                 assert getattr(plan, key) == value, (key, value, plan)
             header = plan.header(plan.start)
-            if mode in ("samples", "decimate", "batches"):
+            if plan.profile == "full2p4":
+                assert (header["format"], header["rate_num"], header["rate_den"]) == (4, 2400000, 1)
+            elif mode in ("samples", "decimate", "batches"):
                 header.update(format=fmt, effective_rate_num=35000000, effective_rate_den=3)
             sock.sendall(wire.line(header))
             return plan
@@ -80,7 +84,7 @@ def session(listener, mode, endpoint, output="CF32", fmt=0, profile="auto", rate
             emit("end")
 
         if mode == "samples":
-            start(profile="full12" if fmt == 4 else "raw12")
+            start(profile="full2p4" if rate == 2400000 else profile, decim=1)
             lanes = (-2048, 2047, -1, 0, 271, -609, 17, -18) if fmt == 4 else (-128, 127, -1, 0, 17, -38, 1, -2)
             raw = pack(lanes * 2, fmt)
             data(raw[:1])
@@ -176,16 +180,19 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as unix
         session(unix, "batches", path, output)
         for fmt in range(5):
             listener, endpoint = (unix, "auto") if fmt % 2 else (tcp, addr)
-            session(listener, "samples", endpoint, output, fmt)
-        for profile in ("auto", "full12", "raw12"):
-            wide = profile == "full12" or (profile == "auto" and output != "CS8")
-            session(unix, "decimate", path, output, 4 if wide else 3, profile, 2400000)
+            session(listener, "samples", endpoint, output, fmt, "full12" if fmt == 4 else "raw12")
+        for profile in ("auto", "full2p4"):
+            session(unix, "samples", path, output, 4, profile, 2400000)
+        for profile in ("full12", "raw12"):
+            session(unix, "decimate", path, output, 4 if profile == "full12" else 3, profile, 2400000)
         for rate, (name, factor) in wire.RATES.items():
             if name == "fir4" and factor > 1:
                 session(unix, "decimate", path, output, 1, name, rate)
     for profile in ("auto", *wire.iq.PROFILES):
         name = "raw12" if profile == "full12" else profile
         expected = {rate for rate, (p, _) in wire.RATES.items() if profile == "auto" or p == name}
+        if profile == "full2p4":
+            expected = {2400000}
         if profile in ("stride", "auto"):
             expected.update((12000000, 6000000, 4000000, 3000000))
         listed = subprocess.check_output([sys.argv[1], "rates", path, profile, "0"], text=True)

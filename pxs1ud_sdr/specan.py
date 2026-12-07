@@ -602,7 +602,7 @@ def _probe_lo_candidates(target_hz, initial_lo_hz, profile, span_hz, mode="am", 
     cands = [int(initial_lo_hz)]
     zone = _bqr1_zone(initial_lo_hz)
     grid = _lo_candidate_grid_hz(initial_lo_hz)
-    selector = iq.PROFILES[profile].selector
+    uses_tuned_clock = iq.PROFILES[profile].uses_tuned_clock
     min_off = 350_000 if mode == "wfm" else max(250_000, int(0.05 * span_hz))
     max_off = int(0.42 * span_hz)
     if max_off <= min_off:
@@ -621,7 +621,7 @@ def _probe_lo_candidates(target_hz, initial_lo_hz, profile, span_hz, mode="am", 
         d = abs(lo - target_hz)
         if not min_off <= d <= max_off:
             continue
-        if selector == 8 and (scan.in_sel8_shift(lo) or _sel8_harmonic_collision(lo)):
+        if uses_tuned_clock and (scan.in_sel8_shift(lo) or _sel8_harmonic_collision(lo)):
             continue
         pool.append(lo)
     if not pool:
@@ -735,7 +735,7 @@ def _probe_best_lo(sock, reader, base_wire_opts, plan, target_hz, span_hz, mode,
             continue
         z = np.frombuffer(iq.IQDecimator(1).complex_float(bytes(raw), fmt_c), np.complex64)
         inband_db, rms_db = _score_lo_capture(z, fs_c, cand_hz, target_hz, p.selector, mode=mode)
-        coll_pen = 6.0 if (p.selector == 8 and _sel8_harmonic_collision(cand_hz)) else 0.0
+        coll_pen = 6.0 if (p.uses_tuned_clock and _sel8_harmonic_collision(cand_hz)) else 0.0
         results.append((cand_hz, inband_db, rms_db, coll_pen))
     if len(results) < 2:
         return plan.start, None
@@ -783,7 +783,7 @@ def _resolve_measure_plan(options):
     # causing raw12 DCCM overruns and frequency scale error. raw14 (sel=11) explicitly locks 222 MHz.
     tuned_lo = wire.corrected(plan.start, plan.ppm)
     tuned_hi = wire.corrected(plan.stop, plan.ppm)
-    hits_shift = iq.PROFILES[plan.profile].selector == 8 and scan.in_sel8_shift(tuned_lo, tuned_hi)
+    hits_shift = iq.PROFILES[plan.profile].uses_tuned_clock and scan.in_sel8_shift(tuned_lo, tuned_hi)
     if hits_shift:
         raw14 = iq.PROFILES["raw14"]
         patched = dict(options, profile="raw14", decim=raw14.decim, shift=4)

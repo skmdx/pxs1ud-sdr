@@ -5,11 +5,12 @@ from pxs1ud_sdr.wire import RATES
 
 print(f"constexpr int minHz = {FREQ_MIN}, maxHz = {FREQ_MAX};")
 print("constexpr Profile profiles[] = {")
-# On coincident rates auto prefers the dedicated profile over stride.
-for name in sorted(PROFILES, key=lambda name: name == "stride"):
+# Equal rates keep the first match. Prefer direct 2.4 Msps and leave stride last.
+priority = {"full2p4": -1, "stride": 1}
+for name in sorted(PROFILES, key=lambda name: priority.get(name, 0)):
     profile = PROFILES[name]
     source = "raw12" if name == "full12" else name
-    factors = [factor for p, factor in RATES.values() if p == source] if profile.decim else [1]
+    factors = [factor for p, factor in RATES.values() if p == source] or [1]
     for decim in (profile.decim,) if profile.decim else range(1, 5):
         for factor in factors:
             rate = profile.rate(decim) / factor

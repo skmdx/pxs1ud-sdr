@@ -5,6 +5,7 @@ stock_version = 0x505e4;
 stock_reply = 0x509c6;
 stock_diag = 0x4f4c0;
 set_clock = 0x46068;
+pll_set = 0x10d0;
 frontend_mode = 0x4c564;
 get_clock = 0x4dbf8;
 stock_done = 0x47194;
@@ -59,5 +60,7 @@ SECTIONS {
     ASSERT(dccm == 0xf68704 && dccm+8192 == 0xf6a704, "diagnostic pages")
     ASSERT(profile_full12_ring_end <= dccm+8192 && profile_full12_slots_start >= backup+8192 &&
            profile_full12_slots_end <= state, "full12 DMA/TX outside reserved memory")
+    ASSERT(profile_full2p4_ring_end <= dccm+8192 && profile_full2p4_slots_start >= backup+8192 &&
+           profile_full2p4_slots_end <= state, "full2p4 DMA/TX outside reserved memory")
     ASSERT(state == 0xe6b000 && descs_end <= 0xe6c000, "control extent")
 }

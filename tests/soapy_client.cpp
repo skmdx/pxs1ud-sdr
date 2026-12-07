@@ -156,9 +156,9 @@ int main(int argc, char **argv) try
     }
     check(!Device::enumerate(args).empty(), "explicit discovery");
     int format = std::stoi(argv[4]);
-    if (mode == "samples" || mode == "batches") args["profile"] = format == 4 ? "full12" : "raw12";
-    if (mode == "decimate") {
-        check(argc == 8, "expected profile, rate, factor");
+    if (mode == "batches") args["profile"] = "raw12";
+    if (mode == "samples" || mode == "decimate") {
+        check(argc == (mode == "samples" ? 7 : 8), "expected profile and rate, plus factor for decimation");
         args["profile"] = argv[5];
     }
     if (mode == "rates") args["profile"] = output;
@@ -166,10 +166,20 @@ int main(int argc, char **argv) try
     check(dev && dev->getDriverKey() == "pxs1ud", "module load");
     auto &d = *dev;
     if (mode == "rates") {
-        for (double rate : d.listSampleRates(rx, 0)) std::cout << std::lround(rate) << '\n';
+        auto info = d.getSettingInfo();
+        auto profile = std::find_if(info.begin(), info.end(), [](const ArgInfo &s){ return s.key == "profile"; });
+        check(profile != info.end() && std::count(profile->options.begin(), profile->options.end(), output) == 1,
+              "profile setting option");
+        auto rates = d.listSampleRates(rx, 0);
+        auto ranges = d.getSampleRateRange(rx, 0);
+        check(ranges.size() == rates.size(), "sample rate range count");
+        for (size_t i = 0; i < rates.size(); ++i) {
+            check(ranges[i].minimum() == rates[i] && ranges[i].maximum() == rates[i], "discrete rate range");
+            std::cout << std::lround(rates[i]) << '\n';
+        }
         return 0;
     }
-    if (mode == "decimate") d.setSampleRate(rx, 0, std::stod(argv[6]));
+    if (mode == "samples" || mode == "decimate") d.setSampleRate(rx, 0, std::stod(argv[6]));
     auto *s = d.setupStream(rx, output);
     if (mode == "find") { d.closeStream(s); return 0; }
     double scale;
@@ -184,7 +194,8 @@ int main(int argc, char **argv) try
     check(read(1000) == SOAPY_SDR_TIMEOUT, "inactive timeout");
     check(d.activateStream(s) == 0, "activation failed");
     if (mode == "samples") {
-        check(d.getSampleRate(rx, 0) == 35000000.0 / 3, "effective sample rate");
+        double expectedRate = std::stod(argv[6]) == 2.4e6 ? 2.4e6 : 35000000.0 / 3;
+        check(d.getSampleRate(rx, 0) == expectedRate, "effective sample rate");
         samples(d, s, output, format);
     } else if (mode == "batches") {
         if (output == "CS8") batches(d, s, int8_t(1));
