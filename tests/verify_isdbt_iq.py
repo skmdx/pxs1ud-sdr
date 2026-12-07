@@ -1014,7 +1014,7 @@ def verify_spectrum_analyzer(work):
     # Preemption during BQR1 probe exits immediately without starting continuous stream.
     evs_pre, sent_pre = run_auto_lo(118_100_000, 119_250_000, set(), preempt_on=2)
     assert len(sent_pre) == 2 and evs_pre[-1].get("cause") == "preempted", (sent_pre, evs_pre)
-    # WFM raw14 candidates for OBC 91.9 MHz include the clean nearby 91.50/92.25 MHz Integer-N grid points.
+    # WFM raw14 candidates for OBC 91.9 MHz include 91.50 (SD=0) and 92.25 MHz (half-step, SD=-4096).
     obc_cands = analyzer._probe_lo_candidates(91_900_000, 90_750_000, "raw14", 14_800_000, mode="wfm")
     assert 91_500_000 in obc_cands and 92_250_000 in obc_cands, obc_cands
     # Narrowband analog LPF (8..11) skips wide-offset auto_lo probing so the station stays in passband.
@@ -1450,7 +1450,25 @@ def verify_demodulator():
         snr_ad, snr_dsb = _run_sync_vs_dsb(am_sb + w_awgn + jam)
         assert snr_ad > snr_dsb + 4.5, (label, snr_ad, snr_dsb)
 
-    # 3d. Collision-aware Integer-N LO candidate generation and IF-compensated capture scoring.
+    # 3d. True Integer-N (SD=0) grid vs coarse PLL candidate grid and IF-compensated capture scoring.
+    for hz_lo, int_step, cand_step, is_int in (
+        (79_500_000, 750_000, 375_000, True),
+        (79_125_000, 750_000, 375_000, False),
+        (81_000_000, 750_000, 375_000, True),
+        (81_375_000, 750_000, 375_000, False),
+        (91_500_000, 1_500_000, 750_000, True),
+        (92_250_000, 1_500_000, 750_000, False),
+        (93_000_000, 1_500_000, 750_000, True),
+        (133_500_000, 1_500_000, 750_000, True),
+        (150_000_000, 1_500_000, 1_500_000, True),
+        (150_750_000, 1_500_000, 1_500_000, False),
+        (480_000_000, 24_000_000, 3_000_000, True),
+        (483_000_000, 24_000_000, 3_000_000, False),
+        (1_176_000_000, 24_000_000, 3_000_000, True),
+    ):
+        assert analyzer._integer_n_grid_hz(hz_lo) == int_step, hz_lo
+        assert analyzer._lo_candidate_grid_hz(hz_lo) == cand_step, hz_lo
+        assert analyzer._is_integer_n_lo(hz_lo) is is_int, hz_lo
     cands_twr = analyzer._probe_lo_candidates(118_100_000, 119_250_000, "raw12", 12_000_000.0, mode="am")
     assert cands_twr[0] == 119_250_000 and len(cands_twr) == 4, cands_twr
     assert all(not analyzer._sel8_harmonic_collision(c) and analyzer._bqr1_zone(c) == 1 for c in cands_twr[1:]), cands_twr
@@ -1996,8 +2014,9 @@ def firmware(language, image, syms):
         assert m.until(0x50d54, 0x50d62, 0x50da0) == 0x50da0
         assert m.word(0x85202c) == ((0x5a503c21 & ~0x0ff00000) | (expected_notch << 20)), (hz, hex(m.word(0x85202c)))
     # Main tune, offset adjustment and WBO correction must agree with RF routing.
-    for hz, band, ref in ((355999999, 2, 1500000), (356000000, 3, 24000000),
-                          (359000000, 3, 24000000)):
+    for hz, band, ref in ((79500000, 0, 750000), (91500000, 1, 1500000),
+                          (150000000, 2, 1500000), (355999999, 2, 1500000),
+                          (356000000, 3, 24000000), (359000000, 3, 24000000)):
         for entry in (0x40db6, 0x41bbe, 0x4b86e):
             m.enter(entry)
             m.word(0x40240, 12000000)
@@ -2127,6 +2146,26 @@ def firmware(language, image, syms):
     assert m.word(0x85202c) == 0x50003c21, hex(m.word(0x85202c))
     retune(92_250_000, 96_000_000, 3, lock=False)
     assert m.word(0x85202c) == 0x50003c21, hex(m.word(0x85202c))
+    # Verify BQR1 / stock 0x40dac SD and 0x85200c[18:14] fractional-mode bits (12 MHz XTAL).
+    m.word(0x40240, 12_000_000)
+    for hz, exp_sd, exp_mode in (
+        (79_500_000, 0, 0x00),
+        (79_125_000, -4096, 0x11),
+        (91_500_000, 0, 0x00),
+        (92_250_000, -4096, 0x11),
+        (150_000_000, 0, 0x00),
+        (480_000_000, 0, 0x00),
+        (483_000_000, 1024, 0x11),
+    ):
+        m.word(0x852008, 0)
+        m.word(0x85200c, 0)
+        retune(hz, hz, 0)
+        sd = (m.word(0x852008) >> 18) & 0x3fff
+        if sd >= 0x2000:
+            sd -= 0x4000
+        mode = (m.word(0x85200c) >> 14) & 0x1f
+        assert (sd, mode) == (exp_sd, exp_mode), (hz, sd, hex(mode))
+    m.word(0x40240, 16_000_000)
     # BQF1 pre-applies ultra-narrow analog LPF (8..11) and restores wideband (0) while idle.
     m.word(state, 0)
     m.word(state + 4, 0)

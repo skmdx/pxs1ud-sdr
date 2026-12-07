@@ -57,10 +57,24 @@ function activeSpanMhz() {
 }
 
 function integerNGridMhz(mhz) {
-  if (mhz < 84) return 0.375; // Band 0: 12 MHz XTAL / 32
-  if (mhz < 150) return 0.75; // Band 1: 12 MHz XTAL / 16
-  if (mhz < 356) return 1.5; // Band 2: 12 MHz XTAL / 8
-  return 3.0; // Band 3: 12 MHz XTAL / 4
+  // True SMS2270 Integer-N (SD=0, 0x85200c[18:14]=0) step for a 12 MHz XTAL.
+  if (mhz < 84) return 0.75; // Band 0: f_ref / 16
+  if (mhz < 356) return 1.5; // Band 1 & 2: f_ref / 8
+  return 24.0; // Band 3: f_ref * 2
+}
+
+function isIntegerNLoMhz(mhz) {
+  const hz = Math.round(mhz * 1e6);
+  const stepHz = Math.round(integerNGridMhz(mhz) * 1e6);
+  return hz % stepHz === 0;
+}
+
+function loCandidateGridMhz(mhz) {
+  // Coarse LO snap/probe grid including clean half-steps (SD=-4096) in Bands 0/1 and 1/8-steps in Band 3.
+  if (mhz < 84) return 0.375;
+  if (mhz < 150) return 0.75;
+  if (mhz < 356) return 1.5;
+  return 3.0;
 }
 
 function isSel8Profile() {
@@ -107,7 +121,7 @@ function offsetCenterMhz(targetMhz, preferredLoMhz = null) {
     return lo;
   }
   // Keep the demodulated signal away from the DC spike, avoid sel=8 3*LO=m*180 MHz clock-harmonic
-  // collision bands, and snap to the SMS2270 Integer-N PLL grid (SD=0) when in passband.
+  // collision bands, and snap to the PLL candidate grid (preferring SD=0 Integer-N on distance ties).
   const span = activeSpanMhz();
   const minMhz = Number(el('hz').min);
   const maxMhz = Number(el('hz').max);
@@ -131,9 +145,9 @@ function offsetCenterMhz(targetMhz, preferredLoMhz = null) {
     let best = null;
     let bestDist = Infinity;
     const grids = new Set([
-      integerNGridMhz(targetMhz),
-      integerNGridMhz(Math.max(minMhz, targetMhz - maxOff)),
-      integerNGridMhz(Math.min(maxMhz, targetMhz + maxOff)),
+      loCandidateGridMhz(targetMhz),
+      loCandidateGridMhz(Math.max(minMhz, targetMhz - maxOff)),
+      loCandidateGridMhz(Math.min(maxMhz, targetMhz + maxOff)),
     ]);
     for (const grid of grids) {
       const kLo = Math.ceil((Math.max(minMhz, targetMhz - maxOff)) / grid);
@@ -142,9 +156,9 @@ function offsetCenterMhz(targetMhz, preferredLoMhz = null) {
         const cand = k * grid;
         const d = Math.abs(cand - targetMhz);
         if (cand < minMhz || cand > maxMhz || d < minOff || d > maxOff) continue;
-        if (integerNGridMhz(cand) !== grid) continue;
+        if (loCandidateGridMhz(cand) !== grid) continue;
         if (skipCollision && inSel8HarmonicCollision(cand)) continue;
-        const dist = Math.abs(d - off) + (cand < targetMhz ? 0.01 : 0);
+        const dist = Math.abs(d - off) + (isIntegerNLoMhz(cand) ? 0 : 0.005) + (cand < targetMhz ? 0.001 : 0);
         if (dist < bestDist) {
           best = cand;
           bestDist = dist;

@@ -561,13 +561,28 @@ def _bqr1_zone(hz):
 
 
 def _integer_n_grid_hz(hz):
+    """True SMS2270 Integer-N (SD=0, 0x85200c[18:14]=0) step for a 12 MHz XTAL."""
     if hz < 84_000_000:
-        return 375_000
-    if hz < 150_000_000:
-        return 750_000
+        return 750_000  # Band 0: f_ref / 16
     if hz < iq.BAND3_START:
-        return 1_500_000
-    return 3_000_000
+        return 1_500_000  # Band 1 & 2: f_ref / 8
+    return 24_000_000  # Band 3: f_ref * 2
+
+
+def _is_integer_n_lo(hz):
+    """Return True when hz lands exactly on the SD=0 Integer-N PLL grid (12 MHz XTAL)."""
+    return hz % _integer_n_grid_hz(hz) == 0
+
+
+def _lo_candidate_grid_hz(hz):
+    """Coarse LO probe grid including clean half-integer (Band 0/1) and 1/8-integer (Band 3) steps."""
+    if hz < 84_000_000:
+        return 375_000  # Band 0: half-steps (odd multiples are SD=-4096)
+    if hz < 150_000_000:
+        return 750_000  # Band 1: half-steps (odd multiples are SD=-4096)
+    if hz < iq.BAND3_START:
+        return 1_500_000  # Band 2: SD=0 steps
+    return 3_000_000  # Band 3: 24 MHz / 8 (SD multiples of 1024)
 
 
 def _sel8_harmonic_collision(hz):
@@ -583,10 +598,10 @@ def _if_gain_db(selector, offset_hz):
 
 
 def _probe_lo_candidates(target_hz, initial_lo_hz, profile, span_hz, mode="am", max_candidates=4):
-    """Build up to max_candidates same-band Integer-N LO candidates around target_hz."""
+    """Build up to max_candidates same-band PLL grid LO candidates around target_hz."""
     cands = [int(initial_lo_hz)]
     zone = _bqr1_zone(initial_lo_hz)
-    grid = _integer_n_grid_hz(initial_lo_hz)
+    grid = _lo_candidate_grid_hz(initial_lo_hz)
     selector = iq.PROFILES[profile].selector
     min_off = 350_000 if mode == "wfm" else max(250_000, int(0.05 * span_hz))
     max_off = int(0.42 * span_hz)
@@ -601,7 +616,7 @@ def _probe_lo_candidates(target_hz, initial_lo_hz, profile, span_hz, mode="am", 
             continue
         if not wire.FREQ_MIN <= lo <= wire.FREQ_MAX:
             continue
-        if _bqr1_zone(lo) != zone or _integer_n_grid_hz(lo) != grid:
+        if _bqr1_zone(lo) != zone or _lo_candidate_grid_hz(lo) != grid:
             continue
         d = abs(lo - target_hz)
         if not min_off <= d <= max_off:
@@ -613,8 +628,14 @@ def _probe_lo_candidates(target_hz, initial_lo_hz, profile, span_hz, mode="am", 
         return cands
     # Prefer well-separated LOs on both sides of target_hz (avoiding extreme IF rolloff when possible).
     ideal_off = 900_000.0 if mode == "wfm" else min(0.28 * span_hz, max(1_100_000.0, 1.5 * grid))
-    below = sorted((lo for lo in pool if lo < target_hz), key=lambda lo: abs(abs(lo - target_hz) - ideal_off))
-    above = sorted((lo for lo in pool if lo > target_hz), key=lambda lo: abs(abs(lo - target_hz) - ideal_off))
+    below = sorted(
+        (lo for lo in pool if lo < target_hz),
+        key=lambda lo: (abs(abs(lo - target_hz) - ideal_off), not _is_integer_n_lo(lo)),
+    )
+    above = sorted(
+        (lo for lo in pool if lo > target_hz),
+        key=lambda lo: (abs(abs(lo - target_hz) - ideal_off), not _is_integer_n_lo(lo)),
+    )
     first, second = (above, below) if initial_lo_hz < target_hz else (below, above)
     ordered = []
     for i in range(max(len(first), len(second))):
