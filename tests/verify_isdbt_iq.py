@@ -1440,6 +1440,127 @@ def verify_scanner():
     )
     assert note == "rf_harmonic: 2x of 80.200 MHz", note
     assert scanner._rejection_note(retr_d[0], []) == "below final threshold"
+    # Spike-under-wideband preservation: strong clock & narrow transient spikes on top of a 5.6 MHz channel
+    # must not swallow the underlying TV/LTE channel.
+    wb_ctrs = scanner.plan_centers(475_000_000, 484_000_000, fs, nfft, pb)
+    wb_caps = []
+    for lo in wb_ctrs:
+        f_bins = lo + offsets
+        psd = np.full(nfft, 1e-8, dtype=np.float64)
+        cv = np.full(nfft, 0.95, dtype=np.float64)
+        m_tv = np.abs(f_bins - 479_143_000.0) <= 2_800_000.0
+        psd[m_tv] += 1e-8 * (10.0 ** 1.8)  # +18 dB TV channel
+        k_clk = int(np.argmin(np.abs(f_bins - 480_000_000.0)))
+        if abs(f_bins[k_clk] - 480_000_000.0) <= df:
+            psd[max(0, k_clk - 1) : min(nfft, k_clk + 2)] += 1e-8 * (10.0 ** 3.6) * np.array([0.25, 1.0, 0.25])[: min(nfft, k_clk + 2) - max(0, k_clk - 1)]
+            cv[k_clk] = 0.08
+        k_spk = int(np.argmin(np.abs(f_bins - 478_930_000.0)))
+        if abs(f_bins[k_spk] - 478_930_000.0) <= df:
+            psd[max(0, k_spk - 2) : min(nfft, k_spk + 3)] += 1e-8 * (10.0 ** 3.6) * np.array([0.2, 0.5, 1.0, 0.5, 0.2])[: min(nfft, k_spk + 3) - max(0, k_spk - 2)]
+            cv[k_spk] = 0.75
+        wb_caps.append(scanner.Capture(lo_hz=lo, psd=psd, t_cv=cv))
+    wb_dets, wb_rej = scanner.analyze_captures(wb_caps, 475_000_000, 484_000_000, fs, nfft, pb)
+    assert any(abs(d.freq_hz - 479_143_000.0) < 250_000.0 and d.bw_hz >= 5_000_000.0 for d in wb_dets), wb_dets
+    assert any(r.reason == "clock_spur" and abs(r.freq_hz - 480_000_000.0) < 2_000.0 for r in wb_rej), wb_rej
+
+    # Non-1 MHz 0.25 MHz sub-grid AM/VOR carrier rescue vs integer-MHz clock, pure .25 MHz CW, and ultra-sharp CW.
+    vor_ctrs = scanner.plan_centers(113_000_000, 117_000_000, fs, nfft, pb)
+    vor_caps = []
+    for lo in vor_ctrs:
+        f_bins = lo + offsets
+        psd = np.full(nfft, 1e-8, dtype=np.float64)
+        cv = np.full(nfft, 0.95, dtype=np.float64)
+
+        def add_tone(f0, snr_db, tcv, sb_snr_db=None):
+            k = int(np.argmin(np.abs(f_bins - f0)))
+            if abs(f_bins[k] - f0) <= df:
+                w = np.array([0.25, 1.0, 0.25])
+                lo_k, hi_k = max(0, k - 1), min(nfft, k + 2)
+                psd[lo_k:hi_k] += 1e-8 * (10.0 ** (snr_db / 10.0) - 1.0) * w[lo_k - (k - 1) : 3 - ((k + 2) - hi_k)]
+                cv[k] = tcv
+                if sb_snr_db is not None:
+                    sb_off = int(round(9_960.0 / df))
+                    for sgn in (-1, 1):
+                        ks = k + sgn * sb_off
+                        if 0 <= ks < nfft:
+                            psd[ks] += 1e-8 * (10.0 ** (sb_snr_db / 10.0) - 1.0)
+
+        add_tone(114_750_000.0, 16.0, 0.53, sb_snr_db=5.0)  # real VOR (conc3 ~0.93, cv=0.53) -> keep
+        add_tone(114_000_000.0, 16.0, 0.48, sb_snr_db=5.0)  # 1 MHz integer clock (cv=0.48 <= 0.55) -> reject
+        add_tone(114_250_000.0, 16.0, 0.12)                 # pure .25 MHz clock -> reject
+        add_tone(115_187_500.0, 16.0, 0.58)                 # off-grid conc3=1.00 razor CW -> reject unless keep_cw
+        vor_caps.append(scanner.Capture(lo_hz=lo, psd=psd, t_cv=cv))
+    vor_dets, _ = scanner.analyze_captures(vor_caps, 113_000_000, 117_000_000, fs, nfft, pb)
+    assert [round(d.freq_hz / 1e6, 3) for d in vor_dets] == [114.75], vor_dets
+    vor_dets_cw, _ = scanner.analyze_captures(vor_caps, 113_000_000, 117_000_000, fs, nfft, pb, keep_cw=True)
+    assert len(vor_dets_cw) == 2 and abs(vor_dets_cw[0].freq_hz - 114_750_000.0) <= df and abs(vor_dets_cw[1].freq_hz - 115_187_500.0) <= df, vor_dets_cw
+
+    # In-band periodic tone comb (4.042 kHz) is rejected while DME (33.3 kHz ripple) and 12.5 kHz T61 survive.
+    f_tc = np.arange(140) * df
+    s_comb = np.full(len(f_tc), 8.0)
+    for k in range(int(f_tc[-1] / 4_042.2) + 1):
+        s_comb += 9.0 * np.exp(-0.5 * ((f_tc - k * 4_042.2) / (0.65 * df)) ** 2)
+    assert scanner._detect_tone_comb(s_comb, df) is not None
+    s_dme = 15.0 + 5.0 * np.cos(2.0 * np.pi * np.arange(200) * df / 33_333.0)
+    assert scanner._detect_tone_comb(s_dme, df) is None
+    f_t61 = np.arange(90) * df
+    s_t61 = np.full(len(f_t61), 8.0)
+    for k in range(6):
+        s_t61 += 12.0 * np.exp(-0.5 * ((f_t61 - k * 12_500.0) / (1.2 * df)) ** 2)
+    assert scanner._detect_tone_comb(s_t61, df) is None
+
+    # Cross-band artifact filtering: crystal harmonics, SSC comb, wide-span periodic comb, broadband odd LO aliases.
+    def mk_det(f_hz, bw_hz, snr_db=15.0, kind="narrow"):
+        return scanner.Detection(f_hz, f_hz, bw_hz, snr_db, snr_db - 2.0, -65.0, 0.9, 0.3, kind)
+
+    scan_art_in = [
+        # 32 MHz (-5 ppm) and 12 MHz (+0 ppm) and 25 MHz (+12 ppm) crystal harmonic series
+        mk_det(288_000_000.0 * (1 - 5e-6), 4_000.0),
+        mk_det(320_000_000.0 * (1 - 5e-6), 4_000.0),
+        mk_det(640_000_000.0 * (1 - 5e-6), 6_000.0),
+        mk_det(84_000_000.0, 3_000.0),
+        mk_det(240_000_000.0, 20_000.0),
+        mk_det(264_000_000.0, 3_000.0),
+        mk_det(350_000_000.0 * (1 + 12e-6), 8_000.0),
+        mk_det(375_000_000.0 * (1 + 12e-6), 12_000.0),
+        mk_det(550_000_000.0 * (1 + 12e-6), 10_000.0),
+        # Wide-span 983.607 kHz comb (7 teeth with consecutive pairs) + half-step real signal + distant pair
+        *[mk_det(105_000_000.0 + k * 983_607.0, 12_000.0, 14.0) for k in (0, 1, 2, 3, 5, 8, 12)],
+        mk_det(105_000_000.0 + 4.5 * 983_607.0, 18_000.0, 16.0),
+        mk_det(105_000_000.0 + 700 * 983_607.0, 20_000.0, 12.0),
+        mk_det(105_000_000.0 + 701 * 983_607.0, 20_000.0, 12.0),
+        # Narrowband 64.675 kHz video sideband comb (6 teeth) vs real 25 kHz-spaced 18 kHz MCA channels
+        *[mk_det(380_000_000.0 + k * 64_675.0, 2_200.0, 13.0) for k in (0, 1, 2, 4, 5, 7)],
+        *[mk_det(851_000_000.0 + k * 25_000.0, 18_000.0, 20.0) for k in range(6)],
+        # Strong merged wideband TV/LTE bands causing 3x LO alias at 163.2 MHz, vs FM, strong wideband,
+        # and a strong real 155.77 MHz TDMA cluster sitting under 5x LTE B28 (conversion-loss guard).
+        mk_det(488_000_000.0, 36_000_000.0, 25.0, "wideband"),
+        mk_det(780_000_000.0, 20_000_000.0, 32.6, "wideband"),
+        mk_det(163_200_000.0, 1_400_000.0, 11.0, "wideband"),
+        mk_det(163_500_000.0, 120_000.0, 11.0, "fm/mid"),
+        mk_det(168_000_000.0, 1_400_000.0, 22.0, "wideband"),
+        mk_det(155_770_000.0, 516_000.0, 23.7, "fm/mid"),
+    ]
+    art_plans = [(scanner.plan_centers(152_000_000, 172_000_000, fs, nfft, pb), pb)]
+    sa_kept, sa_rej = scanner.filter_scan_artifacts(scan_art_in, lo_plans=art_plans)
+    sa_reasons = {r.reason for r in sa_rej}
+    assert {"clock_harmonic", "periodic_comb", "ssc_comb", "lo_harmonic_3x"} <= sa_reasons, sa_reasons
+    sa_kept_f = sorted(round(d.freq_hz / 1e6, 3) for d in sa_kept)
+    expected_kept = sorted(
+        [
+            round((105_000_000.0 + 4.5 * 983_607.0) / 1e6, 3),
+            round((105_000_000.0 + 700 * 983_607.0) / 1e6, 3),
+            round((105_000_000.0 + 701 * 983_607.0) / 1e6, 3),
+            *[round((851_000_000.0 + k * 25_000.0) / 1e6, 3) for k in range(6)],
+            155.77,
+            163.5,
+            168.0,
+            488.0,
+            780.0,
+        ]
+    )
+    assert sa_kept_f == expected_kept, (sa_kept_f, expected_kept)
+
     print("dual-LO scanner planning, spur/ghost/image/harmonic/entropy filtering passed")
 
 

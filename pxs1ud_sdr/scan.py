@@ -2,6 +2,7 @@
 """Detect real RF signals while mechanically rejecting noise, spurs, images and harmonics."""
 
 import argparse
+from collections import deque
 from dataclasses import asdict, dataclass
 from fractions import Fraction
 import json
@@ -305,10 +306,452 @@ def _classify_bw(bw_hz):
     return "narrow"
 
 
-def _is_clock_grid(freq_hz, tol_hz=3_000.0):
+def _is_clock_grid(freq_hz, tol_hz=3_000.0, step_hz=250_000.0):
     # Digital clock/bus birdies sit on exact 0.25 MHz / 1 MHz / 12 MHz crystal multiples.
-    nearest = round(freq_hz / 250_000.0) * 250_000.0
+    nearest = round(freq_hz / step_hz) * step_hz
     return abs(freq_hz - nearest) <= tol_hz
+
+
+def _detect_tone_comb(seg_snr, df):
+    """Return (lag_hz, ac) if seg_snr contains a stationary periodic in-band tone comb (3.2..9.5 kHz)."""
+    n = len(seg_snr)
+    run_bw = n * df
+    if run_bw < 29_000.0 or run_bw > 1_500_000.0 or n < 40:
+        return None
+    lag_lo = max(3, int(math.ceil(3_200.0 / df)))
+    lag_hi = min(n // 3, int(math.floor(9_500.0 / df)))
+    if lag_hi < lag_lo:
+        return None
+    kw = max(9, int(round(11_000.0 / df)) | 1)
+    if n < kw + lag_lo:
+        return None
+    kernel = np.full(kw, 1.0 / kw, dtype=np.float64)
+    ma = np.convolve(np.pad(seg_snr, kw // 2, mode="edge"), kernel, mode="valid")
+    hp = seg_snr - ma
+    hp_std = float(np.std(hp))
+    if hp_std < 1.0:
+        return None
+    pks = np.flatnonzero((hp[1:-1] > hp[:-2]) & (hp[1:-1] >= hp[2:]) & (hp[1:-1] >= max(1.2, 0.8 * hp_std))) + 1
+    if len(pks) < 5:
+        return None
+    pv = hp[pks]
+    if float(np.std(pv) / max(float(np.mean(pv)), 1e-6)) > 0.80:
+        return None
+    z = hp - float(np.mean(hp))
+    denom = float(np.dot(z, z))
+    if denom <= 1e-12:
+        return None
+    acs = [0.0] * (lag_hi + 1)
+    best_ac = -1.0
+    best_lag = 0
+    for lag in range(2, lag_hi + 1):
+        ac = float(np.dot(z[:-lag], z[lag:]) / denom)
+        acs[lag] = ac
+        if lag >= lag_lo and ac > best_ac:
+            best_ac, best_lag = ac, lag
+    min_ac = max(0.45, 0.25 + 2.5 / math.sqrt(n))
+    if best_ac < min_ac:
+        return None
+    trough = min(acs[2:best_lag])
+    if best_ac - trough < 0.55:
+        return None
+    if 2 * best_lag < n - 6:
+        ac2 = float(np.dot(z[: -2 * best_lag], z[2 * best_lag :]) / denom)
+        if ac2 < 0.22:
+            return None
+    return best_lag * df, best_ac
+
+
+def _fit_comb_line(ks, freqs_hz):
+    """Ordinary least-squares fit freqs_hz ~= f0 + k * step."""
+    m = len(ks)
+    mk = sum(ks) / m
+    mf = sum(freqs_hz) / m
+    var_k = sum((k - mk) ** 2 for k in ks)
+    if var_k <= 0.0:
+        return None
+    step = sum((k - mk) * (f - mf) for k, f in zip(ks, freqs_hz)) / var_k
+    f0 = mf - step * mk
+    return f0, step
+
+
+def _filter_crystal_harmonics(
+    detections,
+    *,
+    grids,
+    max_bw_hz,
+    max_ppm,
+    tol_ppm=12.0,
+    min_orders=3,
+    snr_fn=lambda d: d.snr_db,
+):
+    """Reject narrowband harmonic series of standard crystal oscillators sharing a single ppm offset."""
+    clk_ids = set()
+    rejected = []
+    for grid_hz in grids:
+        cands = []
+        for i, d in enumerate(detections):
+            if i in clk_ids or d.bw_hz > max_bw_hz:
+                continue
+            k = round(d.freq_hz / grid_hz)
+            if k < 2:
+                continue
+            ppm = (d.freq_hz - k * grid_hz) / (k * grid_hz) * 1e6
+            if abs(ppm) <= max_ppm:
+                cands.append((i, k, ppm))
+        best_grp = []
+        for _, _, ref_ppm in cands:
+            grp = [c for c in cands if abs(c[2] - ref_ppm) <= tol_ppm]
+            if len({c[1] for c in grp}) >= min_orders and len(grp) > len(best_grp):
+                best_grp = grp
+        if best_grp:
+            med_ppm = float(statistics.median(c[2] for c in best_grp))
+            for i, k, _ in best_grp:
+                clk_ids.add(i)
+                d = detections[i]
+                rejected.append(
+                    Rejected(
+                        freq_hz=d.freq_hz,
+                        bw_hz=d.bw_hz,
+                        snr_db=snr_fn(d),
+                        reason="clock_harmonic",
+                        detail=f"{k}x{grid_hz / 1e6:.0f}MHz ({med_ppm:+.0f}ppm)",
+                    )
+                )
+    kept = [d for i, d in enumerate(detections) if i not in clk_ids]
+    return kept, rejected
+
+
+def _linked_orders(ks, max_gap, min_comp=3):
+    """Return sorted distinct integer orders belonging to connected components of size >= min_comp."""
+    uniq = sorted(set(ks))
+    if len(uniq) < min_comp:
+        return []
+    out = []
+    comp = [uniq[0]]
+    for k in uniq[1:]:
+        if k - comp[-1] <= max_gap:
+            comp.append(k)
+        else:
+            if len(comp) >= min_comp:
+                out.extend(comp)
+            comp = [k]
+    if len(comp) >= min_comp:
+        out.extend(comp)
+    return out
+
+
+def _filter_periodic_combs(detections):
+    """Reject wide-span non-channelized periodic EMI combs (250 kHz..2.5 MHz, off 25 kHz raster)."""
+    rem = list(detections)
+    rejected = []
+    while True:
+        pool_idx = [i for i, d in enumerate(rem) if d.bw_hz <= 150_000.0]
+        if len(pool_idx) < 6:
+            break
+        f_pool = np.array([rem[i].freq_hz for i in pool_idx], dtype=np.float64)
+        strong = sorted((rem[i] for i in pool_idx if rem[i].snr_db >= 10.0), key=lambda d: -d.snr_db)[:100]
+        seeds = sorted(d.freq_hz for d in strong)
+        if len(seeds) < 3:
+            break
+        # Prefer steps corroborated by >=2 seed pairs (modulo 1 kHz step bucket) to keep runtime tiny.
+        step_buckets = {}
+        for a in range(len(seeds)):
+            fa = seeds[a]
+            for b in range(a + 1, len(seeds)):
+                df = seeds[b] - fa
+                if df > 10_000_000.0:
+                    break
+                if df < 250_000.0:
+                    continue
+                for m in (1, 2, 3, 4):
+                    s = df / m
+                    if not (250_000.0 <= s <= 2_500_000.0):
+                        continue
+                    if abs(s - round(s / 25_000.0) * 25_000.0) <= 600.0:
+                        continue
+                    sb = round(s / 1_000.0)
+                    bucket = step_buckets.setdefault(sb, [])
+                    if len(bucket) < 12:
+                        bucket.append((fa, s))
+        cands = []
+        seen_seed = set()
+        for sb, items in step_buckets.items():
+            # Include neighbor bucket count so boundary steps are never missed.
+            cnt = len(items) + len(step_buckets.get(sb - 1, ())) + len(step_buckets.get(sb + 1, ()))
+            if cnt < 2:
+                continue
+            for fa, s in items:
+                key = (round((fa % s) / 8_000.0), round(s / 300.0))
+                if key not in seen_seed:
+                    seen_seed.add(key)
+                    cands.append((fa, s))
+
+        best = None  # (score, step, teeth_idx)
+        seen_fit = set()
+        for f0_init, s_init in cands:
+            dk = np.rint((f_pool - f0_init) / s_init)
+            tol = np.minimum(60_000.0, np.maximum(4_000.0, 0.00025 * np.abs(dk) * s_init))
+            mask = np.abs(f_pool - (f0_init + dk * s_init)) <= tol
+            if int(np.count_nonzero(mask)) < 6:
+                continue
+            ks = dk[mask].astype(np.int64)
+            fit = _fit_comb_line(ks.tolist(), f_pool[mask].tolist())
+            if fit is None:
+                continue
+            f0, s = fit
+            hits_mask = None
+            hits_k = None
+            for _ in range(2):
+                if not (250_000.0 <= s <= 2_500_000.0):
+                    fit = None
+                    break
+                dk = np.rint((f_pool - f0) / s)
+                mask = np.abs(f_pool - (f0 + dk * s)) <= 5_000.0
+                if int(np.count_nonzero(mask)) < 6:
+                    fit = None
+                    break
+                hits_mask = mask
+                hits_k = dk[mask].astype(np.int64)
+                fit = _fit_comb_line(hits_k.tolist(), f_pool[mask].tolist())
+                if fit is None:
+                    break
+                f0, s = fit
+            if fit is None or hits_mask is None or hits_k is None or not (250_000.0 <= s <= 2_500_000.0):
+                continue
+            if abs(s - round(s / 25_000.0) * 25_000.0) <= 600.0:
+                continue
+            fkey = (round((f0 % s) / 500.0), round(s / 10.0))
+            if fkey in seen_fit:
+                continue
+            seen_fit.add(fkey)
+            # Keep only connected components of >=3 teeth (gap <=20 steps) so a distant coincidental pair
+            # is never pulled in; require >=3 consecutive (dk==1) pairs to reject halved sub-harmonics.
+            l_sorted = _linked_orders(hits_k.tolist(), max_gap=20, min_comp=3)
+            if len(l_sorted) < 6:
+                continue
+            adj1 = sum(1 for p in range(len(l_sorted) - 1) if l_sorted[p + 1] - l_sorted[p] == 1)
+            if adj1 < 3:
+                continue
+            linked = set(l_sorted)
+            pos = np.flatnonzero(hits_mask)
+            teeth = [pool_idx[int(p)] for p, k in zip(pos, hits_k.tolist()) if k in linked]
+            score = (adj1, len(linked), len(teeth))
+            if best is None or score > best[0]:
+                best = (score, s, teeth)
+        if best is None:
+            break
+        _, step_hz, teeth = best
+        rej_ids = set(teeth)
+        n_teeth = len(rej_ids)
+        for i in sorted(rej_ids):
+            d = rem[i]
+            rejected.append(
+                Rejected(
+                    freq_hz=d.freq_hz,
+                    bw_hz=d.bw_hz,
+                    snr_db=d.snr_db,
+                    reason="periodic_comb",
+                    detail=f"step={step_hz / 1e3:.3f}kHz (n={n_teeth})",
+                )
+            )
+        rem = [d for i, d in enumerate(rem) if i not in rej_ids]
+    return rem, rejected
+
+
+def _filter_ssc_combs(detections):
+    """Reject localized narrowband periodic sideband / SSC / video-line combs (18..160 kHz)."""
+    rem = sorted(detections, key=lambda d: d.freq_hz)
+    narrow_idx = [i for i, d in enumerate(rem) if d.bw_hz <= 20_000.0]
+    if len(narrow_idx) < 5:
+        return rem, []
+    clusters = []
+    cur = [narrow_idx[0]]
+    for idx in narrow_idx[1:]:
+        if rem[idx].freq_hz - rem[cur[-1]].freq_hz <= 2_500_000.0:
+            cur.append(idx)
+        else:
+            clusters.append(cur)
+            cur = [idx]
+    clusters.append(cur)
+
+    rej_ids = set()
+    rejected = []
+    for cl in clusters:
+        active = list(cl)
+        while len(active) >= 5:
+            med_bw = float(statistics.median(rem[i].bw_hz for i in active))
+            if med_bw > 6_000.0:
+                break
+            f_arr = np.array([rem[i].freq_hz for i in active], dtype=np.float64)
+            cands = {}
+            for a in range(len(active)):
+                fa = float(f_arr[a])
+                for b in range(a + 1, len(active)):
+                    df = float(f_arr[b]) - fa
+                    if df > 960_000.0:
+                        break
+                    if df < 18_000.0:
+                        continue
+                    for m in (1, 2, 3, 4):
+                        s = df / m
+                        if not (18_000.0 <= s <= 160_000.0):
+                            continue
+                        if med_bw > 4_000.0 and abs(s - round(s / 6_250.0) * 6_250.0) <= 150.0:
+                            continue
+                        key = (round((fa % s) / 1_500.0), round(s / 150.0))
+                        if key not in cands:
+                            cands[key] = (fa, s)
+            best = None
+            for fa, s_init in cands.values():
+                dk = np.rint((f_arr - fa) / s_init)
+                mask = np.abs(f_arr - (fa + dk * s_init)) <= 1_800.0
+                if int(np.count_nonzero(mask)) < 5:
+                    continue
+                fit = _fit_comb_line(dk[mask].astype(np.int64).tolist(), f_arr[mask].tolist())
+                if fit is None:
+                    continue
+                f0, s = fit
+                if not (18_000.0 <= s <= 160_000.0):
+                    continue
+                if med_bw > 4_000.0 and abs(s - round(s / 6_250.0) * 6_250.0) <= 150.0:
+                    continue
+                dk2 = np.rint((f_arr - f0) / s)
+                mask2 = np.abs(f_arr - (f0 + dk2 * s)) <= 1_800.0
+                if int(np.count_nonzero(mask2)) < 5:
+                    continue
+                ks2 = dk2[mask2].astype(np.int64).tolist()
+                l_sorted = _linked_orders(ks2, max_gap=12, min_comp=3)
+                if len(l_sorted) < 5:
+                    continue
+                adj1 = sum(1 for p in range(len(l_sorted) - 1) if l_sorted[p + 1] - l_sorted[p] == 1)
+                adj2 = sum(1 for p in range(len(l_sorted) - 1) if l_sorted[p + 1] - l_sorted[p] <= 2)
+                if adj1 < 2 and adj2 < 3:
+                    continue
+                linked = set(l_sorted)
+                pos = np.flatnonzero(mask2)
+                teeth = [active[int(p)] for p, k in zip(pos, ks2) if k in linked]
+                score = (adj1, len(linked), len(teeth))
+                if best is None or score > best[0]:
+                    best = (score, s, teeth)
+            if best is None:
+                break
+            _, step_hz, teeth = best
+            tset = set(teeth)
+            rej_ids.update(tset)
+            for i in teeth:
+                d = rem[i]
+                rejected.append(
+                    Rejected(
+                        freq_hz=d.freq_hz,
+                        bw_hz=d.bw_hz,
+                        snr_db=d.snr_db,
+                        reason="ssc_comb",
+                        detail=f"step={step_hz / 1e3:.2f}kHz (n={len(tset)})",
+                    )
+                )
+            active = [i for i in active if i not in tset]
+    kept = [d for i, d in enumerate(rem) if i not in rej_ids]
+    return kept, rejected
+
+
+def _filter_broadband_lo_harmonics(detections, lo_plans):
+    """Reject Dual-LO-surviving broadband odd LO-harmonic aliases of wider strong bands."""
+    if not lo_plans:
+        return list(detections), []
+    wb = sorted((d for d in detections if d.bw_hz >= 700_000.0 and d.snr_db >= 10.0), key=lambda d: d.freq_hz)
+    bands = []
+    for d in wb:
+        lo = d.freq_hz - 0.5 * d.bw_hz
+        hi = d.freq_hz + 0.5 * d.bw_hz
+        if bands and lo - bands[-1][1] <= 3_500_000.0:
+            bands[-1][1] = max(bands[-1][1], hi)
+            bands[-1][2] = max(bands[-1][2], d.snr_db)
+        else:
+            bands.append([lo, hi, d.snr_db])
+    strong = [(a, b, pk) for a, b, pk in bands if b - a >= 3_000_000.0 and pk >= 18.0]
+    if not strong:
+        return list(detections), []
+
+    kept = []
+    rejected = []
+    for d in detections:
+        min_bw = 700_000.0 if d.snr_db >= 15.0 else 300_000.0
+        if d.bw_hz < min_bw:
+            kept.append(d)
+            continue
+        f = d.freq_hz
+        half = 0.5 * d.bw_hz
+        los = [lo for centers, pb in lo_plans for lo in centers if DC_MASK_HZ <= abs(f - lo) <= pb]
+        if len(los) < 2:
+            kept.append(d)
+            continue
+        match = None
+        for k in (3, 5, 7, 9, 11):
+            # Switching-mixer conversion loss is >= 20*log10(k) dB (allow inter-band gain tilt).
+            min_margin = 5.0 if k == 3 else 14.0
+            src_band = None
+            all_hit = True
+            for lo in los:
+                f_pos = f + (k - 1) * lo
+                f_inv = (k + 1) * lo - f
+                hit = next(
+                    (
+                        b
+                        for b in strong
+                        if b[0] >= 2.2 * f
+                        and b[2] >= d.snr_db + min_margin
+                        and (b[0] - half <= f_pos <= b[1] + half or b[0] - half <= f_inv <= b[1] + half)
+                    ),
+                    None,
+                )
+                if hit is None:
+                    all_hit = False
+                    break
+                if src_band is None:
+                    src_band = hit
+            if all_hit and src_band is not None:
+                match = (k, src_band)
+                break
+        if match is not None:
+            k, (b_lo, b_hi, _) = match
+            rejected.append(
+                Rejected(
+                    freq_hz=d.freq_hz,
+                    bw_hz=d.bw_hz,
+                    snr_db=d.snr_db,
+                    reason=f"lo_harmonic_{k}x",
+                    detail=f"{k}x LO alias of {b_lo / 1e6:.1f}-{b_hi / 1e6:.1f} MHz band",
+                )
+            )
+        else:
+            kept.append(d)
+    return kept, rejected
+
+
+def filter_scan_artifacts(detections, *, lo_plans=None):
+    """Reject cross-band crystal harmonic series, periodic/SSC combs, and broadband odd LO aliases."""
+    if not detections:
+        return [], []
+    rejected = []
+    rem, r_clk = _filter_crystal_harmonics(
+        sorted(detections, key=lambda d: d.freq_hz),
+        grids=(32_000_000.0, 12_000_000.0, 25_000_000.0, 30_000_000.0, 125_000_000.0),
+        max_bw_hz=120_000.0,
+        max_ppm=60.0,
+    )
+    rejected.extend(r_clk)
+    # Remove localized 18..160 kHz sideband/SSC combs before wide-span comb matching so their harmonics
+    # (e.g. 4x/5x f_H) are not mis-grouped across distant bands.
+    rem, r_ssc = _filter_ssc_combs(rem)
+    rejected.extend(r_ssc)
+    rem, r_comb = _filter_periodic_combs(rem)
+    rejected.extend(r_comb)
+    rem, r_lo = _filter_broadband_lo_harmonics(rem, lo_plans)
+    rejected.extend(r_lo)
+    rem.sort(key=lambda d: d.freq_hz)
+    rejected.sort(key=lambda r: r.freq_hz)
+    return rem, rejected
 
 
 def _estimate_capture_floor(db_valid, band_ref):
@@ -396,7 +839,7 @@ def suppress_rejected_bins(freqs, clean_dbfs, floor_dbfs, rejected, pad_hz=2_500
     """Replace bins belonging to rejected RF-fixed artifacts with the local noise floor."""
     out = clean_dbfs.copy()
     for rej in rejected:
-        if rej.reason not in ("clock_spur", "cw_spur", "spur_sideband", "rf_harmonic"):
+        if rej.reason not in ("clock_spur", "cw_spur", "spur_sideband", "rf_harmonic", "tone_comb", "clock_harmonic", "periodic_comb", "ssc_comb"):
             continue
         half = 0.5 * rej.bw_hz + pad_hz
         m = np.abs(freqs - rej.freq_hz) <= half
@@ -563,51 +1006,120 @@ def analyze_grid(
         bw = (i1 - i0 + 1) * df
         raw_ghosts.append((float(freqs[pk]), float(bw), float(seg[pk_rel]), int(lo_at_max[pk])))
 
-    # Step 3: Extract fine Dual-LO-verified candidates and filter unmodulated CW/clock spurs first.
+    # Step 3: Extract fine Dual-LO-verified candidates; peel isolated narrow spikes off wideband runs
+    # so a single clock/CW/transient spur cannot swallow an underlying TV or LTE channel.
     stable_mask = dual & (snr_min >= threshold_db)
+    work_mask = stable_mask.copy()
+    work_snr = snr_min.copy()
     candidates = []
     strong_clock_spurs = []
     half_20k = max(4, int(round(20_000.0 / df)))
-    for i0, i1 in _merge_runs(np.flatnonzero(stable_mask), fine_gap_bins):
-        seg_snr = snr_min[i0 : i1 + 1]
+    min_rem_bins = max(10, int(round(12_000.0 / df)))
+    queue = deque((i0, i1, 0) for i0, i1 in _merge_runs(np.flatnonzero(stable_mask), fine_gap_bins))
+
+    def _peel_spike(i0, i1, pk, bw_10, peels):
+        if peels >= 8 or (i1 - i0 + 1) <= 10:
+            return
+        half_m = max(2, min(6, int(math.ceil(0.5 * bw_10 / df)) + 1))
+        m0 = max(i0, pk - half_m)
+        m1 = min(i1, pk + half_m)
+        work_mask[m0 : m1 + 1] = False
+        work_snr[m0 : m1 + 1] = -np.inf
+        rem_idx = np.flatnonzero(work_mask[i0 : i1 + 1])
+        if len(rem_idx) < min_rem_bins:
+            return
+        for s0, s1 in _merge_runs(i0 + rem_idx, fine_gap_bins):
+            if int(np.count_nonzero(work_mask[s0 : s1 + 1])) >= min_rem_bins:
+                queue.append((s0, s1, peels + 1))
+
+    while queue:
+        i0, i1, peels = queue.popleft()
+        seg_snr = work_snr[i0 : i1 + 1]
+        seg_valid = np.isfinite(seg_snr)
+        if not np.any(seg_valid):
+            continue
         pk_rel = int(np.argmax(seg_snr))
         pk = i0 + pk_rel
         pk_snr = float(seg_snr[pk_rel])
+        if pk_snr < threshold_db:
+            continue
 
+        run_bw = float((i1 - i0 + 1) * df)
+        active_bins = int(np.count_nonzero(work_mask[i0 : i1 + 1]))
+        active_bw = float(active_bins * df)
         cut10 = max(threshold_db, pk_snr - 10.0)
         hi10 = np.flatnonzero(seg_snr >= cut10)
         bw_10 = float((hi10[-1] - hi10[0] + 1) * df) if len(hi10) else float(df)
         avg_snr = float(seg_snr[hi10].mean()) if len(hi10) else pk_snr
 
-        ex_lin = np.maximum(10.0 ** (seg_snr / 10.0) - 1.0, 0.0)
-        tot_ex = float(ex_lin.sum())
+        # Measure pk's contiguous -10 dB lobe so 2+ distant spikes on a wideband channel
+        # (e.g. 478.93 MHz + 480.00 MHz on a 5.6 MHz TV channel) still peel individually.
+        spk_bw = bw_10
+        spk_hi10 = hi10
+        if run_bw >= 250_000.0 and active_bw >= 180_000.0 and 0 < len(hi10) <= min(28, int(0.05 * active_bins)):
+            lo_p = pk_rel
+            while lo_p > 0 and seg_snr[lo_p - 1] >= cut10:
+                lo_p -= 1
+            hi_p = pk_rel
+            last_rel = len(seg_snr) - 1
+            while hi_p < last_rel and seg_snr[hi_p + 1] >= cut10:
+                hi_p += 1
+            if (hi_p - lo_p + 1) <= 6:
+                spk_bw = float((hi_p - lo_p + 1) * df)
+                spk_hi10 = np.arange(lo_p, hi_p + 1)
+
+        on_wide_pedestal = spk_bw <= 6.0 * df and run_bw >= 250_000.0 and active_bw >= 180_000.0
+        if on_wide_pedestal:
+            bw_10 = spk_bw
+            avg_snr = float(seg_snr[spk_hi10].mean()) if len(spk_hi10) else pk_snr
+        safe_snr = np.where(seg_valid, seg_snr, 0.0)
+        ex_lin = np.where(seg_valid, np.maximum(10.0 ** (safe_snr / 10.0) - 1.0, 0.0), 0.0)
         f_seg = freqs[i0 : i1 + 1]
-        f_cent = float((f_seg * ex_lin).sum() / tot_ex) if tot_ex > 0 else float(freqs[pk])
+        if on_wide_pedestal and len(spk_hi10):
+            s_ex = ex_lin[spk_hi10]
+            s_tot = float(s_ex.sum())
+            f_cent = float((f_seg[spk_hi10] * s_ex).sum() / s_tot) if s_tot > 0 else float(freqs[pk])
+        else:
+            tot_ex = float(ex_lin.sum())
+            f_cent = float((f_seg * ex_lin).sum() / tot_ex) if tot_ex > 0 else float(freqs[pk])
 
         # 3-bin concentration over >3.8 dB pedestal bins within +-20 kHz (avoids AWGN contamination).
         w0 = max(0, pk - half_20k)
         w1 = min(n_grid, pk + half_20k + 1)
-        win_snr = snr_min[w0:w1]
-        win_valid = dual[w0:w1] & (win_snr >= 3.8)
-        win_ex = np.where(win_valid, np.maximum(10.0 ** (win_snr / 10.0) - 1.0, 0.0), 0.0)
+        win_snr = work_snr[w0:w1]
+        win_valid = dual[w0:w1] & np.isfinite(win_snr) & (win_snr >= 3.8)
+        win_safe = np.where(win_valid, win_snr, 0.0)
+        win_ex = np.where(win_valid, np.maximum(10.0 ** (win_safe / 10.0) - 1.0, 0.0), 0.0)
         c0 = max(0, pk - 1 - w0)
         c1 = min(len(win_ex), pk + 2 - w0)
         conc3 = float(win_ex[c0:c1].sum() / max(float(win_ex.sum()), 1e-12))
+        conc3_eff = conc3
+        if on_wide_pedestal and int(np.count_nonzero(win_valid)) >= 12:
+            ped_ex = float(np.median(win_ex[win_valid]))
+            ex_above = np.maximum(win_ex - ped_ex, 0.0)
+            tot_above = float(ex_above.sum())
+            if tot_above > 0.0:
+                conc3_eff = max(conc3, float(ex_above[c0:c1].sum() / tot_above))
 
         rho = 10.0 ** (pk_snr / 10.0)
         cv_cw = math.sqrt(2.0 * rho + 1.0) / (rho + 1.0)
         t_cv = float(cv_at_min[pk])
 
-        on_clock_grid = _is_clock_grid(float(freqs[pk]))
+        # Keep 0.55 CV cap on exact 1 MHz clocks, but tighten non-1 MHz 0.25 MHz sub-grid
+        # (.25/.50/.75 MHz) so AM/VOR carriers (e.g. 114.75 MHz) survive.
+        on_1m_grid = _is_clock_grid(float(freqs[pk]), step_hz=1_000_000.0)
+        on_clock_grid = on_1m_grid or _is_clock_grid(float(freqs[pk]))
+        clock_cv_cap = 0.55 if on_1m_grid else 0.32
         is_clock_spur = (
             on_clock_grid
             and bw_10 <= 3.5 * df
-            and conc3 >= 0.70
-            and t_cv <= max(0.55, 1.85 * cv_cw)
+            and conc3_eff >= 0.70
+            and t_cv <= max(clock_cv_cap, 1.85 * cv_cw)
         )
         is_cw_spur = (
-            (bw_10 <= 3.5 * df and conc3 >= 0.65 and t_cv <= max(0.35, 1.45 * cv_cw))
-            or (bw_10 <= 2.2 * df and conc3 >= 0.85 and t_cv <= max(0.50, 1.75 * cv_cw))
+            (bw_10 <= 3.5 * df and conc3_eff >= 0.65 and t_cv <= max(0.35, 1.45 * cv_cw))
+            or (bw_10 <= 2.2 * df and conc3_eff >= 0.85 and t_cv <= max(0.50, 1.75 * cv_cw))
+            or (bw_10 <= 3.5 * df and conc3_eff >= 0.96 and t_cv <= max(0.65, 1.85 * cv_cw))
         )
         if is_clock_spur:
             if pk_snr >= 15.0:
@@ -618,9 +1130,10 @@ def analyze_grid(
                     bw_hz=bw_10,
                     snr_db=round(pk_snr, 1),
                     reason="clock_spur",
-                    detail=f"conc3={conc3:.2f}, cv={t_cv:.2f}",
+                    detail=f"conc3={conc3_eff:.2f}, cv={t_cv:.2f}",
                 )
             )
+            _peel_spike(i0, i1, pk, bw_10, peels)
             continue
         if is_cw_spur and not keep_cw:
             rejected.append(
@@ -629,10 +1142,29 @@ def analyze_grid(
                     bw_hz=bw_10,
                     snr_db=round(pk_snr, 1),
                     reason="cw_spur",
-                    detail=f"conc3={conc3:.2f}, cv={t_cv:.2f}",
+                    detail=f"conc3={conc3_eff:.2f}, cv={t_cv:.2f}",
                 )
             )
+            _peel_spike(i0, i1, pk, bw_10, peels)
             continue
+
+        if on_wide_pedestal:
+            _peel_spike(i0, i1, pk, bw_10, peels)
+        elif active_bins >= 36:
+            comb_in = seg_snr if np.all(seg_valid) else np.where(seg_valid, seg_snr, float(np.median(seg_snr[seg_valid])))
+            comb_hit = _detect_tone_comb(comb_in, df)
+            if comb_hit is not None:
+                lag_hz, ac = comb_hit
+                rejected.append(
+                    Rejected(
+                        freq_hz=f_cent,
+                        bw_hz=bw_10,
+                        snr_db=round(pk_snr, 1),
+                        reason="tone_comb",
+                        detail=f"lag={lag_hz / 1e3:.2f}kHz, ac={ac:.2f}",
+                    )
+                )
+                continue
 
         candidates.append(
             Detection(
@@ -1075,7 +1607,7 @@ def scan_band(
     all_dets = []
     all_rej = []
     all_skipped = []
-    live_emitted = []
+    live_pool = []
 
     def emit_live(cands):
         if on_signal is None or not cands:
@@ -1083,15 +1615,17 @@ def scan_band(
         fresh = [
             d
             for d in cands
-            if not any(_signals_overlap(d.freq_hz, d.bw_hz, e.freq_hz, e.bw_hz) for e in live_emitted)
+            if not any(_signals_overlap(d.freq_hz, d.bw_hz, e.freq_hz, e.bw_hz) for e in live_pool)
         ]
         if not fresh:
             return
-        kept, _ = filter_rf_harmonics([*live_emitted, *fresh])
+        live_pool.extend(fresh)
+        kept, _ = filter_rf_harmonics(live_pool)
+        if len(kept) >= 3:
+            kept, _ = filter_scan_artifacts(kept)
         kept_ids = {id(k) for k in kept}
         for d in fresh:
             if id(d) in kept_ids:
-                live_emitted.append(d)
                 on_signal(asdict(d))
 
     for seg_lo, seg_hi, seg_prof, p, fs, seg_banks, pb, centers in planned:
@@ -1177,6 +1711,9 @@ def scan_band(
     # Cross-segment in-band RF harmonic check (e.g. FM 80.2 MHz vs 160.4 MHz across split segments).
     all_dets, cross_harm = filter_rf_harmonics(all_dets)
     all_rej.extend(cross_harm)
+    lo_plans = [(centers, pb) for _, _, _, _, _, _, pb, centers in planned]
+    all_dets, art_rej = filter_scan_artifacts(all_dets, lo_plans=lo_plans)
+    all_rej.extend(art_rej)
 
     if probe_subharmonics and all_dets:
         covered = [(a, b) for a, b, _ in segments]
@@ -1810,38 +2347,14 @@ def filter_entropy_artifacts(
     rem = [d for i, d in enumerate(rem) if i not in ssc_ids]
 
     # 3. Host PC crystal clock harmonic series sharing a single proportional ppm offset.
-    clk_ids = set()
-    for grid_hz in (30_000_000.0, 125_000_000.0):
-        cands = []
-        for i, d in enumerate(rem):
-            if i in clk_ids or d.bw_hz > 20_000.0:
-                continue
-            k = round(d.freq_hz / grid_hz)
-            if k < 2:
-                continue
-            ppm = (d.freq_hz - k * grid_hz) / (k * grid_hz) * 1e6
-            if abs(ppm) <= 80.0:
-                cands.append((i, k, ppm))
-        best_grp = []
-        for _, _, ref_ppm in cands:
-            grp = [c for c in cands if abs(c[2] - ref_ppm) <= 12.0]
-            if len({c[1] for c in grp}) >= 3 and len(grp) > len(best_grp):
-                best_grp = grp
-        if best_grp:
-            med_ppm = float(statistics.median(c[2] for c in best_grp))
-            for i, k, _ in best_grp:
-                clk_ids.add(i)
-                d = rem[i]
-                rejected.append(
-                    Rejected(
-                        freq_hz=d.freq_hz,
-                        bw_hz=d.bw_hz,
-                        snr_db=d.peak_snr_db,
-                        reason="clock_harmonic",
-                        detail=f"{k}x{grid_hz / 1e6:.0f}MHz ({med_ppm:+.0f}ppm)",
-                    )
-                )
-    rem = [d for i, d in enumerate(rem) if i not in clk_ids]
+    rem, clk_rej = _filter_crystal_harmonics(
+        rem,
+        grids=(30_000_000.0, 125_000_000.0),
+        max_bw_hz=20_000.0,
+        max_ppm=80.0,
+        snr_fn=lambda d: d.peak_snr_db,
+    )
+    rejected.extend(clk_rej)
 
     # 4. Coalesce fragmented wideband/cellular detections.
     kept = _coalesce_entropy_detections(rem)
