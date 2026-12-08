@@ -17,7 +17,7 @@
 namespace {
 using namespace SoapySDR;
 using Names = std::vector<std::string>;
-struct Profile { const char *name; unsigned down; double rate; int bits; unsigned up = 1; };
+struct Profile { const char *name; unsigned down; double rate; int bits; unsigned rationalPriority; unsigned up = 1; };
 #include "profiles.inc"
 constexpr double bandwidths[] = {0, 1.8e6, 3.4e6, 5e6, 7.2e6, 10e6, 10.8e6, 11.4e6,
                                  282e3, 346e3, 392e3, 486e3};
@@ -59,11 +59,11 @@ struct Config {
                 continue;
             if (p.rate == requestedRate) return p;
             if (!best || std::abs(p.rate - requestedRate) < std::abs(best->rate - requestedRate)) best = &p;
-            if (p.down != 1 || requestedRate > p.rate) continue;
-            if (name != "full2p4" && (name != "fir4" || rational.name)) continue;
+            if (!p.rationalPriority || requestedRate > p.rate) continue;
+            if (rational.name && p.rationalPriority >= rational.rationalPriority) continue;
             unsigned up = unsigned(std::round(requestedRate)), down = unsigned(p.rate);
             if (!iq_decimator_ratio(&up, &down))
-                rational = {p.name, down, p.rate * up / down, p.bits, up};
+                rational = {p.name, down, p.rate * up / down, p.bits, p.rationalPriority, up};
         }
         if (!best) throw std::invalid_argument("unknown I/Q profile: " + profile);
         return rational.name ? rational : *best;

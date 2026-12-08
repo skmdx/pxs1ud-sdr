@@ -63,8 +63,8 @@ def session(listener, mode, endpoint, output="CF32", fmt=1, profile="auto", rate
             for key, value in expected.items():
                 assert getattr(plan, key) == value, (key, value, plan)
             header = plan.header(plan.start)
-            if plan.profile == "full2p4":
-                assert (header["format"], header["rate_num"], header["rate_den"]) == (2, 2400000, 1)
+            if wire.iq.PROFILES[plan.profile].pll2_word:
+                assert (header["format"], header["rate_num"], header["rate_den"]) == (2, wire.iq.PROFILES[plan.profile].rate, 1)
             elif mode in ("samples", "decimate", "batches"):
                 header.update(format=fmt, rate_num=35000000, rate_den=3)
             sock.sendall(wire.line(header))
@@ -82,7 +82,7 @@ def session(listener, mode, endpoint, output="CF32", fmt=1, profile="auto", rate
             emit("end")
 
         if mode == "samples":
-            start(profile="full2p4" if rate == 2400000 else profile)
+            start(profile=wire.RATES[rate][0] if profile == "auto" else profile)
             lanes = (-2048, 2047, -1, 0, 271, -609, 17, -18) if fmt == 2 else (-128, 127, -1, 0, 17, -38, 1, -2)
             raw = pack(lanes * 2, fmt)
             data(raw[:1])
@@ -101,13 +101,14 @@ def session(listener, mode, endpoint, output="CF32", fmt=1, profile="auto", rate
             data(pack(range(1, 25), fmt))
             stop()
         elif mode == "tone":
-            lanes = []
-            for i in range(6400):
-                angle = 2*math.pi*i/64  # 37.5 kHz at 2.4 Msps
-                lanes.extend((round(1024*math.cos(angle)), round(1024*math.sin(angle))))
-            raw = pack(lanes, 2)
-            for _ in range(3):
-                start(profile="full2p4")
+            for name in ("full1p05", "full2p4", "full1p05"):
+                fs = int(wire.iq.PROFILES[name].rate)
+                lanes = []
+                for i in range(fs // 375):
+                    angle = 2*math.pi*i*37500/fs
+                    lanes.extend((round(1024*math.cos(angle)), round(1024*math.sin(angle))))
+                raw = pack(lanes, 2)
+                start(profile=name)
                 for i in range(0, len(raw), 1543):
                     data(raw[i:i+1543])
                 stop()
@@ -115,7 +116,9 @@ def session(listener, mode, endpoint, output="CF32", fmt=1, profile="auto", rate
             lo = -2048 if fmt == 2 else -128
             hi = -lo - 1
             lanes = [0] * (2 * 900)
-            lanes[720:722] = [hi, lo]  # Sample 360 lies on every advertised decimation phase.
+            factor = wire.RATES[rate][1]
+            peak = 2 * (360 // factor * factor)
+            lanes[peak:peak+2] = [hi, lo]
             raw = pack(lanes + [hi, lo] * 600 + [lo, hi] * 600, fmt)
             start(profile=wire.RATES[rate][0], start=100000000)
             data(raw)
@@ -188,8 +191,9 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as unix
         for fmt in range(3):
             listener, endpoint = (unix, "auto") if fmt % 2 else (tcp, addr)
             session(listener, "samples", endpoint, output, fmt, "full12" if fmt == 2 else "raw12")
-        for profile in ("auto", "full2p4"):
-            session(unix, "samples", path, output, 2, profile, 2400000)
+        for rate in (1_050_000, 2_400_000):
+            for profile in ("auto", wire.RATES[rate][0]):
+                session(unix, "samples", path, output, 2, profile, rate)
         for rate, (name, factor) in wire.RATES.items():
             if factor > 1:
                 session(unix, "decimate", path, output, wire.iq.PROFILES[name].wire_format, name, rate)

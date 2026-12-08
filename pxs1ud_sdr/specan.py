@@ -731,7 +731,7 @@ def _probe_best_lo(sock, reader, base_wire_opts, plan, target_hz, span_hz, mode,
 
 def _auto_narrow_lpf(profile, fs, subspan):
     """Match hardware analog LPF to narrowband FIR display spans when LPF is automatic."""
-    if not subspan and profile not in ("fir4", "full2p4"):
+    if not subspan and profile != "fir4" and not iq.PROFILES[profile].pll2_word:
         return 0
     if fs <= 1_500_000:
         return 1

@@ -17,7 +17,7 @@ BASE = 0x40260
 TAIL = 0x551a4
 LABEL = 0x52d14
 STOCK = b"SMS-ISDBT 07.03.09 RIO"
-VERSION = b"ISDB-IQ23"
+VERSION = b"ISDB-IQ24"
 
 
 FREQ_MIN, FREQ_MAX = 32_050_000, 1_255_500_000
@@ -74,6 +74,7 @@ class Profile:
     sample_bytes: int = 2
     timer_floor: int = 900000
     slot_base: int | None = None
+    pll2_word: int = 0
 
     @property
     def bit_depth(self):
@@ -143,7 +144,8 @@ PROFILES = {
     "raw16": Profile(4, 12, 244000000, 156, 13, DCCM, RAW_SLOTS, 1),
     "raw19": Profile(5, 12, 292000000, 120, 17, DCCM, (69 * 512,) * 3, 1,
                      timer_floor=990000, slot_base=BACKUP),
-    "full2p4": Profile(6, 8, 36000000, 340, 6, DCCM, RAW_SLOTS, 1, 3),
+    "full2p4": Profile(6, 8, 36000000, 340, 6, DCCM, RAW_SLOTS, 1, 3, pll2_word=0x20304802),
+    "full1p05": Profile(7, 8, 15750000, 340, 6, DCCM, RAW_SLOTS, 1, 3, pll2_word=0x20603f02),
 }
 
 
@@ -185,7 +187,7 @@ def assembler_profiles():
         for key,value in (("words",p.words),("ring_end",end),
                           ("slots_start",p.slots[0]),("slots_end",p.slots[-1]+p.slot_sizes[-1])):
             lines.extend([f".global {prefix}_{key}",f".equ {prefix}_{key}, {value}"])
-    lines.append("profiles:")
+    lines.extend([f".equ profile_count, {len(PROFILES)}", "profiles:"])
     for p in PROFILES.values():
         # 64 bytes. The host qualifies the same timer floor before acquisition.
         lap_ticks = p.timer_floor * 15 * p.words * p.ring_banks // p.sysclk
@@ -198,7 +200,13 @@ def assembler_profiles():
     for index, p in enumerate(PROFILES.values()):
         assert p.number == index and p.decim > 0 and p.words % (4 * p.decim) == 0
         lines.append(f".byte {p.wire_format}")
-    return "\n".join(lines) + "\n.balign 4\n"
+    lines.extend([".balign 4", "profile_pll2:"])
+    for p in PROFILES.values():
+        if p.pll2_word:
+            r, m, post = p.pll2_word & 255, (p.pll2_word >> 8) & 1023, (p.pll2_word >> 18) & 255
+            assert r and post and p.sysclk * r * post == 12_000_000 * m
+        lines.append(f".long {p.pll2_word}")
+    return "\n".join(lines) + "\n"
 
 
 @cache
@@ -398,7 +406,7 @@ def build(stock):
 
 def recording_metadata(directory):
     meta = json.loads((directory / "capture.json").read_text())
-    if (meta["version"] != VERSION.decode() or meta["status"] != "ok" or
+    if (meta["version"] not in ("ISDB-IQ23", VERSION.decode()) or meta["status"] != "ok" or
             meta["banks"] != meta["received"] or meta["overrun"] or
             meta["profile"] not in PROFILES):
         raise ValueError("unsupported or incomplete I/Q recording")

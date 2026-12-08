@@ -360,8 +360,8 @@ valid_pga:
     cmp r0,0
     beq invalid
     ld r0,[r14,16]
-    cmp r0,profile_full2p4
-    bhi invalid
+    cmp r0,profile_count
+    bhs invalid
     asl r0,r0,6
     add r16,r0,profiles
     ld r1,[r16,28]
@@ -473,8 +473,11 @@ save_full_loan:
     mov r1,backup
     bl copy_pages
 configure:
-    cmp r16,profiles+64*profile_full2p4
-    beq configure_full2p4
+    ld r0,[r14,16]
+    mov r1,profile_pll2
+    add2 r1,r1,r0
+    ld r20,[r1]
+    brne r20,0,configure_pll2
     ld r0,[r16,16]
     cmp r0,8
     beq read_clock
@@ -500,7 +503,7 @@ stock_clock_report:
     ld r0,[0xf6cc58]
     ldw r1,[0xf6ccb8]
     b report_clocks
-configure_full2p4:
+configure_pll2:
     ld r0,[0x40240]
     cmp r0,12000000
     bne clock_error
@@ -513,12 +516,12 @@ configure_full2p4:
     tst r1,255
     bz pll2_unavailable
     st r1,[r13,saved_pll2]
-    mov r20,0x20304802      /* R=2, M=72, P=12, enabled */
     bl write_pll2
     cmp r0,0
     beq clock_error
-    mov r0,36000000
-    mov r1,72
+    ld r0,[r16,20]
+    lsr r1,r20,8
+    and r1,r1,0x3ff
 report_clocks:
     st r0,[r14,sysclk]
     ld r2,[r16,20]
@@ -806,9 +809,10 @@ append_bank:
     mov r7,0x0ff00ff0
     b load_quartet
 select_packer:
-    cmp r16,profiles+64*profile_full12
-    beq xor24_setup
-    cmp r16,profiles+64*profile_full2p4
+    ld r4,[r14,16]
+    mov r5,profile_formats
+    ldb r4,[r5,r4]
+    cmp r4,2
     beq xor24_setup
     cmp r16,profiles+64*profile_fir4
     beq fir_bank

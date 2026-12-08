@@ -53,8 +53,8 @@ def verify_source_tree():
         (ROOT / "overlay/isdbt_iq.ld").read_text(),
         iq.assembler_profiles(),
     )
-    assert built == assembled and len(built) == 6954
-    assert iq.sha256(built).hexdigest() == "0f4fddeb7e9f505ff32c6bde445900a3ab4b56fee4a3407cc29f5a040fd6048b"
+    assert built == assembled and len(built) == 7054
+    assert iq.sha256(built).hexdigest() == "386d5e64d0a0bdbe973e3446bb8a29b0c885ec6eeaad40f981976d5ea20035b2"
     assert data_path("web", "index.html").is_file() and data_path("web", "analyzer.js").is_file()
 
 
@@ -108,7 +108,7 @@ def host(work, isdbc_exe):
     for name, wire, counts in (
             ("fir4", 0, [4,4,1]), ("raw12", 1, [80,80,80,2]), ("raw14", 1, [104,104,5]),
             ("raw16", 1, [104,104,5]), ("raw19", 1, [147,147,5]), ("full12", 2, [32,32,3]),
-            ("full2p4", 2, [32,32,3])):
+            ("full2p4", 2, [32,32,3]), ("full1p05", 2, [32,32,3])):
         p = iq.PROFILES[name]
         banks = sum(counts)
         settings = pack(probe.STREAM, token, p.number, banks, hz, 0x0407051f)
@@ -128,7 +128,7 @@ def host(work, isdbc_exe):
             ticks = round(banks*p.words*1000000/p.adc_rate)
             return (504,11,0,0,settings + probe.TERMINAL.pack(code,0,banks,banks,len(counts),
                     len(counts)-1,ticks,17,10,20,12*banks,p.ring_base,banks,p.sysclk,
-                    72 if name == "full2p4" else p.sysclk//2_000_000))
+                    (p.pll2_word >> 8) & 1023 if p.pll2_word else p.sysclk//2_000_000))
 
         def collect(batch, stop=None, canonical=False):
             m = dict(meta)
@@ -257,13 +257,16 @@ def host(work, isdbc_exe):
 
 
 def verify_host_retune():
-    assert iq.VERSION == b"ISDB-IQ23"
+    assert iq.VERSION == b"ISDB-IQ24"
     p = iq.PROFILES["full2p4"]
     assert p.number == 6 and p.bit_depth == 12 and p.wire_format == iq.XOR24_12BIT
     def shifted_clock(kind, body):
         assert (kind, body) == (503, probe.pack(probe.RF_CLOCK, 0))
         return probe.pack(probe.RF_CLOCK, 92)
     assert probe.tuned_rate(shifted_clock, p) == 2_400_000
+    p = iq.PROFILES["full1p05"]
+    assert p.number == 7 and p.wire_format == iq.XOR24_12BIT and p.pll2_word == 0x20603f02
+    assert probe.tuned_rate(shifted_clock, p) == 1_050_000
     for bad_fmt in (-1, 3, 4):
         with np.testing.assert_raises(ValueError):
             iq.unpack_iq(bytes(4), bad_fmt)
@@ -362,6 +365,9 @@ def verify_archives(work):
                         received=1, overrun=0, wire_format=fmt,
                         effective_sysclk_hz=clock, rate_num=rate.numerator, rate_den=rate.denominator)
             manifest = directory/"capture.json"
+            if name != "full1p05":
+                manifest.write_text(json.dumps(dict(meta, version="ISDB-IQ23")))
+                assert iq.recording_metadata(directory)["profile"] == name
             manifest.write_text(json.dumps(meta))
             archive = directory/"decoded.npz"
             iq.decode(directory, archive)
@@ -469,8 +475,13 @@ def verify_rtl_dsp():
     assert iq.resampling_ratio(140, 320) == (7, 16)
     for rate, up, down in ((210000, 7, 80), (420000, 7, 40), (840000, 7, 20),
                            (1050000, 7, 16), (2100000, 7, 8), (1024000, 32, 75), (2048000, 64, 75)):
-        assert wire.resolve_rate(rate) == (rate, "full2p4", up, down)
+        if rate not in (210000, 1050000):
+            assert wire.resolve_rate(rate) == (rate, "full2p4", up, down)
         verify_rational_fir(up, down, samples, wide)
+    for factor in range(1, iq.MAX_FACTOR + 1):
+        if 1_050_000 % factor == 0:
+            rate = 1_050_000 // factor
+            assert wire.resolve_rate(rate) == (rate, "full1p05", 1, factor)
     verify_rational_fir(1, 128, samples, wide)
     verify_rational_fir(3, 127, samples, wide)
     assert wire.resolve_rate(2625000) == (2625000, "fir4", 7, 16)
@@ -540,7 +551,7 @@ def verify_rtl_protocol():
     events = queue.Queue()
     shutdown = threading.Event()
     def dc_frames(connection, hz, banks, name, timeout, output, **kwargs):
-        assert name == "full2p4"
+        assert name == "full1p05"
         frame = xor24(np.tile(np.array([1024, -1024], dtype="i2"), (400, 1)))
         output.write(frame[:300])
         output.write(frame[300:])
@@ -579,8 +590,8 @@ def verify_rtl_protocol():
                 assert events.get(timeout=3) == ("idle",)
                 assert events.get(timeout=3) == ("tune", 334_999_330, 1_050_000)
                 with c.makefile("rb") as reader:
-                    received = reader.read(2*175)
-                assert len(received) == 2*175 and received[2*64:] == bytes((192, 64)) * (175-64)
+                    received = reader.read(2*400)
+                assert received == bytes((192, 64)) * 400
                 c.sendall(rtl.COMMAND.pack(1,788_000_000)+rtl.COMMAND.pack(2,14_800_000))
                 assert events.get(timeout=3)==("idle",)
                 assert events.get(timeout=3)==("tune",787_998_424,14_800_000)
@@ -2671,7 +2682,7 @@ def firmware(language, image, syms):
         pll2_writes = []
         gate = 0x23 if fault == "gate_off" else 0x33
         stock_m = (original_pll2 >> 8) & 0x3ff
-        if name == "full2p4":
+        if p.pll2_word:
             m.word(0x40240, 16_000_000 if fault == "xtal" else 12_000_000)
             m.word(0x900004, original_pll2)
             m.word(0x900008, 0x2010c103)
@@ -2687,14 +2698,14 @@ def firmware(language, image, syms):
         # Deterministic hardware peripheral model. The stock frequency readback
         # executes from the image. Only the PLL service itself is intercepted.
         def pll_set():
-            assert name == "full2p4" and m.locked and m.reg("r0") == 1
+            assert p.pll2_word and m.locked and m.reg("r0") == 1
             assert not pending and m.word(DMA) & 8 == 0 and not m.word(MUX)
             r1, r, mult, post, en = (m.reg(f"r{i}") for i in range(1, 6))
             word = r | mult << 8 | post << 18 | (r1 >> 1) << 27 | en << 29
             if pll2_writes:
                 assert settled_at is not None and (settled_at-m.word(timer)) & 0xffffffff >= 2000
             else:
-                assert (r1, r, mult, post, en) == (0, 2, 72, 12, 1)
+                assert word == p.pll2_word
             pll2_writes.append(word)
             m.word(0x90001c, gate & ~16)
             mismatch = (len(pll2_writes), fault) in ((1, "pll_apply"), (2, "pll_restore"))
@@ -2885,9 +2896,9 @@ def firmware(language, image, syms):
         if fault=="submit_backlog":
             m.hooks[syms["submit_after_kick"]] = on_submit_after_kick
         denied = fault in ("old_tx", "diagnostic", "locked")
-        if name == "full2p4":
+        if p.pll2_word:
             m.hooks[0x10d0] = pll_set
-        trace_rf = name == "full2p4" or (banks == 1 and not stock_update and fault in ("", "auto"))
+        trace_rf = p.pll2_word or (banks == 1 and not stock_update and fault in ("", "auto"))
         m.capture_writes = [] if denied or trace_rf else None
         reply = m.request(503,prefix+bytes(probe.TERMINAL.size))
         if m.capture_writes is not None:
@@ -2898,7 +2909,7 @@ def firmware(language, image, syms):
                 assert (0x852040 in m.capture_writes) == bool(owned_rf40)
                 assert (0x852004 in m.capture_writes) == bool(owned_rf04)
                 assert 0xf6cddc not in m.capture_writes
-                if name == "full2p4":
+                if p.pll2_word:
                     assert not {0x900008, 0xf6cc58, 0xf6ccb8}.intersection(m.capture_writes)
         m.capture_writes = None
         m.hooks = {}
@@ -2910,7 +2921,7 @@ def firmware(language, image, syms):
         if code==0 and p.selector!=8:
             assert frontend==[(p.selector,1),(8,11)] and m.word(0x8400e0)==11
         assert all(m.word(reg)==value for reg,value in saved.items())
-        if name == "full2p4":
+        if p.pll2_word:
             assert not selectors and not frontend
             assert m.word(0x900008) == 0x2010c103 and m.word(0x90001c) == gate
             assert m.word(0xf6cc58) == 180_000_000 and m.word(0xf6ccb8) == stock_m
@@ -2919,11 +2930,11 @@ def firmware(language, image, syms):
             if fault in ("xtal", "gate_off", "zero_r"):
                 assert not pll2_writes and not m.dma_control and settled_at is None
             else:
-                assert pll2_writes == [0x20304802, original_pll2]
+                assert pll2_writes == [p.pll2_word, original_pll2]
                 if fault in ("pll_apply", "apply_gate"):
                     assert not m.dma_control
                 else:
-                    assert (clk, multiplier) == (36_000_000, 72)
+                    assert (clk, multiplier) == (p.sysclk, (p.pll2_word >> 8) & 1023)
         if code==0:
             assert packed==sent==banks and prod==max(banks,seen) and clk==p.sysclk and 0 < first <= ticks
             if name == "raw19":
@@ -2950,6 +2961,7 @@ def firmware(language, image, syms):
         return code,stage
     for word in (0x200c5a02, 0x200c5c02):
         assert burst("full2p4", 1, "delayed_tx", original_pll2=word) == (0, 0)
+        assert burst("full1p05", 33, "delayed_tx", original_pll2=word) == (0, 0)
     for fault, banks, result in (("xtal", 1, (6,8)), ("gate_off", 1, (6,8)),
                                  ("pll_apply", 1, (6,8)), ("apply_gate", 1, (6,8)),
                                  ("lap", 3, (2,2)), ("queue", 97, (5,0)),

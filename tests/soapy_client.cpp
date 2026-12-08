@@ -86,11 +86,11 @@ void batches(Device &d, Stream *s, T scale)
     check(read(8, 1000) == SOAPY_SDR_TIMEOUT, "empty batch at timeout");
 }
 
-void decimation(Device &d, Stream *s, const std::string &output, int format, int factor)
+void decimation(Device &d, Stream *s, const std::string &output, int format, int factor, double rate)
 {
     auto capture = [&] {
-        double wireRate = format == 2 ? 2.4e6 : 35000000.0 / 3;
-        check(d.getSampleRate(rx, 0) == wireRate / factor, "effective FIR rate");
+        double expectedRate = format == 2 ? rate : 35000000.0 / 3 / factor;
+        check(d.getSampleRate(rx, 0) == expectedRate, "effective FIR rate");
         std::vector<IQ> result;
         for (int i = 0; i < 2100; i += factor) result.push_back(sample(d, s, output));
         drained(d, s);
@@ -228,12 +228,13 @@ int main(int argc, char **argv) try
     check(read(1000) == SOAPY_SDR_TIMEOUT, "inactive timeout");
     check(d.activateStream(s) == 0, "activation failed");
     if (mode == "samples") {
-        double expectedRate = std::stod(argv[6]) == 2.4e6 ? 2.4e6 : 35000000.0 / 3;
+        double requested = std::stod(argv[6]);
+        double expectedRate = requested <= 2.4e6 ? requested : 35000000.0 / 3;
         check(d.getSampleRate(rx, 0) == expectedRate, "effective sample rate");
         samples(d, s, output, format);
     } else if (mode == "tone") {
         tone(d, s, 1050000);
-        d.setSampleRate(rx, 0, 1350000); // 7/16 to 9/16 on the same native profile.
+        d.setSampleRate(rx, 0, 1350000); // Switch to 9/16 from the 2.4 Msps source.
         tone(d, s, 1350000);
         d.setSampleRate(rx, 0, 210000);
         tone(d, s, 210000);
@@ -242,7 +243,7 @@ int main(int argc, char **argv) try
         else if (output == "CS16") batches(d, s, int16_t(256));
         else batches(d, s, 1.f / 128);
     } else if (mode == "decimate") {
-        decimation(d, s, output, format, std::stoi(argv[7]));
+        decimation(d, s, output, format, std::stoi(argv[7]), std::stod(argv[6]));
         d.closeStream(s); // dump1090 closes its active stream directly.
         return 0;
     } else if (mode == "controls") {

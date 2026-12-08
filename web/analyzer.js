@@ -3,7 +3,7 @@
 const el = (id) => document.getElementById(id),
   num = (id) => Number(el(id).value);
 const DEFAULT_BW_KHZ = { wfm: 180, nfm: 12, am: 6, usb: 2.7, lsb: 2.7 };
-const PROFILE_SPAN_MHZ = { raw12: 12, raw14: 14.8, raw16: 16.27, raw19: 19.47, full12: 12, fir4: 6, full2p4: 2.4 };
+const PROFILE_SPAN_MHZ = { raw12: 12, raw14: 14.8, raw16: 16.27, raw19: 19.47, full12: 12, fir4: 6, full2p4: 2.4, full1p05: 1.05 };
 let appMode = 'live',
   running = null,
   pendingAutoLo = false,
@@ -77,7 +77,7 @@ function loCandidateGridMhz(mhz) {
 function isSel8Profile() {
   const option = el('profile').selectedOptions[0];
   const prof = option.dataset.profile || option.value;
-  return !['raw14', 'raw16', 'raw19', 'full2p4'].includes(prof);
+  return ['fir4', 'raw12', 'full12'].includes(prof);
 }
 
 function inSel8HarmonicCollision(mhz) {
@@ -129,7 +129,7 @@ function offsetCenterMhz(targetMhz, preferredLoMhz = null) {
     if (lo >= minMhz && lo <= maxMhz && off >= 0.15 && off <= 0.43 * span &&
         !(avoidSel8 && inSel8HarmonicCollision(lo))) return lo;
   }
-  const narrow = ['fir4', 'full2p4'].includes(el('profile').value) || Boolean(num('profile'));
+  const narrow = ['fir4', 'full2p4', 'full1p05'].includes(el('profile').value) || Boolean(num('profile'));
   const off = narrow ? Math.min(0.35, 0.32 * span) : 1.0;
   const minOff = Math.min(0.15, 0.15 * span);
   const maxOff = 0.42 * span;

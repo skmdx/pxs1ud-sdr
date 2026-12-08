@@ -61,5 +61,7 @@ SECTIONS {
            profile_full12_slots_end <= state, "full12 DMA/TX outside reserved memory")
     ASSERT(profile_full2p4_ring_end <= dccm+8192 && profile_full2p4_slots_start >= backup+8192 &&
            profile_full2p4_slots_end <= state, "full2p4 DMA/TX outside reserved memory")
+    ASSERT(profile_full1p05_ring_end <= dccm+8192 && profile_full1p05_slots_start >= backup+8192 &&
+           profile_full1p05_slots_end <= state, "full1p05 DMA/TX outside reserved memory")
     ASSERT(state == 0xe6b000 && descs_end <= 0xe6c000, "control extent")
 }
