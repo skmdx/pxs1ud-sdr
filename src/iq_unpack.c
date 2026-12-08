@@ -57,16 +57,14 @@ void unpack_paired(const byte *restrict input, byte *restrict output, size_t siz
 }
 
 size_t iq_decimator_size(void) { return sizeof(struct decimator); }
+_Static_assert(sizeof(struct decimator) <= 64 * 1024, "decimator must fit on the stream worker stack");
 
-void iq_decimator_init(struct decimator *s, unsigned factor)
+static void init_integer_taps(struct decimator *s, unsigned factor)
 {
-    assert(factor >= 1 && factor <= MAX_FACTOR);
-    memset(s, 0, sizeof(*s));
-    s->factor = factor;
-    if (factor == 1) return;
+    int16_t *taps = s->integer.taps;
     unsigned n = s->history = 56 * factor;
     const double pi = acos(-1), cutoff = 0.45 / factor;
-    double coeff[FIR_HISTORY + 1], sum = 0;
+    double coeff[56 * MAX_FACTOR + 1], sum = 0;
     for (unsigned k = 0; k <= n; ++k) {
         int t = (int)k - (int)n / 2;
         double a = 2 * pi * k / n;
@@ -76,11 +74,97 @@ void iq_decimator_init(struct decimator *s, unsigned factor)
     }
     int total = 0;
     for (unsigned k = 0; k <= n; ++k)
-        total += (s->taps[k] = (int16_t)lround(32768 * coeff[k] / sum));
-    s->taps[n/2] += 32768 - total;
-    while (!s->taps[s->first_tap]) ++s->first_tap;
+        total += (taps[k] = (int16_t)lround(32768 * coeff[k] / sum));
+    taps[n/2] += 32768 - total;
+    while (!taps[s->first_tap]) ++s->first_tap;
     s->last_tap = n;
-    while (!s->taps[s->last_tap]) --s->last_tap;
+    while (!taps[s->last_tap]) --s->last_tap;
+}
+
+/* Kaiser beta=8. Its common I0(beta) divisor cancels during DC normalization. */
+static double kaiser(double position)
+{
+    double x = 16 * (1 - position * position), term = 1, sum = 1;
+    for (unsigned k = 1; k <= 20; ++k) {
+        term *= x / (k * k);
+        sum += term;
+    }
+    return sum;
+}
+
+static void init_polyphase_taps(struct decimator *s, unsigned up, unsigned down)
+{
+    struct rational_fir *r = &s->rational;
+    r->up = up;
+    r->down = down;
+    unsigned n = 56 * down;
+    s->last_tap = s->history = n / up;
+    r->tap_stride = s->history + 1 + FIR_PAD;
+    /* For long filters, normalize eight input subphases separately and average
+     * them at output. This keeps small sidelobes representable in Q15. Store
+     * their taps interleaved so the FIR still uses contiguous SIMD loads. */
+    r->average_shift = down > 12 * up ? 3 : 0;
+    unsigned branches = 1u << r->average_shift;
+    double omega = acos(-1) * 0.9 / down;
+    for (unsigned phase = 0; phase < up; ++phase) {
+        int16_t *taps = r->taps + phase * r->tap_stride;
+        for (unsigned b = 0; b < branches; ++b) {
+            double coeff[56 * 16 + 1], sum = 0;
+            unsigned length = 0, peak = 0;
+            for (unsigned k = phase + b*up; k <= n; k += up*branches) {
+                int t = (int)k - (int)n / 2;
+                double c = kaiser(2.0*t/n) * (t ? sin(omega*t)/(omega*t) : 1);
+                coeff[length] = c;
+                if (c > coeff[peak]) peak = length;
+                sum += c;
+                ++length;
+            }
+            int total = 0;
+            for (unsigned i = 0; i < length; ++i)
+                total += (taps[s->history - b - i*branches] = (int16_t)lround(32768 * coeff[i] / sum));
+            /* Spread the rounding residual around the main lobe, one LSB per tap. */
+            int error = 32768 - total;
+            unsigned count = error < 0 ? -error : error;
+            assert(count / 2 <= peak && peak - count / 2 + count <= length);
+            for (unsigned i = 0; i < count; ++i)
+                taps[s->history - b - (peak - count/2 + i)*branches] += error < 0 ? -1 : 1;
+        }
+    }
+}
+
+int iq_decimator_ratio(unsigned *up, unsigned *down)
+{
+    if (!*up || *up > *down) return -1;
+    unsigned a = *up, b = *down;
+    while (b) {
+        unsigned rem = a % b;
+        a = b;
+        b = rem;
+    }
+    *up /= a;
+    *down /= a;
+    return *up <= IQ_MAX_UP && *down <= IQ_MAX_DOWN ? 0 : -1;
+}
+
+int iq_decimator_init_rational(struct decimator *s, unsigned up, unsigned down)
+{
+    if (iq_decimator_ratio(&up, &down)) return -1;
+    if (up == 1 && down <= MAX_FACTOR) {
+        memset(s, 0, offsetof(struct decimator, integer) + sizeof(s->integer));
+        s->factor = down;
+        if (down > 1) init_integer_taps(s, down);
+    } else {
+        memset(s, 0, sizeof(*s));
+        init_polyphase_taps(s, up, down);
+    }
+    return 0;
+}
+
+void iq_decimator_init(struct decimator *s, unsigned factor)
+{
+    int result = iq_decimator_init_rational(s, 1, factor);
+    assert(result == 0);
+    (void)result;
 }
 
 #ifdef __AVX2__
@@ -118,17 +202,16 @@ static inline int32_t fir_sum(fir_vec v)
 enum { FIR_BATCH = 1 };
 #endif
 
-/* Inputs are in [-2048, 2047] or [-128, 127]. For factors 2..10 the Q15
- * taps have L1 norm <= 68156. Every partial sum fits in int32_t, so
- * grouping adjacent products gives the same integer result as the scalar FIR. */
-static inline void fir_iq(const struct decimator *s, unsigned p, unsigned outputs,
+/* The Q15 L1 norm per branch is below 73000. Even with eight branches
+ * and full-scale 12-bit input, every partial sum fits in int32_t. */
+static inline void fir_iq(const struct decimator *s, const int16_t *taps,
+                          const int16_t *in_i, const int16_t *in_q, unsigned outputs,
                           int32_t *ai, int32_t *aq)
 {
-    const int16_t *in_i = s->in_i + p, *in_q = s->in_q + p;
 #ifdef __SSE2__
     fir_vec vi[FIR_BATCH] = {0}, vq[FIR_BATCH] = {0};
     for (size_t k = s->first_tap; k <= s->last_tap; k += sizeof(fir_vec)/sizeof(int16_t)) {
-        fir_vec t = fir_load(s->taps + k);
+        fir_vec t = fir_load(taps + k);
         for (unsigned j = 0; j < outputs; ++j) {
             size_t offset = k + j * s->factor;
             vi[j] = fir_add(vi[j], fir_madd(t, fir_load(in_i + offset)));
@@ -143,8 +226,8 @@ static inline void fir_iq(const struct decimator *s, unsigned p, unsigned output
     (void)outputs;
     int32_t i = 0, q = 0;
     for (unsigned k = s->first_tap; k <= s->last_tap; ++k) {
-        i += in_i[k] * s->taps[k];
-        q += in_q[k] * s->taps[k];
+        i += in_i[k] * taps[k];
+        q += in_q[k] * taps[k];
     }
     *ai = i;
     *aq = q;
@@ -210,26 +293,28 @@ static int16_t rounded_s16(int32_t acc, unsigned shift)
 
 enum output_format { UC8, CS16, CF32 };
 
-static inline void filter_outputs(const struct decimator *s, unsigned p, unsigned n,
+static inline void filter_outputs(const struct decimator *s, const int16_t *taps,
+                                  const int16_t *in_i, const int16_t *in_q, unsigned n, unsigned average_shift,
                                   void *out, size_t at, enum output_format format, int wide)
 {
     int32_t ai[FIR_BATCH], aq[FIR_BATCH];
-    fir_iq(s, p, n, ai, aq);
+    fir_iq(s, taps, in_i, in_q, n, ai, aq);
     for (unsigned j = 0; j < n; ++j, at += 2) {
         if (format == CF32) {
             float *dst = out;
-            const float scale = (wide ? 1.f/2048 : 1.f/128) / 32768;
+            const float scale = (wide ? 1.f/2048 : 1.f/128) / (32768u << average_shift);
             dst[at] = ai[j] * scale;
             dst[at+1] = aq[j] * scale;
         } else if (format == CS16) {
             int16_t *dst = out;
-            unsigned shift = wide ? 11 : 7;
+            unsigned shift = (wide ? 11 : 7) + average_shift;
             dst[at] = rounded_s16(ai[j], shift);
             dst[at+1] = rounded_s16(aq[j], shift);
         } else {
             byte *dst = out;
-            dst[at] = wide ? (byte)(((unsigned)rounded_s16(ai[j], 11) >> 8) ^ 128u) : rounded_u8(ai[j]);
-            dst[at+1] = wide ? (byte)(((unsigned)rounded_s16(aq[j], 11) >> 8) ^ 128u) : rounded_u8(aq[j]);
+            int32_t i = ai[j] >> average_shift, q = aq[j] >> average_shift;
+            dst[at] = wide ? (byte)(((unsigned)rounded_s16(i, 11) >> 8) ^ 128u) : rounded_u8(i);
+            dst[at+1] = wide ? (byte)(((unsigned)rounded_s16(q, 11) >> 8) ^ 128u) : rounded_u8(q);
         }
     }
 }
@@ -244,30 +329,44 @@ static size_t decimate(struct decimator *s, const byte *restrict in, void *out,
     const float scale = wide ? 1.f/2048 : 1.f/128;
     if (s->factor == 1) {
         if (format == CF32)
-            for (size_t k = 0; k < 2*samples; ++k) f32[k] = lane(in+k*stride,wide)*scale;
+            for (size_t k = 0; k < 2*samples; ++k) f32[k] = (wide ? lane(in+2*k, 1) : (int8_t)in[k])*scale;
         else if (format == CS16)
-            for (size_t k = 0; k < 2*samples; ++k) s16[k] = lane(in+k*stride,wide)*(wide ? 16 : 256);
+            for (size_t k = 0; k < 2*samples; ++k) s16[k] = wide ? lane(in+2*k, 1)*16 : (int8_t)in[k]*256;
         else
             for (size_t k = 0; k < 2*samples; ++k) u8[k] = (byte)((wide ? lane(in+2*k, 1) >> 4 : (int8_t)in[k]) ^ 128);
         return 2*samples;
     }
     size_t written = 0;
     const unsigned h = s->history;
+    int16_t *in_i = s->factor ? s->integer.in_i : s->rational.in_i;
+    int16_t *in_q = s->factor ? s->integer.in_q : s->rational.in_q;
     while (samples) {
         unsigned count = samples > IQ_BLOCK ? IQ_BLOCK : (unsigned)samples;
-        split_lanes(in, s->in_i+h, s->in_q+h, count, wide);
+        split_lanes(in, in_i+h, in_q+h, count, wide);
         unsigned p = s->phase;
-        for (; p + (FIR_BATCH-1)*s->factor < count; p += FIR_BATCH*s->factor) {
-            filter_outputs(s, p, FIR_BATCH, out, written, format, wide);
-            written += 2 * FIR_BATCH;
+        if (s->factor) {
+            for (; p + (FIR_BATCH-1)*s->factor < count; p += FIR_BATCH*s->factor) {
+                filter_outputs(s, s->integer.taps, in_i+p, in_q+p, FIR_BATCH, 0, out, written, format, wide);
+                written += 2 * FIR_BATCH;
+            }
+            for (; p < count; p += s->factor) {
+                filter_outputs(s, s->integer.taps, in_i+p, in_q+p, 1, 0, out, written, format, wide);
+                written += 2;
+            }
+            s->phase = p - count;
+        } else {
+            /* p is the next output time in ticks of 1/up input samples. */
+            const struct rational_fir *r = &s->rational;
+            for (; p < count*r->up; p += r->down) {
+                const int16_t *taps = r->taps + (p % r->up)*r->tap_stride;
+                unsigned input = p / r->up;
+                filter_outputs(s, taps, in_i+input, in_q+input, 1, r->average_shift, out, written, format, wide);
+                written += 2;
+            }
+            s->phase = p - count*r->up;
         }
-        for (; p < count; p += s->factor) {
-            filter_outputs(s, p, 1, out, written, format, wide);
-            written += 2;
-        }
-        s->phase = p - count;
-        memmove(s->in_i, s->in_i + count, h * sizeof(int16_t));
-        memmove(s->in_q, s->in_q + count, h * sizeof(int16_t));
+        memmove(in_i, in_i + count, h * sizeof(int16_t));
+        memmove(in_q, in_q + count, h * sizeof(int16_t));
         samples -= count;
         in += 2*count*stride;
     }

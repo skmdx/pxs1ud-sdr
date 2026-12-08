@@ -12,7 +12,7 @@ enum class Output { CS8, CS16, CF32 };
 
 struct StreamPlan {
     std::string fields;
-    unsigned factor; // Client-side FIR, never sent to the server.
+    unsigned up = 1, down = 1; // Client-side FIR, never sent to the server.
 };
 
 // Control operations are serialized by Device. Only the reader and readStream
@@ -34,7 +34,7 @@ public:
 private:
     void send(const std::string &command);
     int stop();
-    void receive(unsigned factor);
+    void receive(unsigned up, unsigned down);
     void append(const int16_t *samples, size_t count);
 
     FILE *input = nullptr;

@@ -5,6 +5,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <complex>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -108,6 +109,25 @@ void decimation(Device &d, Stream *s, const std::string &output, int format, int
     check(single == capture(), "FIR history or phase changed with frame boundaries or retune");
 }
 
+void tone(Device &d, Stream *s, int rate)
+{
+    check(d.getSampleRate(rx, 0) == rate, "active rational rate");
+    std::vector<std::complex<float>> samples(6400LL * rate / 2400000);
+    void *buffer = samples.data();
+    int flags = 0;
+    long long time = 0;
+    check(d.readStream(s, &buffer, samples.size(), flags, time, 1000000) == int(samples.size()),
+          "resampled tone length");
+    drained(d, s);
+    // The FIR has settled by output 64. Check every phase against the input tone.
+    std::complex<double> first = samples[64];
+    check(std::abs(std::abs(first) - 0.5) < 0.001, "tone amplitude");
+    for (size_t i = 65; i < samples.size(); ++i) {
+        auto expected = first * std::polar(1.0, (i - 64)*2*std::acos(-1.0)*37500/rate);
+        check(std::abs(std::complex<double>(samples[i]) - expected) < 0.001, "tone frequency or phase");
+    }
+}
+
 void controls(Device &d)
 {
     d.setFrequency(rx, 0, 80100000);
@@ -180,6 +200,20 @@ int main(int argc, char **argv) try
         return 0;
     }
     if (mode == "samples" || mode == "decimate") d.setSampleRate(rx, 0, std::stod(argv[6]));
+    if (mode == "tone") {
+        d.setSampleRate(rx, 0, 1050000);
+        d.writeSetting("profile", "fir4");
+        check(d.getSampleRate(rx, 0) == 1050000, "forced fir4 rational rate");
+        d.writeSetting("profile", "raw12");
+        check(d.getSampleRate(rx, 0) == 12000000, "forced raw12 fallback");
+        d.writeSetting("profile", "auto");
+        d.setSampleRate(rx, 0, 2390000);
+        check(d.getSampleRate(rx, 0) == 2400000, "unrepresentable rate");
+        for (int rate : {210000, 420000, 840000, 2100000, 1024000, 2048000, 2625000, 1050000}) {
+            d.setSampleRate(rx, 0, rate);
+            check(d.getSampleRate(rx, 0) == rate, "inactive rational rate");
+        }
+    }
     auto *s = d.setupStream(rx, output);
     if (mode == "find") { d.closeStream(s); return 0; }
     double scale;
@@ -197,6 +231,12 @@ int main(int argc, char **argv) try
         double expectedRate = std::stod(argv[6]) == 2.4e6 ? 2.4e6 : 35000000.0 / 3;
         check(d.getSampleRate(rx, 0) == expectedRate, "effective sample rate");
         samples(d, s, output, format);
+    } else if (mode == "tone") {
+        tone(d, s, 1050000);
+        d.setSampleRate(rx, 0, 1350000); // 7/16 to 9/16 on the same native profile.
+        tone(d, s, 1350000);
+        d.setSampleRate(rx, 0, 210000);
+        tone(d, s, 210000);
     } else if (mode == "batches") {
         if (output == "CS8") batches(d, s, int8_t(1));
         else if (output == "CS16") batches(d, s, int16_t(256));

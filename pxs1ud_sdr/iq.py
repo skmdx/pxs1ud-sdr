@@ -251,6 +251,10 @@ def native(component):
         lib.iq_decimator_size.restype = size
         lib.iq_decimator_init.argtypes = [ptr, ctypes.c_uint]
         lib.iq_decimator_init.restype = None
+        lib.iq_decimator_ratio.argtypes = [ctypes.POINTER(ctypes.c_uint)] * 2
+        lib.iq_decimator_ratio.restype = ctypes.c_int
+        lib.iq_decimator_init_rational.argtypes = [ptr, ctypes.c_uint, ctypes.c_uint]
+        lib.iq_decimator_init_rational.restype = ctypes.c_int
         lib.iq_to_u8_decim.argtypes = [ptr, ptr, ptr, size, ctypes.c_int]
         lib.iq_to_u8_decim.restype = size
         lib.iq_to_float_decim.argtypes = [ptr, ptr, ptr, size, ctypes.c_int]
@@ -260,16 +264,29 @@ def native(component):
     return lib
 
 
+def resampling_ratio(up, down):
+    """Return a reduced ratio supported by the native FIR, or None."""
+    if not 1 <= up <= down <= ctypes.c_uint(-1).value:
+        return None
+    u, d = ctypes.c_uint(up), ctypes.c_uint(down)
+    if native("qam").iq_decimator_ratio(ctypes.byref(u), ctypes.byref(d)):
+        return None
+    return u.value, d.value
+
+
 class IQDecimator:
     """One stream of signed I/Q, with shared FIR history and output phase."""
 
-    def __init__(self, factor):
-        if factor not in range(1, MAX_FACTOR + 1):
-            raise ValueError(f"decimation must be 1..{MAX_FACTOR}")
-        self.factor = factor
+    def __init__(self, factor=1, *, up=1):
         self.lib = native("qam")
         self.state = ctypes.create_string_buffer(self.lib.iq_decimator_size())
-        self.lib.iq_decimator_init(self.state, factor)
+        if (not 1 <= up <= factor <= ctypes.c_uint(-1).value
+                or self.lib.iq_decimator_init_rational(self.state, up, factor)):
+            raise ValueError(f"unsupported resampling ratio {up}/{factor}")
+        self.up, self.factor = up, factor
+
+    def _capacity(self, samples):
+        return (samples * self.up + self.factor - 1) // self.factor
 
     def cu8_converter(self, profile):
         """Convert one wire frame. The returned view is valid until the next conversion."""
@@ -277,7 +294,7 @@ class IQDecimator:
         wide = fmt == XOR24_12BIT
         capacity = max(profile.slot_sizes) // profile.sample_bytes
         lanes = ctypes.create_string_buffer(capacity * (4 if wide else 2))
-        out = ctypes.create_string_buffer(2 * ((capacity + self.factor - 1) // self.factor))
+        out = ctypes.create_string_buffer(2 * self._capacity(capacity))
         view = memoryview(out).cast("B")
 
         def convert(data):
@@ -295,7 +312,7 @@ class IQDecimator:
         if len(lanes) % width:
             raise ValueError("incomplete I/Q sample")
         samples = len(lanes) // width
-        out = ctypes.create_string_buffer(2 * ((samples+self.factor-1)//self.factor))
+        out = ctypes.create_string_buffer(2 * self._capacity(samples))
         length = self.lib.iq_to_u8_decim(self.state, lanes, out, samples, int(wide))
         return memoryview(out).cast("B")[:length].tobytes()
 
@@ -303,7 +320,7 @@ class IQDecimator:
         lanes = unpack_iq(wire,fmt)
         wide = fmt == XOR24_12BIT
         samples = len(lanes) // (4 if wide else 2)
-        out = ctypes.create_string_buffer(8 * ((samples+self.factor-1)//self.factor))
+        out = ctypes.create_string_buffer(8 * self._capacity(samples))
         n = self.lib.iq_to_float_decim(self.state,lanes,out,samples,wide)
         return memoryview(out).cast("B")[:n].tobytes()
 

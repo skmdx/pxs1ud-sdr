@@ -17,6 +17,20 @@ RATES = {
 }
 
 
+def resolve_rate(rate):
+    """Resolve an rtl_tcp rate to (effective Hz, profile, up, down)."""
+    if rate not in RATES:
+        for name in ("full2p4", "fir4"):
+            native = iq.PROFILES[name].rate
+            if 0 < rate <= native:
+                ratio = iq.resampling_ratio(rate * native.denominator, native.numerator)
+                if ratio is not None:
+                    return rate, name, *ratio
+        rate = min(RATES, key=lambda r: abs(r - rate))
+    name, down = RATES[rate]
+    return rate, name, 1, down
+
+
 def line(obj):
     return json.dumps(obj, separators=(",", ":"), allow_nan=False).encode() + b"\n"
 

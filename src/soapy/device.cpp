@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 #include "stream.hpp"
+#include "iq_unpack.h"
 #include "native_wire.h"
 #include <SoapySDR/Device.hpp>
 #include <SoapySDR/Errors.h>
@@ -16,7 +17,7 @@
 namespace {
 using namespace SoapySDR;
 using Names = std::vector<std::string>;
-struct Profile { const char *name; unsigned factor; double rate; int bits; };
+struct Profile { const char *name; unsigned down; double rate; int bits; unsigned up = 1; };
 #include "profiles.inc"
 constexpr double bandwidths[] = {0, 1.8e6, 3.4e6, 5e6, 7.2e6, 10e6, 10.8e6, 11.4e6,
                                  282e3, 346e3, 392e3, 486e3};
@@ -47,17 +48,25 @@ struct Config {
     double requestedRate = 12e6;
     Output output = Output::CF32;
 
-    const Profile &selected() const
+    Profile selected() const
     {
         const Profile *best = nullptr;
+        Profile rational{};
         for (const auto &p : profiles) {
             if (profile != "auto" && profile != p.name) continue;
-            if (profile == "auto" && std::string_view(p.name) == (output == Output::CS8 ? "full12" : "raw12"))
+            std::string_view name(p.name);
+            if (profile == "auto" && name == (output == Output::CS8 ? "full12" : "raw12"))
                 continue;
+            if (p.rate == requestedRate) return p;
             if (!best || std::abs(p.rate - requestedRate) < std::abs(best->rate - requestedRate)) best = &p;
+            if (p.down != 1 || requestedRate > p.rate) continue;
+            if (name != "full2p4" && (name != "fir4" || rational.name)) continue;
+            unsigned up = unsigned(std::round(requestedRate)), down = unsigned(p.rate);
+            if (!iq_decimator_ratio(&up, &down))
+                rational = {p.name, down, p.rate * up / down, p.bits, up};
         }
         if (!best) throw std::invalid_argument("unknown I/Q profile: " + profile);
-        return *best;
+        return rational.name ? rational : *best;
     }
 
     Range correctionRange() const
@@ -72,7 +81,7 @@ struct Config {
         return {"\"profile\":\"" + std::string(p.name) + "\",\"hz\":" + std::to_string(hz) + ",\"ppm\":" + std::to_string(ppm)
             + ",\"lna\":" + std::to_string(lna) + ",\"mixer\":" + std::to_string(mixer)
             + ",\"pga\":" + std::to_string(agc ? 0 : pga) + ",\"lpf\":" + std::to_string(lpf)
-            + ",\"fast_tune\":" + (fast ? "true" : "false"), p.factor};
+            + ",\"fast_tune\":" + (fast ? "true" : "false"), p.up, p.down};
     }
 };
 
@@ -111,7 +120,8 @@ class Receiver final : public Device {
         auto plan = next.plan();
         if (stream && stream->connected()) {
             auto current = config.plan();
-            if (plan.fields != current.fields || plan.factor != current.factor) stream->restart(plan);
+            if (plan.fields != current.fields || plan.up != current.up || plan.down != current.down)
+                stream->restart(plan);
         }
         config = std::move(next);
     }

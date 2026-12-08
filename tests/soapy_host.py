@@ -2,6 +2,7 @@
 """Exercise the loaded Soapy module against controlled native I/Q sessions."""
 from contextlib import contextmanager
 import json
+import math
 import os
 from pathlib import Path
 import select
@@ -55,7 +56,7 @@ def session(listener, mode, endpoint, output="CF32", fmt=1, profile="auto", rate
         def start(**expected):
             nonlocal previous_id
             request = json.loads(src.readline())
-            assert "factor" not in request
+            assert {"up", "down", "factor"}.isdisjoint(request)
             plan = wire.Plan.parse(request)
             assert plan.id > previous_id and plan.op == "stream"
             previous_id = plan.id
@@ -99,6 +100,17 @@ def session(listener, mode, endpoint, output="CF32", fmt=1, profile="auto", rate
             data(zeros[:-8])  # Leave the read head four samples before the ring end.
             data(pack(range(1, 25), fmt))
             stop()
+        elif mode == "tone":
+            lanes = []
+            for i in range(6400):
+                angle = 2*math.pi*i/64  # 37.5 kHz at 2.4 Msps
+                lanes.extend((round(1024*math.cos(angle)), round(1024*math.sin(angle))))
+            raw = pack(lanes, 2)
+            for _ in range(3):
+                start(profile="full2p4")
+                for i in range(0, len(raw), 1543):
+                    data(raw[i:i+1543])
+                stop()
         elif mode == "decimate":
             lo = -2048 if fmt == 2 else -128
             hi = -lo - 1
@@ -186,6 +198,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as unix
         expected = {rate for rate, (p, _) in wire.RATES.items() if profile == "auto" or p == name}
         listed = subprocess.check_output([sys.argv[1], "rates", path, profile, "0"], text=True)
         assert sorted(expected) == list(map(int, listed.split())), (profile, listed)
+    session(unix, "tone", path)
     os.environ["PXS1UD_IQ_ENDPOINT"] = addr
     session(tcp, "controls", "")
     for mode in ("ring", "preempted", "overrun", "error-overrun", "failed-retune"):

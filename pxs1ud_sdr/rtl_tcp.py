@@ -46,7 +46,7 @@ class Settings:
         if cmd == 1:
             updated = replace(self, frequency=value)
         elif cmd == 2:
-            rate = min(RATES, key=lambda r: abs(r - value))
+            rate = wire.resolve_rate(value)[0]
             if rate != value:
                 LOG.info("requested %d samples/s, using %d", value, rate)
             return replace(self, rate=rate)
@@ -147,8 +147,8 @@ def enable_keepalive(client):
 
 
 def receive(settings, client, stop, sender=None):
-    name, factor = RATES[settings.rate]
-    convert = iq.IQDecimator(factor).cu8_converter(iq.PROFILES[name])
+    _, name, up, down = wire.resolve_rate(settings.rate)
+    convert = iq.IQDecimator(down, up=up).cu8_converter(iq.PROFILES[name])
     tx = sender if sender is not None else LiveSender(client)
 
     class Output:

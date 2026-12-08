@@ -375,44 +375,80 @@ def verify_archives(work):
                     iq.recording_metadata(directory)
 
 
-def verify_fir_outputs(samples, factor, taps):
+def verify_fir_outputs(samples, down, taps, up=1, average_shift=0):
+    from scipy.signal import upfirdn
+
     wide = samples.dtype.itemsize == 2
     full_scale = 2048 if wide else 128
-    acc = np.stack([np.convolve(lane.astype("i4"), taps)[:len(samples):factor]
-                    for lane in samples.T], axis=1)
-    shift = 11 if wide else 7
+    length = (len(samples)*up + down-1) // down
+    acc = upfirdn(taps, samples, up, down, axis=0)[:length].astype("i4")
+    shift = (11 if wide else 7) + average_shift
     rounded = (acc + (1 << (shift-1))) >> shift
-    if factor > 1:
+    if up == 1 and 1 < down <= 10:
         assert rounded.min() < -32768 and rounded.max() > 32767
     s16 = rounded.clip(-32768, 32767).astype("i2")
-    f32 = acc.astype("f4") * np.float32(1 / (32768 * full_scale))
+    f32 = acc.astype("f4") * np.float32(1 / ((32768 << average_shift) * full_scale))
     if wide:
         u8 = ((s16.astype("i4") >> 8) + 128).astype("u1")
     else:
-        biased = (acc + 16384) // 32768 + 128
-        if factor > 1:
+        biased = ((acc >> average_shift) + 16384) // 32768 + 128
+        if up == 1 and 1 < down <= 10:
             assert biased.min() < 0 and biased.max() > 255
         u8 = biased.clip(0, 255).astype("u1")
     lib = iq.native("qam")
     lib.iq_to_cs16_decim.argtypes = lib.iq_to_float_decim.argtypes
     lib.iq_to_cs16_decim.restype = ctypes.c_size_t
     group = 4 if wide else 2
-    cuts = [group, 2*group, 1024-group, 1024, 1024+group, 2052]
+    cuts = [0, 1, 2, group, 2*group, 1023, 1024, 1024+group, 2052]
     for blocks in ([samples], np.split(samples, cuts)):
-        cs, cf, uc = (iq.IQDecimator(factor) for _ in range(3))
+        cs, cf, uc = (iq.IQDecimator(down, up=up) for _ in range(3))
         seen = start = 0
         for block in blocks:
             seen += len(block)
-            end = (seen + factor - 1) // factor
+            end = (seen*up + down-1) // down
             lanes = block.astype("<i2", copy=False).tobytes() if wide else block.tobytes()
-            out = np.empty(((len(block) + factor - 1) // factor, 2), dtype="i2")
+            out = np.empty(((len(block)*up + down-1) // down, 2), dtype="i2")
             n = lib.iq_to_cs16_decim(cs.state, lanes, out.ctypes.data, len(block), wide)
             assert n == end - start and out[:n].tobytes() == s16[start:end].tobytes()
-            wire, fmt = ((xor24(block), iq.XOR24_12BIT) if wide else
-                         (rotated_pairs(block), iq.SIGNED_ROTATED))
-            assert cf.complex_float(wire, fmt) == f32[start:end].tobytes()
+            if len(block) % group:
+                floats = np.empty(out.shape, dtype="f4")
+                size = lib.iq_to_float_decim(cf.state, lanes, floats.ctypes.data, len(block), wide)
+                assert size == 8*n and floats[:n].tobytes() == f32[start:end].tobytes()
+            else:
+                payload, fmt = ((xor24(block), iq.XOR24_12BIT) if wide else
+                                (rotated_pairs(block), iq.SIGNED_ROTATED))
+                assert cf.complex_float(payload, fmt) == f32[start:end].tobytes()
             assert uc.convert(lanes, wide) == u8[start:end].tobytes()
             start = end
+
+
+def verify_rational_fir(up, down, narrow, wide):
+    # Isolate successive impulses far enough apart for the FIR to settle.
+    # The period is coprime to down, so every prototype tap is observed once.
+    period = ((64 + up-1) // up) * down + 1
+    impulses = np.zeros((period * down, 2), dtype="i1")
+    impulses[::period, 0] = -128
+    out = np.empty((period * up, 2), dtype="f4")
+    fir = iq.IQDecimator(down, up=up)
+    size = fir.lib.iq_to_float_decim(fir.state, impulses.ctypes.data, out.ctypes.data, len(impulses), 0)
+    assert size == out.nbytes and not out[:, 1].any()
+    impulse = np.empty(len(out), dtype="f8")
+    impulse[np.arange(len(out)) * down % len(out)] = -out[:, 0]
+    average_shift = 3 if down > 12*up else 0
+    taps = impulse * (32768 << average_shift)
+    assert np.array_equal(taps, taps.astype("i4"))
+    phases = up << average_shift
+    for phase in range(phases):
+        assert taps[phase::phases].sum() == 32768
+    f = np.fft.rfftfreq(65536)
+    response = abs(np.fft.rfft(impulse.reshape(-1, up), 65536, axis=0))
+    pass_db = 20*np.log10(response[f <= .4*up/down])
+    ripple = pass_db.max() - pass_db.min()
+    rejection = -20*np.log10(response[f >= .5*up/down].max())
+    assert ripple < .1 and rejection >= 58, (up, down, ripple, rejection)
+    print(f"FIR {up}/{down}: ripple {ripple:.3f} dB, rejection {rejection:.1f} dB")
+    for lanes in (narrow, wide):
+        verify_fir_outputs(lanes, down, taps, up, average_shift)
 
 
 def verify_rtl_dsp():
@@ -424,6 +460,20 @@ def verify_rtl_dsp():
     wide[:512] = [-2048, 2047]
     wide[512:1024] = [2047, -2048]
     samples = (wide >> 4).astype("i1")
+    lib = iq.native("qam")
+    state = ctypes.create_string_buffer(lib.iq_decimator_size())
+    assert len(state) <= 65536
+    for up, down in ((0, 1), (1, 0), (2, 1), (65, 128), (1, 129)):
+        assert lib.iq_decimator_init_rational(state, up, down) != 0
+    assert lib.iq_decimator_init_rational(state, 140, 320) == 0
+    assert iq.resampling_ratio(140, 320) == (7, 16)
+    for rate, up, down in ((210000, 7, 80), (420000, 7, 40), (840000, 7, 20),
+                           (1050000, 7, 16), (2100000, 7, 8), (1024000, 32, 75), (2048000, 64, 75)):
+        assert wire.resolve_rate(rate) == (rate, "full2p4", up, down)
+        verify_rational_fir(up, down, samples, wide)
+    verify_rational_fir(1, 128, samples, wide)
+    verify_rational_fir(3, 127, samples, wide)
+    assert wire.resolve_rate(2625000) == (2625000, "fir4", 7, 16)
     for factor in range(1, 11):
         if factor == 1:
             for lanes in (samples, wide):
@@ -450,18 +500,18 @@ def verify_rtl_dsp():
         fmt = profile.wire_format
         is_wide = fmt == iq.XOR24_12BIT
         if is_wide:
-            wire = xor24(wide)
-            assert iq.unpack_iq(wire, fmt) == wide.astype("<i2").tobytes()
+            payload = xor24(wide)
+            assert iq.unpack_iq(payload, fmt) == wide.astype("<i2").tobytes()
         elif fmt == iq.SIGNED_ROTATED:
-            wire = rotated_pairs(samples)
-            assert iq.unpack_iq(wire, fmt) == samples.tobytes()
+            payload = rotated_pairs(samples)
+            assert iq.unpack_iq(payload, fmt) == samples.tobytes()
         else:
-            wire = (samples.reshape(-1,4)[:,[0,2,1,3]].view("u1") ^ 128).tobytes()
-            assert iq.unpack_iq(wire, fmt) == samples.tobytes()
+            payload = (samples.reshape(-1,4)[:,[0,2,1,3]].view("u1") ^ 128).tobytes()
+            assert iq.unpack_iq(payload, fmt) == samples.tobytes()
         frame_size = profile.frame_banks(0) * profile.bank_bytes
-        frames = [memoryview(bytearray(wire[i:i+frame_size])) for i in range(0, len(wire), frame_size)]
+        frames = [memoryview(bytearray(payload[i:i+frame_size])) for i in range(0, len(payload), frame_size)]
         convert = iq.IQDecimator(factor).cu8_converter(profile)
-        expected = iq.IQDecimator(factor).convert(iq.unpack_iq(wire, fmt), is_wide)
+        expected = iq.IQDecimator(factor).convert(iq.unpack_iq(payload, fmt), is_wide)
         assert b"".join(bytes(convert(frame)) for frame in frames) == expected
         start = time.perf_counter()
         for _ in range(96):
@@ -489,11 +539,22 @@ def verify_rtl_protocol():
 
     events = queue.Queue()
     shutdown = threading.Event()
+    def dc_frames(connection, hz, banks, name, timeout, output, **kwargs):
+        assert name == "full2p4"
+        frame = xor24(np.tile(np.array([1024, -1024], dtype="i2"), (400, 1)))
+        output.write(frame[:300])
+        output.write(frame[300:])
+
     def capture(config, client, stop):
         assert (config.lna, config.mixer, config.lpf) == (2, 6, 1)
         assert client.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) == 1
         events.put(("tune", config.tuned, config.rate))
-        client.sendall(bytes((128,129)))
+        if config.rate == 1_050_000:
+            with (patch.object(probe, "receiver", return_value=nullcontext()),
+                  patch.object(rtl, "acquire", dc_frames)):
+                rtl.receive(config, client, stop)
+        else:
+            client.sendall(bytes((128,129)))
         stop.wait()
         events.put(("idle",))
 
@@ -514,6 +575,12 @@ def verify_rtl_protocol():
                 c.sendall(b"".join(rtl.COMMAND.pack(k,0) for k in (8,9,10,14)))
                 time.sleep(.15)
                 assert events.empty()
+                c.sendall(rtl.COMMAND.pack(2, 1_050_000))
+                assert events.get(timeout=3) == ("idle",)
+                assert events.get(timeout=3) == ("tune", 334_999_330, 1_050_000)
+                with c.makefile("rb") as reader:
+                    received = reader.read(2*175)
+                assert len(received) == 2*175 and received[2*64:] == bytes((192, 64)) * (175-64)
                 c.sendall(rtl.COMMAND.pack(1,788_000_000)+rtl.COMMAND.pack(2,14_800_000))
                 assert events.get(timeout=3)==("idle",)
                 assert events.get(timeout=3)==("tune",787_998_424,14_800_000)

@@ -69,7 +69,7 @@ void RxStream::start(const StreamPlan &plan)
     failure = 0;
     effectiveRate = 0;
     send("{\"op\":\"stream\",\"id\":" + std::to_string(++id) + "," + plan.fields + "}\n");
-    worker = std::thread(&RxStream::receive, this, plan.factor);
+    worker = std::thread(&RxStream::receive, this, plan.up, plan.down);
     running = true;
     if (!changed.wait_for(lock, controlTimeout, [this]{ return effectiveRate || !running; }) || !effectiveRate)
         throw std::runtime_error("native stream did not start");
@@ -133,7 +133,7 @@ double RxStream::rate() const
     return effectiveRate;
 }
 
-void RxStream::receive(unsigned factor)
+void RxStream::receive(unsigned up, unsigned down)
 {
     int status = SOAPY_SDR_STREAM_ERROR;
     try {
@@ -143,7 +143,7 @@ void RxStream::receive(unsigned factor)
         std::array<uint8_t, (65536 + 12) * 4 / 3> decoded;
         std::array<int16_t, 65536 + 12> filtered;
         decimator fir;
-        iq_decimator_init(&fir, factor);
+        if (iq_decimator_init_rational(&fir, up, down)) throw std::logic_error("invalid FIR ratio");
         for (;;) {
             Record record(input);
             const auto &h = record.header;
@@ -162,7 +162,7 @@ void RxStream::receive(unsigned factor)
                     throw std::runtime_error("invalid native start");
                 format = int(f);
                 std::lock_guard lock(mutex);
-                effectiveRate = double(num) / den / factor;
+                effectiveRate = double(num) / den * up / down;
                 changed.notify_all();
             } else if (event == "data") {
                 auto n = h.value[LENGTH];
