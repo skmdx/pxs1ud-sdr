@@ -1324,6 +1324,46 @@ def verify_scanner():
     assert sum(1 for d in art_kept if 958.4e6 <= d.freq_hz <= 959.2e6 and d.kind == "wide_mod") == 1, kept_mhz
     assert any(abs(d.freq_hz - 1090.009e6) < 2e3 for d in art_kept), kept_mhz
 
+    # Entropy SYSclk/2 odd half-harmonics (333/999/1221 MHz), SYSclk/5 (44.4 MHz +- n*123.7 kHz),
+    # and wide-span non-channelized periodic combs (983.6 kHz) are rejected while LTE B19 (888 MHz),
+    # LTE B8 45 kHz CRS (947-949 MHz), and DME (1055/1140 MHz) survive.
+    ent_extra_in = [
+        *(
+            scanner.EntropyDetection(
+                f * 1e6, f * 1e6, bw * 1e3, z, z, 0.95, z, pk - 4.0, pk, 100.0, -70.0, 2, 2, "wide_mod"
+            )
+            for f, bw, z, pk in (
+                (333.024, 838.0, 36.0, 15.6),
+                (998.874, 2475.0, 54.0, 16.6),
+                (1220.875, 2480.0, 60.0, 18.1),
+                (888.326, 1712.0, 22.0, 31.5),  # real LTE B19 on 4x222 -> keep
+            )
+        ),
+        # k*44.4 MHz +- 123.7/247.5/371.2 kHz (3 orders: 22, 23, 26)
+        *(
+            mk_ed(k * 44.4 + off, 5.4, z=16.0, pk=8.0)
+            for k in (22, 23, 26)
+            for off in (-0.3711, -0.2474, 0.1237, 0.2474)
+        ),
+        # 60/61 MHz = 983.607 kHz wide-span comb (9 consecutive teeth)
+        *(mk_ed(240.0 + k * (60.0 / 61.0), 10.8, z=40.0, pk=11.0) for k in range(1, 10)),
+        # Real 45 kHz LTE B8 CRS cluster (must NOT be mis-grouped as 6x45=270 kHz comb)
+        *(mk_ed(947.0 + k * 0.045, 7.2, z=8.0, pk=27.0) for k in range(18)),
+        # Real DME 1055 & 1140 MHz -> survive
+        mk_ed(1055.004, 446.0, z=31.0, pk=26.4, kind="wide_mod"),
+        mk_ed(1139.921, 5.4, z=6.9, pk=5.5),
+    ]
+    ex_kept, ex_rej = scanner.filter_entropy_artifacts(ent_extra_in)
+    ex_reasons = {r.reason for r in ex_rej}
+    assert {"receiver_clock", "periodic_comb"} <= ex_reasons, ex_reasons
+    assert any(abs(d.freq_hz - 888.326e6) < 5e3 for d in ex_kept), ex_kept
+    assert any(abs(d.freq_hz - 1055.004e6) < 5e3 for d in ex_kept), ex_kept
+    assert any(abs(d.freq_hz - 1139.921e6) < 5e3 for d in ex_kept), ex_kept
+    assert any(947.0e6 <= d.freq_hz <= 948.0e6 for d in ex_kept), ex_kept
+    assert not any(abs(d.freq_hz - f * 1e6) < 200e3 for d in ex_kept for f in (333.0, 999.0, 1221.0)), ex_kept
+    assert not any(abs(d.freq_hz - 976.8e6) < 500e3 for d in ex_kept), ex_kept
+    assert not any(240.5e6 <= d.freq_hz <= 250.0e6 for d in ex_kept), ex_kept
+
     # Real-time streaming window: emits settled slices mid-scan before the final LO step,
     # holds boundary-straddling wideband signals without splitting, and diffs post-scan retractions.
     live_centers = scanner.plan_centers(120_000_000, 140_000_000, fs, nfft, pb, profile="raw12")

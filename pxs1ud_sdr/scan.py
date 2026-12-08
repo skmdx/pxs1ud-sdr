@@ -441,16 +441,32 @@ def _linked_orders(ks, max_gap, min_comp=3):
     return out
 
 
-def _filter_periodic_combs(detections):
-    """Reject wide-span non-channelized periodic EMI combs (250 kHz..2.5 MHz, off 25 kHz raster)."""
-    rem = list(detections)
+def _filter_periodic_combs(
+    detections,
+    *,
+    snr_fn=lambda d: d.snr_db,
+    max_bw_hz=150_000.0,
+    min_seed_snr=10.0,
+    tol_hz=5_000.0,
+    min_teeth=6,
+    min_adj1=3,
+):
+    """Reject wide-span non-channelized periodic EMI combs (250 kHz..2.5 MHz, off 25/45 kHz rasters)."""
+    rem = sorted(detections, key=lambda d: d.freq_hz)
     rejected = []
     while True:
-        pool_idx = [i for i, d in enumerate(rem) if d.bw_hz <= 150_000.0]
-        if len(pool_idx) < 6:
+        pool_idx = [i for i, d in enumerate(rem) if d.bw_hz <= max_bw_hz]
+        if len(pool_idx) < min_teeth:
             break
         f_pool = np.array([rem[i].freq_hz for i in pool_idx], dtype=np.float64)
-        strong = sorted((rem[i] for i in pool_idx if rem[i].snr_db >= 10.0), key=lambda d: -d.snr_db)[:100]
+        # Precompute nearest-neighbor spacing inside the sorted pool so dense <=60 kHz grids
+        # (e.g. 45 kHz LTE CRS pilots) are never mistaken for 6x/10x wide-span combs.
+        nn_gap = np.full(len(f_pool), np.inf, dtype=np.float64)
+        if len(f_pool) >= 2:
+            df_adj = np.diff(f_pool)
+            nn_gap[:-1] = np.minimum(nn_gap[:-1], df_adj)
+            nn_gap[1:] = np.minimum(nn_gap[1:], df_adj)
+        strong = sorted((rem[i] for i in pool_idx if snr_fn(rem[i]) >= min_seed_snr), key=lambda d: -snr_fn(d))[:100]
         seeds = sorted(d.freq_hz for d in strong)
         if len(seeds) < 3:
             break
@@ -468,7 +484,10 @@ def _filter_periodic_combs(detections):
                     s = df / m
                     if not (250_000.0 <= s <= 2_500_000.0):
                         continue
-                    if abs(s - round(s / 25_000.0) * 25_000.0) <= 600.0:
+                    if (
+                        abs(s - round(s / 25_000.0) * 25_000.0) <= 600.0
+                        or abs(s - round(s / 45_000.0) * 45_000.0) <= 1_000.0
+                    ):
                         continue
                     sb = round(s / 1_000.0)
                     bucket = step_buckets.setdefault(sb, [])
@@ -507,7 +526,7 @@ def _filter_periodic_combs(detections):
                     fit = None
                     break
                 dk = np.rint((f_pool - f0) / s)
-                mask = np.abs(f_pool - (f0 + dk * s)) <= 5_000.0
+                mask = np.abs(f_pool - (f0 + dk * s)) <= tol_hz
                 if int(np.count_nonzero(mask)) < 6:
                     fit = None
                     break
@@ -519,23 +538,29 @@ def _filter_periodic_combs(detections):
                 f0, s = fit
             if fit is None or hits_mask is None or hits_k is None or not (250_000.0 <= s <= 2_500_000.0):
                 continue
-            if abs(s - round(s / 25_000.0) * 25_000.0) <= 600.0:
+            if (
+                abs(s - round(s / 25_000.0) * 25_000.0) <= 600.0
+                or abs(s - round(s / 45_000.0) * 45_000.0) <= 1_000.0
+            ):
                 continue
             fkey = (round((f0 % s) / 500.0), round(s / 10.0))
             if fkey in seen_fit:
                 continue
             seen_fit.add(fkey)
             # Keep only connected components of >=3 teeth (gap <=20 steps) so a distant coincidental pair
-            # is never pulled in; require >=3 consecutive (dk==1) pairs to reject halved sub-harmonics.
+            # is never pulled in; require consecutive (dk==1) pairs to reject halved sub-harmonics.
             l_sorted = _linked_orders(hits_k.tolist(), max_gap=20, min_comp=3)
-            if len(l_sorted) < 6:
+            if len(l_sorted) < min_teeth:
                 continue
             adj1 = sum(1 for p in range(len(l_sorted) - 1) if l_sorted[p + 1] - l_sorted[p] == 1)
-            if adj1 < 3:
+            if adj1 < min_adj1:
                 continue
             linked = set(l_sorted)
             pos = np.flatnonzero(hits_mask)
-            teeth = [pool_idx[int(p)] for p, k in zip(pos, hits_k.tolist()) if k in linked]
+            teeth_pos = [int(p) for p, k in zip(pos, hits_k.tolist()) if k in linked]
+            if sum(1 for p_i in teeth_pos if nn_gap[p_i] <= 60_000.0) >= 0.5 * len(teeth_pos):
+                continue
+            teeth = [pool_idx[p_i] for p_i in teeth_pos]
             score = (adj1, len(linked), len(teeth))
             if best is None or score > best[0]:
                 best = (score, s, teeth)
@@ -550,7 +575,7 @@ def _filter_periodic_combs(detections):
                 Rejected(
                     freq_hz=d.freq_hz,
                     bw_hz=d.bw_hz,
-                    snr_db=d.snr_db,
+                    snr_db=snr_fn(d),
                     reason="periodic_comb",
                     detail=f"step={step_hz / 1e3:.3f}kHz (n={n_teeth})",
                 )
@@ -2196,7 +2221,7 @@ def filter_entropy_artifacts(
     for sysclk in sysclk_hzs:
         buckets = {}
         for idx, d in enumerate(rem):
-            if idx in rej_ids or d.bw_hz > 80_000.0:
+            if idx in rej_ids or d.bw_hz > 150_000.0:
                 continue
             k = round(d.freq_hz / sysclk)
             if k < 1:
@@ -2291,6 +2316,86 @@ def filter_entropy_artifacts(
                     detail=f"{anchor / 1e6:.1f}+{n}x{best_step / 1e6:.3f}MHz ({off / 1e3:+.0f}kHz)",
                 )
             )
+    # 1c. Odd half-harmonics of SYSclk (e.g. 3/2, 5/2, 9/2, 11/2 of 222 MHz = 333/555/999/1221 MHz).
+    for sysclk in sysclk_hzs:
+        half_clk = 0.5 * sysclk
+        half_hits = []
+        for idx, d in enumerate(rem):
+            if idx in rej_ids or d.bw_hz < 60_000.0 or d.z_t < 30.0 or d.duty_pct < 95.0:
+                continue
+            k = round(d.freq_hz / half_clk)
+            if k < 3 or k % 2 == 0:
+                continue
+            df = d.freq_hz - k * half_clk
+            if abs(df) <= 250_000.0:
+                half_hits.append((idx, k, df, d))
+        if len({k for _, k, _, _ in half_hits}) >= 2:
+            for idx, k, df, d in half_hits:
+                rej_ids.add(idx)
+                rejected.append(
+                    Rejected(
+                        freq_hz=d.freq_hz,
+                        bw_hz=d.bw_hz,
+                        snr_db=d.peak_snr_db,
+                        reason="receiver_clock",
+                        detail=f"{k}x{half_clk / 1e6:.0f}MHz ({df / 1e3:+.0f}kHz)",
+                    )
+                )
+
+    # 1d. Sub-harmonic SYSclk/5 (e.g. 44.4 MHz = 222/5 MHz) harmonics with periodic DMA/ripple sidebands.
+    for sysclk in sysclk_hzs:
+        sub5 = sysclk / 5.0
+        b5 = {}
+        for idx, d in enumerate(rem):
+            if idx in rej_ids or d.bw_hz > 50_000.0:
+                continue
+            k = round(d.freq_hz / sub5)
+            if k < 3 or k % 5 == 0:
+                continue
+            df = d.freq_hz - k * sub5
+            if abs(df) <= 600_000.0:
+                b5.setdefault(k, []).append((idx, df, d))
+        sym5, all5 = [], []
+        for items in b5.values():
+            for i, (_, df, _) in enumerate(items):
+                if abs(df) <= 35_000.0:
+                    continue
+                all5.append(abs(df))
+                if any(abs(df + other) <= 15_000.0 for j, (_, other, _) in enumerate(items) if j != i):
+                    sym5.append(abs(df))
+        rip5 = _infer_sideband_step(sym5, all5)
+        if rip5 >= 180_000.0:
+            half_r = 0.5 * rip5
+            odd_hits = sum(
+                1
+                for v in all5
+                if round(v / half_r) % 2 == 1 and abs(v - round(v / half_r) * half_r) <= 15_000.0
+            )
+            if odd_hits >= 6:
+                rip5 = half_r
+        if rip5 >= 60_000.0:
+            order_hits = {}
+            for k, items in b5.items():
+                matched = []
+                for idx, df, d in items:
+                    m_rip = round(abs(df) / rip5)
+                    if 1 <= m_rip <= 5 and abs(abs(df) - m_rip * rip5) <= max(12_000.0, 2_000.0 * m_rip):
+                        matched.append((idx, df, d))
+                if matched:
+                    order_hits[k] = matched
+            if len(order_hits) >= 3:
+                for k, matched in order_hits.items():
+                    for idx, df, d in matched:
+                        rej_ids.add(idx)
+                        rejected.append(
+                            Rejected(
+                                freq_hz=d.freq_hz,
+                                bw_hz=d.bw_hz,
+                                snr_db=d.peak_snr_db,
+                                reason="receiver_clock",
+                                detail=f"{k}x{sub5 / 1e6:.1f}MHz ({df / 1e3:+.0f}kHz)",
+                            )
+                        )
     rem = [d for idx, d in enumerate(rem) if idx not in rej_ids]
 
     # 2. Periodic narrowband SSC / SMPS modulation combs (e.g. 31.3 kHz PCIe/Ethernet down-SSC at 250/500 MHz).
@@ -2346,12 +2451,24 @@ def filter_entropy_artifacts(
                     )
     rem = [d for i, d in enumerate(rem) if i not in ssc_ids]
 
+    # 2b. Wide-span non-channelized periodic EMI combs (e.g. 60/61 MHz, 30/31 MHz, 240 MHz +- 972 kHz).
+    rem, comb_rej = _filter_periodic_combs(
+        rem,
+        snr_fn=lambda d: d.peak_snr_db,
+        max_bw_hz=550_000.0,
+        min_seed_snr=6.0,
+        tol_hz=4_500.0,
+        min_teeth=8,
+        min_adj1=4,
+    )
+    rejected.extend(comb_rej)
+
     # 3. Host PC crystal clock harmonic series sharing a single proportional ppm offset.
     rem, clk_rej = _filter_crystal_harmonics(
         rem,
-        grids=(30_000_000.0, 125_000_000.0),
+        grids=(32_000_000.0, 12_000_000.0, 25_000_000.0, 30_000_000.0, 125_000_000.0),
         max_bw_hz=20_000.0,
-        max_ppm=80.0,
+        max_ppm=50.0,
         snr_fn=lambda d: d.peak_snr_db,
     )
     rejected.extend(clk_rej)
@@ -2367,7 +2484,7 @@ def suppress_entropy_rejected_bins(freqs, clean_zt, rejected, pad_hz=4_000.0):
     """Flatten clean Z_t spectrum bins belonging to post-scan rejected clock/comb artifacts."""
     out = clean_zt.copy()
     for rej in rejected:
-        if rej.reason not in ("receiver_clock", "ssc_comb", "clock_harmonic", "guard_band_notch", "clock_spur_drift"):
+        if rej.reason not in ("receiver_clock", "ssc_comb", "periodic_comb", "clock_harmonic", "guard_band_notch", "clock_spur_drift"):
             continue
         half = 0.5 * rej.bw_hz + pad_hz
         m = np.isfinite(out) & (np.abs(freqs - rej.freq_hz) <= half)
