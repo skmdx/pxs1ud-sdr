@@ -1323,6 +1323,123 @@ def verify_scanner():
     assert sum(1 for d in art_kept if 945.5e6 <= d.freq_hz <= 946.1e6 and d.kind == "wide_mod") == 1, kept_mhz
     assert sum(1 for d in art_kept if 958.4e6 <= d.freq_hz <= 959.2e6 and d.kind == "wide_mod") == 1, kept_mhz
     assert any(abs(d.freq_hz - 1090.009e6) < 2e3 for d in art_kept), kept_mhz
+
+    # Real-time streaming window: emits settled slices mid-scan before the final LO step,
+    # holds boundary-straddling wideband signals without splitting, and diffs post-scan retractions.
+    live_centers = scanner.plan_centers(120_000_000, 140_000_000, fs, nfft, pb, profile="raw12")
+    assert len(live_centers) >= 6, live_centers
+    off_l = np.fft.fftshift(np.fft.fftfreq(nfft, 1.0 / fs))
+    live_caps = []
+    for lo in live_centers:
+        psd = np.full(nfft, 1e-8, dtype=np.float64)
+        cv = np.full(nfft, 0.25, dtype=np.float64)
+        for f_sig, bw_sig, amp in (
+            (121_500_000.0, 25_000.0, 1e-5),
+            (129_500_000.0, 3_000_000.0, 4e-6),
+            (138_500_000.0, 25_000.0, 1e-5),
+        ):
+            m = np.abs((lo + off_l) - f_sig) <= 0.5 * bw_sig
+            psd[m] += amp
+        live_caps.append(scanner.Capture(lo_hz=lo, psd=psd, t_cv=cv))
+
+    seen_steps = []
+    starts = []
+    orig_cap = scanner._capture_centers
+    try:
+        step_log = [0]
+
+        def fake_capture(endpoint, ctrs, profile, banks, nfft_c, win, scale, *rest, on_capture=None):
+            assert ctrs == live_centers
+            for i, c in enumerate(live_caps):
+                step_log[0] = i
+                if on_capture is not None:
+                    on_capture(i, c)
+            step_log[0] = len(live_caps)
+            return list(live_caps), []
+
+        scanner._capture_centers = fake_capture
+        live_res = scanner.scan_band(
+            "unused", 120_000_000, 140_000_000, profile="raw12", nfft=nfft, probe_subharmonics=False,
+            on_start=starts.append,
+            on_signal=lambda s: seen_steps.append((step_log[0], s)),
+        )
+    finally:
+        scanner._capture_centers = orig_cap
+
+    assert len(starts) == 1 and starts[0]["lo_steps"] == len(live_centers), starts
+    assert len(seen_steps) == 3, seen_steps
+    assert seen_steps[0][0] < len(live_centers) - 1, seen_steps
+    assert abs(seen_steps[0][1]["freq_hz"] - 121_500_000.0) < 5e3, seen_steps
+    assert abs(seen_steps[1][1]["freq_hz"] - 129_500_000.0) < 20e3 and seen_steps[1][1]["bw_hz"] > 2_500_000.0, seen_steps
+    assert abs(seen_steps[2][1]["freq_hz"] - 138_500_000.0) < 5e3, seen_steps
+    assert scanner._diff_signals([s for _, s in seen_steps], live_res["signals"]) == ([], [])
+
+    # Entropy mode streaming emits early signal before final LO step without duplicating.
+    ent_live_ctrs = scanner.plan_centers(120_000_000, 140_000_000, fs, nfft_e, pb_e, profile="raw12")
+    off_el = np.fft.fftshift(np.fft.fftfreq(nfft_e, 1.0 / fs))
+    rng_el = np.random.default_rng(7)
+    ent_live_caps = []
+    for lo in ent_live_ctrs:
+        pwr = rng_el.exponential(1e-8, size=(120, nfft_e))
+        for f_sig in (121_500_000.0, 138_500_000.0):
+            m = np.abs((lo + off_el) - f_sig) <= 10_000.0
+            if np.any(m):
+                pwr[10:35, m] += 2e-6
+        ent_live_caps.append(scanner.compute_entropy_capture(lo, pwr, fs, pb_e, 0.011))
+
+    ent_seen = []
+    orig_ent_cap = scanner._capture_entropy_centers
+    orig_sess = scanner._ReceiverSession
+    try:
+        class DummySession:
+            def __init__(self, *a, **kw):
+                pass
+            def close(self):
+                pass
+
+        ent_step = [0]
+
+        def fake_ent_cap(endpoint, ctrs, *a, on_capture=None, **kw):
+            for i, c in enumerate(ent_live_caps):
+                ent_step[0] = i
+                if on_capture is not None:
+                    on_capture(i, c)
+            ent_step[0] = len(ent_live_caps)
+            return list(ent_live_caps), []
+
+        scanner._capture_entropy_centers = fake_ent_cap
+        scanner._ReceiverSession = DummySession
+        ent_res = scanner.scan_entropy_band(
+            "unused", 120_000_000, 140_000_000, profile="raw12", nfft=nfft_e,
+            on_signal=lambda s: ent_seen.append((ent_step[0], s)),
+        )
+    finally:
+        scanner._capture_entropy_centers = orig_ent_cap
+        scanner._ReceiverSession = orig_sess
+
+    assert len(ent_seen) == 2 and ent_seen[0][0] < len(ent_live_ctrs) - 1, ent_seen
+    assert scanner._diff_signals([s for _, s in ent_seen], ent_res["signals"]) == ([], [])
+
+    # Post-scan diff tracks added & retracted signals 1-to-1 while preserving close narrowband neighbors.
+    emitted_d = [
+        {"freq_hz": 160_400_000.0, "bw_hz": 120_000.0},
+        {"freq_hz": 453_400_000.0, "bw_hz": 6_000.0},
+        {"freq_hz": 453_412_500.0, "bw_hz": 6_000.0},
+    ]
+    final_d = [
+        {"freq_hz": 453_400_500.0, "bw_hz": 6_000.0},
+        {"freq_hz": 453_412_500.0, "bw_hz": 6_000.0},
+        {"freq_hz": 473_143_000.0, "bw_hz": 5_600_000.0},
+    ]
+    added_d, retr_d = scanner._diff_signals(emitted_d, final_d)
+    assert [s["freq_hz"] for s in added_d] == [473_143_000.0], added_d
+    assert [s["freq_hz"] for s in retr_d] == [160_400_000.0], retr_d
+    note = scanner._rejection_note(
+        retr_d[0],
+        [{"freq_hz": 160_400_000.0, "bw_hz": 120_000.0, "reason": "rf_harmonic", "detail": "2x of 80.200 MHz"}],
+    )
+    assert note == "rf_harmonic: 2x of 80.200 MHz", note
+    assert scanner._rejection_note(retr_d[0], []) == "below final threshold"
     print("dual-LO scanner planning, spur/ghost/image/harmonic/entropy filtering passed")
 
 
