@@ -68,7 +68,7 @@
 
 - **取得長**: `--seconds`（1 バンク単位で切り上げ、最大 340 秒）または `--banks` で指定。`stream` で省略すると `Ctrl-C` まで継続します。
 - **ファームウェア指定**: `load --stock FILE` で `/lib/firmware/isdbt_rio.inp` 以外の純正ファームウェアを指定可能。
-- **高調波受信（`harmonic`）**: VHF 局発の奇数次混合（`--order 3|5`、`--if-hz` でオフセット調整）の周波数軸を RF 基準へ補正して SigMF（`cf32_le`, 公称 3 Msps）で保存し、`core:sample_rate` に実効サンプルレートを記録します。
+- **高調波受信（`harmonic`）**: VHF/UHF 局発（`32.05–1,255.5 MHz`）の奇数次混合（`--order 3|5|7|9|11`、`--if-hz` でオフセット調整）に対応し、`1,255.5 MHz` 超の目標 RF を含め周波数軸を RF 基準へ補正して SigMF（`cf32_le`, 公称 3 Msps）で保存します（`core:sample_rate` に実効サンプルレート、`core:description` に `VHF LO` / `UHF LO` を記録）。基本波や他次数が重畳するため、同定には 2 点以上の LO シフト確認が必要です。
 
 ### `pxs1ud-rtl-tcp`
 

@@ -47,6 +47,7 @@ RF_CLOCK = int.from_bytes(b"BQC1", "little")
 RETUNE = int.from_bytes(b"BQR1", "little")
 FILTER = int.from_bytes(b"BQF1", "little")
 TERMINAL = struct.Struct("<IIQQQQQIIIQIQII")
+HARMONIC_ORDERS = (3, 5, 7, 9, 11)
 
 
 def pack(*words):
@@ -557,16 +558,18 @@ def acquire(connection, hz, banks, filtering, settle_ms, output, *, streaming=Fa
 
 
 def harmonic_capture(hz, order, if_hz, seconds, directory, pga=0, lna=0, mixer=0, lpf=0):
-    """Record RF mixed by an odd VHF LO harmonic, with increasing RF on the I/Q axis."""
+    """Record RF mixed by an odd VHF or UHF LO harmonic, with increasing RF on the I/Q axis."""
     import numpy as np
 
     profile = PROFILES["fir4"]
     fs = int(profile.rate)
+    if order not in HARMONIC_ORDERS:
+        raise ValueError(f"harmonic order must be one of {HARMONIC_ORDERS}")
     if abs(if_hz) + 1_200_000 >= fs // 2:
         raise ValueError("IF offset places part of the 2.4 MHz passband outside the input Nyquist interval")
     lo = round(Fraction(hz - if_hz, order))
-    if not FREQ_MIN <= lo < BAND3_START or not FREQ_MIN <= hz <= FREQ_MAX:
-        raise ValueError("requested RF needs a lockable VHF LO and an in-range RF frequency")
+    if not FREQ_MIN <= lo <= FREQ_MAX:
+        raise ValueError("requested RF needs a lockable LO")
     if seconds <= 0:
         raise ValueError("duration must be positive")
     # Keep the 1.35 MHz filter cutoff at the same RF offset across clock shifts.
@@ -616,9 +619,10 @@ def harmonic_capture(hz, order, if_hz, seconds, directory, pga=0, lna=0, mixer=0
                     samples = samples[:count - written]
                     output.write(samples.astype("<c8", copy=False).tobytes())
                     written += len(samples)
+        band = "UHF" if lo >= BAND3_START else "VHF"
         info = {"global": {"core:datatype": "cf32_le", "core:sample_rate": out_rate,
                            "core:version": "1.2.6", "core:hw": "PX-S1UD",
-                           "core:description": f"VHF LO {lo} Hz, harmonic {order}, PGA code {pga}, LNA stage {lna}, mixer stage {mixer}, LPF code {lpf} (0 = automatic), RF-normalized complex I/Q. Other mixer responses may overlap."},
+                           "core:description": f"{band} LO {lo} Hz, harmonic {order}, PGA code {pga}, LNA stage {lna}, mixer stage {mixer}, LPF code {lpf} (0 = automatic), RF-normalized complex I/Q. Other mixer responses may overlap."},
                 "captures": [{"core:sample_start": 0, "core:frequency": hz}], "annotations": []}
         metadata.write_text(json.dumps(info, indent=2) + "\n")
         directory.mkdir()
@@ -644,10 +648,10 @@ def main():
     decoder = commands.add_parser("decode", help="decode a verified capture directory to complex64 NPZ")
     decoder.add_argument("directory", type=Path)
     decoder.add_argument("output", type=Path)
-    harmonic = commands.add_parser("harmonic", help="record VHF harmonic reception as RF-centered SigMF I/Q (NumPy)")
+    harmonic = commands.add_parser("harmonic", help="record odd VHF or UHF LO harmonics as RF-centered SigMF I/Q (NumPy)")
     harmonic.add_argument("hz", type=int, help="RF frequency in Hz")
     harmonic.add_argument("outdir", type=Path)
-    harmonic.add_argument("--order", type=int, choices=(3, 5), default=3)
+    harmonic.add_argument("--order", type=int, choices=HARMONIC_ORDERS, default=3)
     harmonic.add_argument("--if-hz", type=int, default=-750000, help="signed RF minus harmonic LO, in Hz")
     harmonic.add_argument("--seconds", type=Fraction, default=Fraction(1))
     for command in (cap, stream, harmonic):

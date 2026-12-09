@@ -62,6 +62,7 @@ def host(work, isdbc_exe):
     verify_source_tree()
     verify_archives(work)
     verify_host_retune()
+    verify_harmonic_capture(work)
     basis = np.left_shift(np.uint64(1), np.arange(64, dtype=np.uint64))
     random = np.random.default_rng(73).bit_generator.random_raw(65536)
     inputs = np.concatenate((basis, random)).astype("<u8").view("<u4")
@@ -342,6 +343,57 @@ def verify_host_retune():
                                  pga=pga_code, lpf=lpf_code, timer=lambda _: (1_000_000, 1_000_000), stop=stop_seq)
             assert meta["status"] == "stopped" and meta["lpf"] == lpf_code
             assert not any(k == 503 and len(b) == 8 and struct.unpack("<I", b[:4])[0] == probe.FILTER for k, b in fcalls)
+
+
+def verify_harmonic_capture(work):
+    from contextlib import nullcontext
+    from fractions import Fraction
+    from unittest.mock import patch
+
+    profile = iq.PROFILES["fir4"]
+    fs = int(profile.rate)
+    if_hz = -750_000
+    seconds = Fraction(512, fs)  # 256 output samples after decimation
+    phase = 2 * np.pi * 375_000 * np.arange(profile.bank_samples) / fs
+    lanes = np.rint(64 * np.column_stack((np.cos(phase), np.sin(phase)))).astype("i1")
+    payload = (lanes.reshape(-1, 4)[:, [0, 2, 1, 3]].view("u1") ^ 128).tobytes()
+
+    def acquire(conn, lo, banks, name, settle_ms, output, **kwargs):
+        output.write(payload)
+        return dict(rate_num=fs, rate_den=1, wire_format=profile.wire_format)
+
+    with (TemporaryDirectory(dir=work) as temp,
+          patch.object(probe, "receiver", return_value=nullcontext((None, None, None))),
+          patch.object(probe, "check_clock", return_value=(1_000_000, 1_000_000)),
+          patch.object(probe, "acquire", side_effect=acquire) as capture):
+        for order, hz, expected_lo, band in (
+            (3, 1_503_400_000, 501_383_333, "UHF"),
+            (5, 1_503_400_000, 300_830_000, "VHF"),
+            (7, 7 * iq.BAND3_START + if_hz, iq.BAND3_START, "UHF"),
+            (9, 9 * iq.FREQ_MAX + if_hz, iq.FREQ_MAX, "UHF"),
+            (11, 2_402_000_000, 218_431_818, "VHF"),
+        ):
+            directory = Path(temp) / str(order)
+            argv = ["pxs1ud-iq", "harmonic", str(hz), str(directory), "--order", str(order),
+                    "--if-hz", str(if_hz), "--seconds", str(seconds)]
+            with patch.object(sys, "argv", argv):
+                probe.main()
+            assert capture.call_args.args[1] == expected_lo
+            meta = json.loads((directory / "rf.sigmf-meta").read_text())
+            assert meta["captures"][0]["core:frequency"] == hz
+            assert meta["global"]["core:description"].startswith(f"{band} LO {expected_lo} Hz,")
+            samples = np.fromfile(directory / "rf.sigmf-data", dtype="<c8")
+            assert len(samples) == 256
+            peak_hz = np.abs(np.fft.fft(samples)).argmax() * (fs // 2) / len(samples)
+            assert peak_hz == (375_000 if order in (3, 7, 11) else 1_125_000)
+
+        directory = Path(temp) / "invalid"
+        for lo in (iq.FREQ_MIN - 1, iq.FREQ_MAX + 1):
+            with np.testing.assert_raises_regex(ValueError, "lockable LO"):
+                probe.harmonic_capture(3 * lo + if_hz, 3, if_hz, seconds, directory)
+        for order in (0, 4, 13):
+            with np.testing.assert_raises_regex(ValueError, "harmonic order"):
+                probe.harmonic_capture(1_503_400_000, order, if_hz, seconds, directory)
 
 
 def verify_archives(work):

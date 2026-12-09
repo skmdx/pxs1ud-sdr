@@ -66,7 +66,7 @@ pxs1ud-iq load                                                  # パッチを�
 pxs1ud-iq capture 435000000 iq_out --profile raw16 --seconds 5  # I/Q 保存（capture.json 付）
 pxs1ud-iq decode iq_out iq_out.npz                              # complex64 NPZ へ変換
 pxs1ud-iq stream 435000000 --profile raw12 > stream.iq          # 標準出力へ連続配信
-pxs1ud-iq harmonic 335000000 iq335-h3 --seconds 2               # 奇数次高調波を SigMF 保存
+pxs1ud-iq harmonic 1503400000 iq1503-h3 --order 3 --seconds 2   # 奇数次高調波（VHF/UHF LO）を SigMF 保存
 ```
 
 ### Web スペクトラムアナライザ（`pxs1ud-specan`）
