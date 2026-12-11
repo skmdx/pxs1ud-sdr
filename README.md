@@ -1,12 +1,10 @@
 # pxs1ud-sdr
 
-PLEX **PX-S1UD**（Siano SMS2270 RIO）を広帯域 SDR（**32.05–1,255.5 MHz** / 最大 **19.47 Msps 8 bit**・**12.0 Msps 可逆 12 bit**）として使うためのツール群と、CATV **ISDB-C（64-QAM / TSMF）** 復調器です。
+PLEX **PX-S1UD**（Siano SMS2270 RIO）を広帯域 SDR として使うためのツール群です。基本波の選局範囲は **32.05–1,255.5 MHz**。8 bit I/Q は `raw20` で最大 **20 Msps**、ADC の 12 bit を保持する `full12` は公称 **12 Msps** で取得できます。
 
-- **できること**: 生 I/Q 記録、`rtl_tcp` / **SoapySDR**（`driver=pxs1ud`）配信、Web スペクトラムアナライザ＆音声復調、実波スキャン、**mirakc / Mirakurun** 向け CATV BS 復調、**dump1090-fa** での ADS-B 受信
-- **受信確認済み範囲**: 基本波 76.5 MHz（FM）〜 1,090 MHz（Mode S）、高調波混合で 2,402 / 2,426 MHz（BLE 広告）→ [測定条件](docs/hardware-limits.md#5-rf-フロントエンド周波数範囲ゲインif-特性)
-
-> [!NOTE]
-> 純正ファームウェアやビルド済みバイナリは同梱していません。実行時に `/lib/firmware/isdbt_rio.inp`（`SMS-ISDBT 07.03.09 RIO`）へ RAM パッチ（`ISDB-IQ25`）をメモリ上で合成してロードします。
+- 生 I/Q の記録、`rtl_tcp` / SoapySDR 配信、Web スペクトラム表示、音声復調、実波スキャンに対応します。
+- CATV の ISDB-C（64-QAM / TSMF）を MPEG-2 TS に復調できます。ADS-B 受信には SoapySDR 経由で `dump1090-fa` を使えます。
+- `raw20` は中心周波数の前後 10 MHz を一度に取り込みます。最大 LPF 設定で実測した −3 dB 全幅は **10.98 MHz** です。[帯域端の測定条件](docs/hardware-limits.md#raw20-の瞬時帯域と周波数応答)
 
 ## 対応ハードウェア
 
@@ -18,7 +16,7 @@ PLEX **PX-S1UD**（Siano SMS2270 RIO）を広帯域 SDR（**32.05–1,255.5 MHz*
 ## インストール
 
 - **必須**: Meson 1.3+、Ninja、C11 コンパイラ、Python 3.10+
-- **USB 受信**: `pkg-config`、`libusb-1.0`、`/lib/firmware/isdbt_rio.inp`
+- **USB 受信**には `pkg-config`、`libusb-1.0`、別途用意した純正ファームウェア `/lib/firmware/isdbt_rio.inp`（`SMS-ISDBT 07.03.09 RIO`）を使います。受信サーバーは起動時に RAM 用オーバーレイを合成してロードします。
 - **SoapySDR（任意）**: C++17 コンパイラ、SoapySDR 0.8+
 - **Web 表示・変換・スキャン（任意）**: NumPy（`meson test` 時は SciPy も必要）
 
@@ -61,9 +59,11 @@ pxs1ud-rtl-tcp \
 
 ### 生 I/Q の記録・配信（`pxs1ud-iq`）
 
+USB デバイスを直接使うコマンドです。受信サーバーが動いている場合は、記録前に停止し、終了後に再開します。
+
 ```sh
 pxs1ud-iq load                                                  # パッチをロード
-pxs1ud-iq capture 435000000 iq_out --profile raw16 --seconds 5  # I/Q 保存（capture.json 付）
+pxs1ud-iq capture 482142857 iq_out --profile raw20 --lpf 7 --seconds 5
 pxs1ud-iq decode iq_out iq_out.npz                              # complex64 NPZ へ変換
 pxs1ud-iq stream 435000000 --profile raw12 > stream.iq          # 標準出力へ連続配信
 pxs1ud-iq harmonic 1503400000 iq1503-h3 --order 3 --seconds 2   # 奇数次高調波（VHF/UHF LO）を SigMF 保存
@@ -90,12 +90,12 @@ pxs1ud-scan 118M 137M --entropy --dwell 3.0   # 時間エントロピーで微�
 
 ### SDR アプリ（SDR++ / GQRX / SoapySDR）
 
-- **`rtl_tcp` 接続**: ホスト `127.0.0.1`・ポート `1234`（8 bit 符号なし I/Q、`1–19.47 Msps` 対応）
-- **SoapySDR 接続**（12 bit `full12` / `full2p4` 対応）:
+- **`rtl_tcp`** は `127.0.0.1:1234` に接続します。サンプルレートを `20000000` Hz に設定すると、`raw20` の符号なし 8 bit I/Q を受信できます。
+- **SoapySDR** は `driver=pxs1ud` を指定します。20 Msps には `profile=raw20`、12 bit 取得には `profile=full12` などを選べます。
 
 ```sh
 SoapySDRUtil --find="driver=pxs1ud"
-SoapySDRUtil --probe="driver=pxs1ud,endpoint=localhost:1235,profile=full12"
+SoapySDRUtil --probe="driver=pxs1ud,endpoint=localhost:1235,profile=raw20"
 ```
 
 <sub>独自 prefix へインストールした場合はモジュールディレクトリを `SOAPY_SDR_PLUGIN_PATH` に追加してください。90 MHz 倍数付近（例: `91.8 MHz`）は `profile=raw14` を推奨します。</sub>
@@ -108,7 +108,7 @@ pxs1ud-isdbc --endpoint auto --channel 435:0x1234 --b25 --seconds 10 --stats > o
 
 - `--channel <MHz|Hz|Cnn>[:<tsid>]`: 周波数と TSMF TSID を指定
 - `--b25`: B-CAS カード（`pcscd` + `libaribb25.so.0`）でプロセス内復号
-- `--profile`: `raw12`（既定） / `raw14` / `raw16` / `raw19` / `full12`
+- `--profile` の既定は `raw12` です。[選択できる ISDB-C 入力プロファイル](docs/reference.md#pxs1ud-isdbc)
 
 <sub>ゲイン（`--lna` / `--mixer` / `--pga`）・アナログ LPF（`--lpf`）・全プロファイル・SoapySDR スケール・ネイティブ JSON プロトコルは [docs/reference.md](docs/reference.md) を参照してください。</sub>
 
