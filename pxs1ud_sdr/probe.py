@@ -191,18 +191,22 @@ def check_clock(request, minimum=900000):
         return before, int.from_bytes(body[4:], "little"), time.monotonic()
 
     sample()  # Drain first-query latency before establishing the timing reference.
-    a, first, b = sample()
+    references = [sample()]
     lower, upper = 0.0, float("inf")
     for delay in (0.5, 2.0):
         time.sleep(delay)
         c, last, d = sample()
-        ticks = (first - last) & 0xffffffff
-        lower = max(lower, ticks / (d - a))
-        upper = min(upper, ticks / (c - b))
+        # A delayed initial USB reply can leave its interval too wide even
+        # after two seconds. Each pair of measurements bounds the same clock.
+        for a, first, b in references:
+            ticks = (first - last) & 0xffffffff
+            lower = max(lower, ticks / (d - a))
+            upper = min(upper, ticks / (c - b))
         if minimum <= lower <= upper <= 1100000:
             return lower, upper
         if lower > upper or upper < minimum or lower > 1100000:
             break
+        references.append((c, last, d))
     raise ClockError(f"RIO timer could not be qualified: {lower:.0f}..{upper:.0f} Hz")
 
 

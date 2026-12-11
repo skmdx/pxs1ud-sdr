@@ -54,7 +54,7 @@ def verify_source_tree():
         iq.assembler_profiles(),
     )
     assert built == assembled and len(built) == 7026
-    assert iq.sha256(built).hexdigest() == "03cfa40c9c39f3687adb9cf6a221f05304b80b7573b58f5952f98af0d9ae45b3"
+    assert iq.sha256(built).hexdigest() == "47da94fb302399f6a011007b438a6424019c28f9918fcf660cdc3c460016e386"
     assert data_path("web", "index.html").is_file() and data_path("web", "analyzer.js").is_file()
 
 
@@ -134,7 +134,8 @@ def verify_usb_spool(library):
                     s.spool_head = 64 * 1024 * 1024 - 16  # exercise circular writes and reads
                 size = lib.usb_forward(handle, plan, *args)
                 if s.frames > 1 and not s.stopping:
-                    assert 0 < s.record_rem < len(sink.header(36240)) + 36240
+                    payload_bytes = p.frame_banks(0) * p.bank_bytes
+                    assert 0 < s.record_rem < len(sink.header(payload_bytes)) + payload_bytes
                     assert s.spool_used > s.record_rem
                     backpressured = True
                 if s.stopping:
@@ -166,6 +167,7 @@ def verify_usb_spool(library):
 def host(work, isdbc_exe):
     verify_source_tree()
     verify_archives(work)
+    verify_delayed_timer_reply()
     verify_host_retune()
     verify_harmonic_capture(work)
     basis = np.left_shift(np.uint64(1), np.arange(64, dtype=np.uint64))
@@ -219,7 +221,7 @@ def host(work, isdbc_exe):
     hz, token = 778000000, 7
     for name, wire, counts in (
             ("fir4", 0, [4,4,1]), ("raw12", 1, [80,80,80,2]), ("raw14", 1, [104,104,5]),
-            ("raw16", 1, [104,104,5]), ("raw19", 1, [151,151,5]), ("full12", 2, [32,32,3]),
+            ("raw16", 1, [104,104,5]), ("raw19", 1, [228,228,5]), ("full12", 2, [32,32,3]),
             ("full2p4", 2, [32,32,3]), ("full1p05", 2, [32,32,3])):
         p = iq.PROFILES[name]
         banks = sum(counts)
@@ -371,6 +373,22 @@ def host(work, isdbc_exe):
     verify_demodulator()
     verify_qam(work, isdbc_exe)
     print("host: I/Q formats, frame validation, warm reload and synthetic QAM to TS passed")
+
+
+def verify_delayed_timer_reply():
+    from unittest.mock import patch
+
+    # The first reference spends 125 ms in USB. Only the interval between
+    # the two subsequent replies can establish the 990 kHz minimum.
+    times = [0, .001, 1, 1.125, 1.625, 1.626, 3.626, 3.627]
+    ticks = iter((4000000, 3000000, 2500000, 499000))
+    def request(kind, body):
+        assert kind == 503 and body == probe.pack(probe.CLOCK, 0)
+        return probe.pack(probe.CLOCK, next(ticks))
+
+    with patch.object(probe.time, "monotonic", side_effect=times), patch.object(probe.time, "sleep"):
+        lower, upper = probe.check_clock(request, 990000)
+    assert 990000 <= lower <= 1000000 <= upper <= 1100000
 
 
 def verify_host_retune():
@@ -2953,7 +2971,7 @@ def firmware(language, image, syms):
 
         def open_slot():
             nonlocal boundary_held
-            if m.word(PACKET + syms["packed_count"]) == 2 * frame_banks:
+            if m.word(PACKET + syms["packed_count"]) == frame_banks:
                 assert pending and m.reg("r25") == 0 and m.reg("r22") >= 5 * size
                 assert m.locked and m.word(state + syms["hold_banks"])
                 boundary_held = True
@@ -2991,7 +3009,7 @@ def firmware(language, image, syms):
                 produce_ahead(11)
                 m.word(timer, (m.word(timer) - 11 * period) & 0xffffffff)
                 backlog_pending += 11
-            if fault == "queued_slot" and seen >= 3 * frame_banks + 8 and not slot_sequence:
+            if fault == "queued_slot" and seen >= len(p.slots) * frame_banks + 8 and not slot_sequence:
                 return
             if fault in ("queued_slot", "irq_boundary") and seen >= banks:
                 return
@@ -3018,13 +3036,8 @@ def firmware(language, image, syms):
                 backlog_pending = 3
                 m.word(DMA+0x24,base+(seen%p.ring_banks)*size)
                 tick = 3 * period
-            if fault == "irq_boundary" and seen == 2 * frame_banks - 1:
-                produce_ahead(8)
-                backlog_pending = 8
-                tick = 8 * period
             if fault == "queued_slot" and seen == frame_banks:
-                # Sustain nine unread banks through three completed frames.
-                # At the third boundary allow the consumer to reach eight.
+                # Sustain nine unread banks until every TX slot is queued.
                 produce_ahead(9)
                 tick = 9 * period
             if fault=="back":
@@ -3036,6 +3049,16 @@ def firmware(language, image, syms):
             if not deferred_submit:
                 assert not slot_sequence, "submit_frame did not defer try_kick_hif under backlog"
                 deferred_submit = True
+
+        def boundary_submit():
+            nonlocal backlog_pending
+            if seen == frame_banks:
+                # The first descriptor is in HIF. Its submission consumes eight
+                # bank periods just before the second (free) slot is opened.
+                assert pending
+                produce_ahead(8)
+                backlog_pending = 8
+                m.word(timer, (m.word(timer) - 8 * period) & 0xffffffff)
 
         def scatter(ptr):
             nonlocal sent
@@ -3068,8 +3091,8 @@ def firmware(language, image, syms):
             nonlocal queued_wait
             assert not m.locked
             if fault == "queued_slot" and not queued_wait:
-                assert [m.word(desc + i*32 + 28) for i in range(3)] == [2,2,2]
-                assert not pending and m.reg("r23") == 3
+                assert all(m.word(desc + i*32 + 28) == 2 for i in range(len(p.slots)))
+                assert not pending and m.reg("r23") == len(p.slots)
                 assert 3 * size < m.reg("r22") <= 8 * size
                 queued_wait = True
             m.word(timer,(m.word(timer)-4)&0xffffffff)
@@ -3116,6 +3139,7 @@ def firmware(language, image, syms):
             m.hooks[syms["submit_after_kick"]] = on_submit_after_kick
         if fault == "irq_boundary":
             m.hooks[syms["slot_ready"]] = open_slot
+            m.hooks[syms["submit_after_kick"]] = boundary_submit
         denied = fault in ("old_tx", "diagnostic", "locked")
         if p.pll2_word:
             m.hooks[0x10d0] = pll_set
@@ -3255,10 +3279,13 @@ def firmware(language, image, syms):
                         ("raw16",106),("raw19",153),("full12",98)):
         assert burst(name,banks)==(0,0)
     assert burst("raw19", 1)== (0,0)
-    assert burst("raw19", 2 * 151 + 32, "irq_boundary") == (0,0)
-    assert burst("raw19", 3 * 151 + 17, "queued_slot") == (0,0)
+    raw19 = iq.PROFILES["raw19"]
+    frame = raw19.frame_banks(0)
+    capacity = len(raw19.slots) * frame
+    assert burst("raw19", frame + 32, "irq_boundary") == (0,0)
+    assert burst("raw19", capacity + 17, "queued_slot") == (0,0)
     for fault, result in (("queue",(5,0)), ("late_slot",(0,0))):
-        assert burst("raw19", 3 * 151 + 2,fault)==result
+        assert burst("raw19", capacity + 2,fault)==result
     for fault,expected_status in (("old_tx",(3,0)),("diagnostic",(3,0)),("stall",(1,1)),
                                  ("lap",(2,2)),("align",(2,3)),("back",(2,5))):
         for name in ("raw14","full12"):

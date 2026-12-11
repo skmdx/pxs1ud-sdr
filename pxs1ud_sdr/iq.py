@@ -143,7 +143,8 @@ PROFILES = {
     "raw14": Profile(2, 11, 222000000, 156, 13, DCCM, RAW_SLOTS, 1),
     "full12": Profile(3, 8, 180000000, 340, 6, DCCM, RAW_SLOTS, 1, 3),
     "raw16": Profile(4, 12, 244000000, 156, 13, DCCM, RAW_SLOTS, 1),
-    "raw19": Profile(5, 12, 292000000, 120, 17, DCCM, (71 * 512,) * 3, 1,
+    # Larger HIF frames reduce the completion interrupt rate on the 17-bank DMA ring.
+    "raw19": Profile(5, 12, 292000000, 120, 17, DCCM, (107 * 512,) * 2, 1,
                      timer_floor=990000, slot_base=BACKUP),
     "full2p4": Profile(6, 8, 36000000, 340, 6, DCCM, RAW_SLOTS, 1, 3, pll2_word=0x20304802),
     "full1p05": Profile(7, 8, 15750000, 340, 6, DCCM, RAW_SLOTS, 1, 3, pll2_word=0x20603f02),
