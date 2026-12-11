@@ -53,9 +53,114 @@ def verify_source_tree():
         (ROOT / "overlay/isdbt_iq.ld").read_text(),
         iq.assembler_profiles(),
     )
-    assert built == assembled and len(built) == 7054
-    assert iq.sha256(built).hexdigest() == "386d5e64d0a0bdbe973e3446bb8a29b0c885ec6eeaad40f981976d5ea20035b2"
+    assert built == assembled and len(built) == 7026
+    assert iq.sha256(built).hexdigest() == "03cfa40c9c39f3687adb9cf6a221f05304b80b7573b58f5952f98af0d9ae45b3"
     assert data_path("web", "index.html").is_file() and data_path("web", "analyzer.js").is_file()
+
+
+def verify_usb_spool(library):
+    import socket
+    import threading
+    from types import SimpleNamespace
+
+    lib = ctypes.CDLL(str(library))
+    ptr = ctypes.c_void_p
+    plan_ptr = ctypes.POINTER(probe.ForwardPlan)
+    lib.fixture_start.restype = ptr
+    lib.fixture_complete.argtypes = [ptr, ptr, ctypes.c_int]
+    lib.fixture_posted.argtypes = lib.fixture_finish.argtypes = [ptr]
+    lib.usb_forward.argtypes = [ptr, plan_ptr, ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ptr, ctypes.c_int]
+    lib.usb_flush.argtypes = lib.usb_forward.argtypes[:4]
+    receiver = lib.fixture_start()
+    assert receiver
+    p = iq.PROFILES["raw19"]
+    counts = [p.frame_banks(0)] * 28 + [3]
+    banks = sum(counts)
+    hz = 778000000
+
+    tx, rx = socket.socketpair()
+    try:
+        tx.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        tx.setblocking(False)
+        rx.setblocking(False)
+        for token, interrupt in enumerate((True, False), 1):
+            observed = bytearray()
+            expected = bytearray()
+            terminal = wire.line(dict(event="terminal", id=token))
+            sink = SimpleNamespace(fd=tx.fileno(), lock=threading.Lock(),
+                                   header=lambda n: wire.line(dict(event="data", id=token, n=n)),
+                                   abort=lambda: tx.shutdown(socket.SHUT_WR))
+            meta = dict(id=token, profile="raw19", banks=banks, hz=hz, received=0,
+                        rate_num=p.rate.numerator, rate_den=p.rate.denominator)
+
+            def complete(packet):
+                assert lib.fixture_complete(receiver, packet, len(packet)) == 0
+
+            def start(kind, command):
+                assert kind == 503
+                stats = probe.TERMINAL.pack(0, 0, banks, banks, len(counts), len(counts),
+                                            round(banks*p.words*1000000/p.adc_rate), 1, 0, 0, 0,
+                                            p.ring_base, banks, p.sysclk, 146)
+                body = command[:-len(stats)] + stats
+                control = probe.HEADER.pack(504, 11, 0, 8 + len(body), 0) + body
+                seq = 1
+                for i, count in enumerate(counts):
+                    payload = bytes([i + token]) * (count * p.bank_bytes)
+                    body = probe.DATA.pack(probe.BLOCK, token, seq, count, hz, p.number | p.wire_format << 8) + payload
+                    if not interrupt and i == len(counts) - 1:
+                        complete(control)  # the terminal can overtake the last URB
+                    complete(probe.HEADER.pack(693, 11, 1, len(body)+8, 5) + bytes(504) + body)
+                    seq += count
+                    if not interrupt or i == 0:
+                        expected.extend(sink.header(len(payload)) + payload)
+                if interrupt:
+                    complete(control)
+
+            def receive_available():
+                while True:
+                    try:
+                        chunk = rx.recv(65536)
+                    except BlockingIOError:
+                        return
+                    assert chunk
+                    observed.extend(chunk)
+
+            backpressured = flushed = False
+            def forward(handle, plan, *args):
+                nonlocal backpressured
+                s = ctypes.cast(plan, plan_ptr).contents
+                if not s.frames:
+                    assert not (s.spool_used or s.record_rem or s.spool_head)
+                    s.spool_head = 64 * 1024 * 1024 - 16  # exercise circular writes and reads
+                size = lib.usb_forward(handle, plan, *args)
+                if s.frames > 1 and not s.stopping:
+                    assert 0 < s.record_rem < len(sink.header(36240)) + 36240
+                    assert s.spool_used > s.record_rem
+                    backpressured = True
+                if s.stopping:
+                    assert s.spool_used == s.record_rem > 0
+                return size
+
+            def flush(handle, plan, *args):
+                nonlocal flushed
+                assert lib.fixture_posted(receiver) == read.queue_depth
+                flushed = True
+                size = lib.usb_flush(handle, plan, *args)
+                receive_available()  # withhold the reader until all URBs have been rearmed
+                return size
+
+            read = probe.UsbReader(SimpleNamespace(usb_queue_depth=lib.usb_queue_depth,
+                                                   usb_forward=forward, usb_flush=flush), receiver)
+            probe.collect(start, read, None, meta, stop=lambda: interrupt and backpressured, socket_output=sink)
+            assert backpressured and flushed and meta["received"] == banks
+            assert meta["seen_after_terminal"] == int(not interrupt)
+            tx.sendall(terminal)
+            receive_available()
+            assert observed == expected + terminal
+    finally:
+        lib.fixture_finish(receiver)
+        tx.close()
+        rx.close()
 
 
 def host(work, isdbc_exe):
@@ -71,6 +176,12 @@ def host(work, isdbc_exe):
     lanes = np.column_stack((inputs >> 4, inputs >> 20)).astype("u1")
     assert wire_words.tobytes() == rotated_pairs(lanes)
     assert iq.unpack_iq(wire_words.tobytes(), iq.SIGNED_ROTATED) == lanes.tobytes()
+    tail_lanes = lanes[-32:]
+    for size in range(4, 68, 4):
+        expected = tail_lanes[:size//2]
+        paired = expected.reshape(-1,4)[:,[0,2,1,3]] ^ 128
+        assert iq.unpack_iq(paired.tobytes(), iq.OFFSET_PAIRED) == expected.tobytes()
+        assert iq.unpack_iq(rotated_pairs(expected), iq.SIGNED_ROTATED) == expected.tobytes()
     basis32 = np.zeros((128,4), dtype="<u4")
     n = np.arange(128)
     basis32[n,n//32] = np.uint32(1) << (n%32).astype("u4")
@@ -108,7 +219,7 @@ def host(work, isdbc_exe):
     hz, token = 778000000, 7
     for name, wire, counts in (
             ("fir4", 0, [4,4,1]), ("raw12", 1, [80,80,80,2]), ("raw14", 1, [104,104,5]),
-            ("raw16", 1, [104,104,5]), ("raw19", 1, [147,147,5]), ("full12", 2, [32,32,3]),
+            ("raw16", 1, [104,104,5]), ("raw19", 1, [151,151,5]), ("full12", 2, [32,32,3]),
             ("full2p4", 2, [32,32,3]), ("full1p05", 2, [32,32,3])):
         p = iq.PROFILES[name]
         banks = sum(counts)
@@ -160,7 +271,12 @@ def host(work, isdbc_exe):
         assert collect([*packets, terminal()], canonical=True)[1] == canonical
         with TemporaryDirectory(dir=work) as temp:
             directory = Path(temp)
-            (directory/p.filename).write_bytes(data)
+            for filename, fmt, expected_data in ((p.filename, None, data), ("stream", wire, canonical)):
+                with (directory.joinpath(filename).open("wb") as sink,
+                      probe.FrameWriter(sink, max(p.slot_sizes), len(packets), fmt) as writer):
+                    for packet in packets:
+                        writer.write(packet[-1][probe.DATA.size:])
+                assert (directory / filename).read_bytes() == expected_data
             (directory/"capture.json").write_text(json.dumps(dict(m,status="ok",version=iq.VERSION.decode(),effective_sysclk_hz=p.sysclk)))
             iq.decode(directory,directory/"decoded.npz")
             with np.load(directory/"decoded.npz") as rec:
@@ -258,7 +374,7 @@ def host(work, isdbc_exe):
 
 
 def verify_host_retune():
-    assert iq.VERSION == b"ISDB-IQ24"
+    assert iq.VERSION == b"ISDB-IQ25"
     p = iq.PROFILES["full2p4"]
     assert p.number == 6 and p.bit_depth == 12 and p.wire_format == iq.XOR24_12BIT
     def shifted_clock(kind, body):
@@ -417,6 +533,8 @@ def verify_archives(work):
                         received=1, overrun=0, wire_format=fmt,
                         effective_sysclk_hz=clock, rate_num=rate.numerator, rate_den=rate.denominator)
             manifest = directory/"capture.json"
+            manifest.write_text(json.dumps(dict(meta, version="ISDB-IQ24")))
+            assert iq.recording_metadata(directory)["profile"] == name
             if name != "full1p05":
                 manifest.write_text(json.dumps(dict(meta, version="ISDB-IQ23")))
                 assert iq.recording_metadata(directory)["profile"] == name
@@ -694,28 +812,34 @@ def verify_rtl_protocol():
     assert bytes(fake.sent) == b"\x01\x02\x03\x04\x10\x20\x30\x40" and len(fake.sent) % 2 == 0
     assert (tx.sent_frames, tx.dropped_frames, tx.sent_bytes) == (1, 2, len(fake.sent))
     # A TCP peer with a closed receive window must leave only a bounded Send-Q.
-    with socket.create_server(("127.0.0.1", 0)) as listener, socket.socket() as peer:
-        peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
-        peer.connect(listener.getsockname())
-        frame = bytes(21760)  # One full2p4 frame in cu8
-        def flood(settings, client, stop, sender):
-            for _ in range(512):
-                sender.send_frame(lambda: frame)
-            peer.shutdown(socket.SHUT_WR)
-            stop.wait(1)
+    for rate, requested_buffer in ((1_050_000, 128 * 1024), (19_466_667, 1_946_666)):
+        with socket.create_server(("127.0.0.1", 0)) as listener, socket.socket() as peer:
+            peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+            peer.connect(listener.getsockname())
+            profile = iq.PROFILES[wire.RATES[rate][0]]
+            frame = bytes(2 * profile.bank_samples * profile.frame_banks(0))
+            def flood(settings, client, stop, sender):
+                for _ in range(512):
+                    sender.send_frame(lambda: frame)
+                peer.shutdown(socket.SHUT_WR)
+                stop.wait(1)
 
-        with (listener.accept()[0] as sock, patch.object(rtl, "receive", flood),
-              patch.object(rtl.LOG, "warning") as warning):
-            peer.sendall(rtl.COMMAND.pack(1, 399_100_000))
-            rtl.session(sock, threading.Event(), flood)
-            queued, = struct.unpack("i", fcntl.ioctl(sock, termios.TIOCOUTQ, bytes(4)))
-            assert 0 < queued <= 288 * 1024, queued
-            warning.assert_called_once()
-            _, sent, dropped, written = warning.call_args.args
-            assert 0 < sent < 512 and sent + dropped == 512
-            assert sent * len(frame) <= written < (sent + 1) * len(frame)
-        assert peer.recv(len(rtl.HEADER), socket.MSG_WAITALL) == rtl.HEADER
-        assert sum(map(len, iter(lambda: peer.recv(65536), b""))) == written
+            with (listener.accept()[0] as sock, patch.object(rtl, "receive", flood),
+                  patch.object(rtl.LOG, "warning") as warning):
+                peer.sendall(rtl.COMMAND.pack(2, rate))
+                rtl.session(sock, threading.Event(), flood)
+                queued, = struct.unpack("i", fcntl.ioctl(sock, termios.TIOCOUTQ, bytes(4)))
+                with socket.socket() as reference:
+                    reference.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, requested_buffer)
+                    capacity = reference.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+                assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF) == capacity
+                assert 0 < queued <= capacity + len(frame), queued
+                warning.assert_called_once()
+                _, sent, dropped, written = warning.call_args.args
+                assert 0 < sent < 512 and sent + dropped == 512
+                assert sent * len(frame) <= written < (sent + 1) * len(frame)
+            assert peer.recv(len(rtl.HEADER), socket.MSG_WAITALL) == rtl.HEADER
+            assert sum(map(len, iter(lambda: peer.recv(65536), b""))) == written
     print("rtl_tcp protocol, retune, exclusion and backpressure alignment passed")
 
 
@@ -2190,8 +2314,7 @@ def disassemble(fd, image, symbols):
 
 
 LOOPS = (("pack_full_range", "full_range_last"),
-         ("pack_xor24","xor24_last"), ("fir_loop", "fir_end"), ("copy_loop","copy_end"),
-         ("check_loan_loop","checked_loan"), ("restore_loan_loop","restored_loan"))
+         ("pack_xor24","xor24_last"), ("fir_loop", "fir_end"), ("copy_loop","copy_end"))
 
 
 class Rio:
@@ -2224,7 +2347,7 @@ class Rio:
                 raise illegal("write to excluded address range")
             if self.capture_writes is not None and (0x800000 <= a <= 0x90001c or 0xe50000 <= a < 0xf80000):
                 self.capture_writes.append(a)
-            if length and a < 0x5a000 and a + length > iq.BASE:
+            if length and a < iq.LOAN_BACKUP and a + length > iq.BASE:
                 raise illegal(f"write to RIO application at {a:#x}")
             if a == DMA + 0x44 and length == 4:
                 self.word(DMA + 0x3c, self.word(DMA + 0x3c) & ~int.from_bytes(bytes(value), "little"))
@@ -2669,8 +2792,7 @@ def firmware(language, image, syms):
     def burst(name, banks, fault="", pga=0, lna=0, mixer=0, lpf=0, stock_update=False, preapplied_narrow=False,
               original_pll2=0x200c5a02):
         p = iq.PROFILES[name]
-        loan = b"keep" * 2048 if name == "raw19" and fault != "nonuniform" else original
-        m.write(iq.DCCM, loan)
+        m.write(iq.DCCM, original)
         prefix = pack(probe.STREAM,27,p.number,banks,hz,pga | lna << 8 | mixer << 16 | lpf << 24)
         original_rf04 = 0x9700b62c
         m.word(0xf6cddc, 5)
@@ -2821,6 +2943,20 @@ def firmware(language, image, syms):
 
         backlog_pending = 0
         deferred_submit = False
+        boundary_held = queued_wait = False
+        frame_banks = p.frame_banks(0)
+
+        def produce_ahead(count):
+            for _ in range(count):
+                produce_bank()
+            m.word(DMA+0x24, base+(seen%p.ring_banks)*size)
+
+        def open_slot():
+            nonlocal boundary_held
+            if m.word(PACKET + syms["packed_count"]) == 2 * frame_banks:
+                assert pending and m.reg("r25") == 0 and m.reg("r22") >= 5 * size
+                assert m.locked and m.word(state + syms["hold_banks"])
+                boundary_held = True
 
         def advance():
             nonlocal backlog_pending, updated, during_gain, during_rf40, during_rf04
@@ -2847,6 +2983,18 @@ def firmware(language, image, syms):
             if fault=="stall":
                 m.word(DMA+0x24,base)
                 return
+            if fault == "irq_boundary" and boundary_held and pending and not m.locked:
+                # The deferred completion consumes eleven bank periods.
+                ptr = next(iter(pending))
+                m.callback(tx_done, ptr)
+                pending.pop(ptr)
+                produce_ahead(11)
+                m.word(timer, (m.word(timer) - 11 * period) & 0xffffffff)
+                backlog_pending += 11
+            if fault == "queued_slot" and seen >= 3 * frame_banks + 8 and not slot_sequence:
+                return
+            if fault in ("queued_slot", "irq_boundary") and seen >= banks:
+                return
             if backlog_pending:
                 backlog_pending -= 1
                 return
@@ -2870,6 +3018,15 @@ def firmware(language, image, syms):
                 backlog_pending = 3
                 m.word(DMA+0x24,base+(seen%p.ring_banks)*size)
                 tick = 3 * period
+            if fault == "irq_boundary" and seen == 2 * frame_banks - 1:
+                produce_ahead(8)
+                backlog_pending = 8
+                tick = 8 * period
+            if fault == "queued_slot" and seen == frame_banks:
+                # Sustain nine unread banks through three completed frames.
+                # At the third boundary allow the consumer to reach eight.
+                produce_ahead(9)
+                tick = 9 * period
             if fault=="back":
                 m.word(DMA+0x24,base)
             m.word(timer,(m.word(timer)-tick)&0xffffffff)
@@ -2897,6 +3054,10 @@ def firmware(language, image, syms):
             sent += count
             slot_sequence.append(count)
             pending[ptr] = (addr,body)
+            if fault == "queued_slot":
+                assert queued_wait
+            if fault == "irq_boundary" and len(slot_sequence) == 1:
+                return
             if fault=="pre":
                 m.word(DMA+0x24,base+(seen%p.ring_banks)*size)
                 m.word(timer,(m.word(timer)-near_lap)&0xffffffff)
@@ -2904,7 +3065,13 @@ def firmware(language, image, syms):
                 m.callback(tx_done,ptr)
                 pending.pop(ptr)
         def wait_for_slot():
+            nonlocal queued_wait
             assert not m.locked
+            if fault == "queued_slot" and not queued_wait:
+                assert [m.word(desc + i*32 + 28) for i in range(3)] == [2,2,2]
+                assert not pending and m.reg("r23") == 3
+                assert 3 * size < m.reg("r22") <= 8 * size
+                queued_wait = True
             m.word(timer,(m.word(timer)-4)&0xffffffff)
             if fault == "late_slot":
                 ptr = next(iter(pending))
@@ -2947,6 +3114,8 @@ def firmware(language, image, syms):
             m.hooks[syms["poll"]] = lambda: m.word(timer,(m.word(timer)-3)&0xffffffff)
         if fault=="submit_backlog":
             m.hooks[syms["submit_after_kick"]] = on_submit_after_kick
+        if fault == "irq_boundary":
+            m.hooks[syms["slot_ready"]] = open_slot
         denied = fault in ("old_tx", "diagnostic", "locked")
         if p.pll2_word:
             m.hooks[0x10d0] = pll_set
@@ -2969,7 +3138,11 @@ def firmware(language, image, syms):
         check_restored()
         code,stage,packed,submitted,frames,done,ticks,first,low,high,total,cursor,prod,clk,multiplier = probe.TERMINAL.unpack(reply[len(prefix):])
         assert submitted==sent and frames==len(slot_sequence) and done==frames-len(pending)
-        assert m.read(iq.DCCM-4,8200)==b"left"+loan+b"rght"
+        assert m.read(iq.DCCM-4,8200)==b"left"+original+b"rght"
+        if fault == "irq_boundary":
+            assert boundary_held
+        if fault == "queued_slot":
+            assert queued_wait
         if code==0 and p.selector!=8:
             assert frontend==[(p.selector,1),(8,11)] and m.word(0x8400e0)==11
         assert all(m.word(reg)==value for reg,value in saved.items())
@@ -3079,11 +3252,13 @@ def firmware(language, image, syms):
         assert not m.capture_writes
         m.capture_writes = None
     for name, banks in (("fir4",5),("raw12",241),("raw14",106),
-                        ("raw16",106),("raw19",149),("full12",98)):
+                        ("raw16",106),("raw19",153),("full12",98)):
         assert burst(name,banks)==(0,0)
-    assert burst("raw19", 1,"nonuniform")== (4,10)
+    assert burst("raw19", 1)== (0,0)
+    assert burst("raw19", 2 * 151 + 32, "irq_boundary") == (0,0)
+    assert burst("raw19", 3 * 151 + 17, "queued_slot") == (0,0)
     for fault, result in (("queue",(5,0)), ("late_slot",(0,0))):
-        assert burst("raw19", 443,fault)==result
+        assert burst("raw19", 3 * 151 + 2,fault)==result
     for fault,expected_status in (("old_tx",(3,0)),("diagnostic",(3,0)),("stall",(1,1)),
                                  ("lap",(2,2)),("align",(2,3)),("back",(2,5))):
         for name in ("raw14","full12"):
@@ -3161,11 +3336,14 @@ def main():
     parser.add_argument("--processor", type=Path)
     parser.add_argument("--work", type=Path, help="existing parent directory for temporary disassembly")
     parser.add_argument("--isdbc", type=Path, help="built pxs1ud-isdbc executable")
+    parser.add_argument("--usb-fixture", type=Path, help="local USB completion fixture")
     parser.add_argument("--tool-prefix", default="arc-linux-gnu-")
     args = parser.parse_args()
     if args.suite != "host" and args.stock is None:
         parser.error("--stock is required for firmware verification")
     if args.suite != "firmware":
+        if args.usb_fixture:
+            verify_usb_spool(args.usb_fixture.resolve())
         host(args.work or Path.cwd(), args.isdbc.resolve() if args.isdbc else None)
     if args.suite == "host":
         return

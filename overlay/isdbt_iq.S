@@ -37,7 +37,6 @@
     .equ saved_gain,96
     .equ hold_banks,100
     .equ saved_irq,104
-    .equ loan_word,108
     .equ gain_mask,112
     .equ rf40_mask,116
     .equ saved_rf40,120
@@ -446,31 +445,8 @@ claim:
     ld r18,[r16,8]
     cmp r18,dccm
     bne configure
-    cmp r16,profiles+64*profile_raw19
-    bne save_full_loan
-    /* raw19 uses the backup SRAM for TX. A single word must reproduce
-       the entire borrowed diagnostic buffer before changing any hardware. */
     mov r0,dccm
-    ld.di r1,[r0]
-    mov r4,0
-    mov lp_count,2048
-check_loan_loop:
-    lp checked_loan
-    ld.ab.di r2,[r0,4]
-    xor r2,r2,r1
-    or r4,r4,r2
-checked_loan:
-    breq r4,0,save_uniform_loan
-    mov r19,4
-    mov r0,10
-    st r0,[r14,stage]
-    b release_owner
-save_uniform_loan:
-    st r1,[r13,loan_word]
-    b configure
-save_full_loan:
-    mov r0,dccm
-    mov r1,backup
+    mov r1,loan_backup
     bl copy_pages
 configure:
     ld r0,[r14,16]
@@ -699,32 +675,34 @@ init_slots:
 next_bank:
     cmp r16,profiles+64*profile_raw19
     bne service_bank
-    /* At six unread banks, give the producer at most five packed banks
-       without USB interrupts. Release before polling or opening a TX slot. */
+    /* Opening a free TX slot consumes no input headroom. Keep a bounded
+       hold across the frame boundary until the backlog subsides. */
     ld r0,[r13,hold_banks]
     breq r0,0,can_hold_irqs
     sub.f r0,r0,1
     bz end_hold
-    cmp r22,r17
-    blo end_hold
-    breq r25,0,end_hold
+    asl r1,r17,1
+    cmp r1,r22
+    bhs end_hold
     st r0,[r13,hold_banks]
     b service_bank
 end_hold:
     bl end_irq_hold
     b service_bank
 can_hold_irqs:
-    breq r25,0,service_bank
-    cmp r22,24*profile_raw19_words
+    cmp r22,20*profile_raw19_words
     blo service_bank
     bl irq_lock
     st r0,[r13,saved_irq]
-    mov r0,5
+    mov r0,6
     st r0,[r13,hold_banks]
 service_bank:
     mov r10,32768
     cmp r22,r17
     bhs bank_ready
+    ld r0,[r13,hold_banks]
+    breq r0,0,poll
+    bl end_irq_hold
 poll:
     bl observe
     cmp r22,r17
@@ -765,10 +743,14 @@ have_first_ready:
     bne queue_full
     /* A completion can release this slot within the remaining input
        headroom. Bound the wait even if DMA makes no further progress. */
-    mov r10,r24
+    ld r0,[r13,hold_banks]
+    breq r0,0,start_slot_wait
+    bl end_irq_hold
+start_slot_wait:
+    mov r20,r24              /* callee-saved across msg_submit */
 wait_raw19_slot:
     bl observe
-    sub r0,r10,r24
+    sub r0,r20,r24
     ld r1,[r16,24]
     cmp r0,r1
     bhs queue_full
@@ -778,7 +760,12 @@ wait_raw19_slot:
     asl r0,r2,5
     add r3,r0,descs
     ld r0,[r3,28]
-    brne r0,0,wait_raw19_slot
+    breq r0,0,slot_ready
+    breq r23,0,wait_raw19_slot
+    cmp r22,32*profile_raw19_words
+    bhi wait_raw19_slot
+    bl try_kick_hif
+    b wait_raw19_slot
 slot_ready:
     st r3,[r13,76]
     add2 r1,r16,r2
@@ -1004,6 +991,21 @@ bank_accounted:
     cmp r16,profiles+64*profile_raw19
     bne check_pending_slot
     breq r23,0,check_mid_elapsed
+raw19_kick_window:
+    ld r0,[r13,hold_banks]
+    brne r0,0,raw19_kick_done
+    cmp r22,32*profile_raw19_words
+    bhi raw19_kick_done
+    /* At four to eight unread banks only start an idle HIF. */
+    mov r5,2
+    cmp r22,12*profile_raw19_words
+    mov.hi r5,1
+    bl kick_with_limit
+    breq r20,0,submit_after_kick
+    bl observe
+raw19_kick_done:
+    breq r20,0,submit_after_kick
+    b check_mid_elapsed
 check_pending_slot:
     asl r0,r17,1
     cmp r22,r0
@@ -1013,8 +1015,6 @@ check_pending_slot:
     add r3,r0,descs
     ld r0,[r3,28]
     brne r0,2,check_mid_elapsed
-    ld r0,[r13,hold_banks]
-    brne r0,0,check_mid_elapsed
     bl try_kick_hif
     bl observe
 check_mid_elapsed:
@@ -1046,7 +1046,7 @@ submit_frame:
     cmp r16,profiles+64*profile_raw19
     bne kick_after_frame
     add r23,r23,1
-    b submit_after_kick
+    b raw19_kick_window
 kick_after_frame:
     asl r0,r17,1
     cmp r22,r0
@@ -1072,6 +1072,8 @@ end_irq_hold:
 /* Keep USB hardware double-buffered (<= 2 descriptors in HIF) so msg_submit
    never collides with two back-to-back HIF completion interrupts. */
 try_kick_hif:
+    mov r5,2
+kick_with_limit:
     ld r2,[r13,52]
     asl r0,r2,5
     add r3,r0,descs
@@ -1085,7 +1087,7 @@ try_kick_hif:
     and r4,r4,1
     add r0,r0,r1
     add r0,r0,r4
-    cmp r0,2
+    cmp r0,r5
     bhs kick_done
     cmp r16,profiles+64*profile_raw19
     bne submit_descriptor
@@ -1252,18 +1254,7 @@ return_loan:
     ld r0,[r16,8]
     cmp r0,dccm
     bne flush_or_drop_tx
-    cmp r16,profiles+64*profile_raw19
-    bne restore_full_loan
-    ld r0,[r13,loan_word]
-    mov r1,dccm
-    mov lp_count,2048
-restore_loan_loop:
-    lp restored_loan
-    st.ab.di r0,[r1,4]
-restored_loan:
-    b flush_or_drop_tx
-restore_full_loan:
-    mov r0,backup
+    mov r0,loan_backup
     mov r1,dccm
     bl copy_pages
 flush_or_drop_tx:

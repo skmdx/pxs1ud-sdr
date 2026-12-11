@@ -14,15 +14,14 @@
 #include <poll.h>
 #include <sys/uio.h>
 #include <time.h>
-/* At full12 even DEPTH - BATCH posted URBs cover the 100 ms socket poll.
-   A power of two keeps the ready ring aligned when head and tail wrap. */
-enum { DEPTH = 128, MAX_PACKET = 65536, BATCH = 6 };
+enum { DEPTH = 128, MAX_PACKET = 65536, SPOOL_SIZE = 64 * 1024 * 1024, BATCH = 24 };
 int usb_queue_depth(void) { return DEPTH; }
 struct receiver {
     libusb_context *ctx;
     libusb_device_handle *handle;
     struct libusb_transfer *slots[DEPTH], *ready[DEPTH];
     unsigned char *dma[DEPTH];
+    unsigned char *spool;
     unsigned head, tail;
     int pending, closing, claimed;
 };
@@ -58,6 +57,7 @@ void usb_finish(struct receiver *r)
         libusb_close(r->handle);
     if (r->ctx)
         libusb_exit(r->ctx);
+    free(r->spool);
     free(r);
 }
 
@@ -170,99 +170,152 @@ static uint32_t usb_le32(const unsigned char *p)
 }
 
 struct stream_plan {
-    uint32_t id, hz, format, bank_bytes, frame_banks, banks, terminal_bytes, frame_ns;
+    uint32_t id, hz, format, bank_bytes, frame_banks, banks, terminal_bytes, stopping;
     uint64_t received, frames;
     int write_error;
+    uint32_t spool_head, spool_used, record_rem;
 };
 
-/* Python owns the control records. Hold each USB payload until both iovecs are
-   consumed, including partial writes. A slow or dead client still drains USB. */
-static int send_frames(int fd, struct iovec *vec, int count)
+static size_t socket_write(int fd, struct iovec vec[2], struct stream_plan *s)
 {
-    for (int i = 0; i < count;) {
-        ssize_t n = writev(fd, vec+i, count-i);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                struct pollfd wait = {.fd=fd, .events=POLLOUT};
-                int ready;
-                do { ready = poll(&wait, 1, 100); } while (ready < 0 && errno == EINTR);
-                if (ready > 0) continue;
-                return ready ? errno : ETIMEDOUT;
-            }
-            return n ? errno : EPIPE;
-        }
-        while (i < count && (size_t)n >= vec[i].iov_len)
-            n -= (ssize_t)vec[i++].iov_len;
-        if (i < count) {
-            vec[i].iov_base = (char *)vec[i].iov_base + n;
-            vec[i].iov_len -= (size_t)n;
-        }
+    ssize_t n;
+    do { n = writev(fd, vec, 2); } while (n < 0 && errno == EINTR);
+    if (n > 0) return (size_t)n;
+    if (!n) s->write_error = EPIPE;
+    else if (errno != EAGAIN && errno != EWOULDBLOCK) s->write_error = errno;
+    return 0;
+}
+
+static void spool_append(struct receiver *r, struct stream_plan *s, const unsigned char *p, size_t size)
+{
+    size_t tail = (s->spool_head + s->spool_used) % SPOOL_SIZE;
+    size_t first = size < SPOOL_SIZE - tail ? size : SPOOL_SIZE - tail;
+    memcpy(r->spool + tail, p, first);
+    memcpy(r->spool, p + first, size - first);
+    s->spool_used += size;
+}
+
+static void send_record(struct receiver *r, struct stream_plan *s, int fd, const char *header,
+                        unsigned char *payload, size_t size)
+{
+    size_t header_size = strlen(header), total = header_size + size, written = 0;
+    if (!s->spool_used) {
+        struct iovec vec[] = {{(void *)header, header_size}, {payload, size}};
+        written = socket_write(fd, vec, s);
+        if (written == total || s->write_error) return;
+        if (written) s->record_rem = total - written;
     }
+    if (total - written > SPOOL_SIZE - s->spool_used) {
+        s->write_error = ENOBUFS;
+        return;
+    }
+    if (written < header_size)
+        spool_append(r, s, (const unsigned char *)header + written, header_size - written);
+    size_t offset = written > header_size ? written - header_size : 0;
+    spool_append(r, s, payload + offset, size - offset);
+}
+
+/* All records except the final one have full_size bytes. Write at most one
+   record per writev, so the pending suffix of a started record is unambiguous. */
+static void drain_spool(struct receiver *r, struct stream_plan *s, int fd, size_t full_size)
+{
+    if (s->stopping) s->spool_used = s->record_rem;
+    for (int i = 0; i < BATCH && s->spool_used && !s->write_error; ++i) {
+        size_t n = s->record_rem ? s->record_rem :
+                   (s->spool_used < full_size ? s->spool_used : full_size);
+        size_t head = s->spool_head, first = n < SPOOL_SIZE - head ? n : SPOOL_SIZE - head;
+        struct iovec vec[] = {{r->spool + head, first}, {r->spool, n - first}};
+        size_t sent = socket_write(fd, vec, s);
+        if (!sent) break;
+        s->spool_used -= sent;
+        s->spool_head = (head + sent) % SPOOL_SIZE;
+        s->record_rem = n - sent;
+    }
+}
+
+static int64_t monotonic_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static int forward_packet(struct receiver *r, struct stream_plan *s, int fd, const char *full,
+                          const char *last, unsigned char *control, struct libusb_transfer *t)
+{
+    unsigned char *p = t->buffer;
+    int n = t->actual_length;
+    int len = n >= 8 ? p[4] + (p[5]<<8) : 0;
+    unsigned flags = n >= 8 ? p[6] + (p[7]<<8) : 0;
+    int offset = flags & 4 ? 512 + ((flags >> 8) & 3) : 8;
+    if (len < 8 || offset + len - 8 > n)
+        return LIBUSB_ERROR_OVERFLOW;
+    unsigned tag = p[0] + (p[1]<<8);
+    unsigned char *body = p + offset;
+    if (tag != 693) {
+        if (tag == 504 && len >= 12 && !memcmp(body, "BQS4", 4) &&
+            (p[2] != 11 || p[3] != 0 || flags || (unsigned)len != 8 + s->terminal_bytes ||
+             usb_le32(body+4) != s->id))
+            return LIBUSB_ERROR_OVERFLOW;
+        memcpy(control, p, (size_t)n);
+        return n;
+    }
+    uint32_t count = s->frame_banks;
+    if (s->banks && s->received + count > s->banks)
+        count = (uint32_t)(s->banks - s->received);
+    if (p[2] != 11 || p[3] != 1 || (flags & ~0x300u) != 5 || !count ||
+        (uint64_t)len != 8 + 28 + (uint64_t)count*s->bank_bytes ||
+        memcmp(body, "IQB4", 4) || usb_le32(body+4) != s->id ||
+        ((uint64_t)usb_le32(body+12)<<32 | usb_le32(body+8)) != s->received+1 ||
+        usb_le32(body+16) != count || usb_le32(body+20) != s->hz ||
+        usb_le32(body+24) != s->format)
+        return LIBUSB_ERROR_OVERFLOW;
+    if (!s->stopping && !s->write_error && fd >= 0)
+        send_record(r, s, fd, count == s->frame_banks ? full : last, body + 28, count * s->bank_bytes);
+    s->received += count;
+    s->frames++;
     return 0;
 }
 
 int usb_forward(struct receiver *r, struct stream_plan *s, int fd,
                 const char *full, const char *last, unsigned char *control, int ms)
 {
-    struct libusb_transfer *held[BATCH];
-    struct iovec vec[2 * BATCH];
-    int used = 0, vectors = 0, control_size = 0;
-    while (used < BATCH) {
+    if (!r->spool) {
+        r->spool = malloc(SPOOL_SIZE);
+        if (!r->spool) return LIBUSB_ERROR_NO_MEM;
+    }
+    size_t full_size = strlen(full) + s->frame_banks * s->bank_bytes;
+    int64_t deadline = monotonic_ms() + (ms < 20 ? ms : 20);
+    for (int i = 0; i < BATCH; ++i) {
+        int prior_error = s->write_error;
+        drain_spool(r, s, fd, full_size);
+        if (s->write_error != prior_error) return 0;
+        int remaining = deadline - monotonic_ms();
+        if (remaining <= 0) break;
         struct libusb_transfer *t;
-        int rc = usb_next(r, used ? 4 : ms, &t);
+        int rc = usb_next(r, remaining, &t);
         if (rc == LIBUSB_ERROR_TIMEOUT) break;
         if (rc < 0) return rc;
-        held[used++] = t;
-        unsigned char *p = t->buffer;
-        int n = t->actual_length;
-        int len = n >= 8 ? p[4] + (p[5]<<8) : 0;
-        unsigned flags = n >= 8 ? p[6] + (p[7]<<8) : 0;
-        int offset = flags & 4 ? 512 + ((flags >> 8) & 3) : 8;
-        if (len < 8 || offset + len - 8 > n)
-            return LIBUSB_ERROR_OVERFLOW;
-        unsigned tag = p[0] + (p[1]<<8);
-        unsigned char *body = p + offset;
-        if (tag != 693) {
-            if (tag == 504 && len >= 12 && !memcmp(body, "BQS4", 4) &&
-                (p[2] != 11 || p[3] != 0 || flags || (unsigned)len != 8 + s->terminal_bytes ||
-                 usb_le32(body+4) != s->id))
-                return LIBUSB_ERROR_OVERFLOW;
-            memcpy(control, p, (size_t)n);
-            control_size = n;
-            break;
-        }
-        uint32_t count = s->frame_banks;
-        if (s->banks && s->received + count > s->banks)
-            count = (uint32_t)(s->banks - s->received);
-        if (p[2] != 11 || p[3] != 1 || (flags & ~0x300u) != 5 || !count ||
-            (uint64_t)len != 8 + 28 + (uint64_t)count*s->bank_bytes ||
-            memcmp(body, "IQB4", 4) || usb_le32(body+4) != s->id ||
-            ((uint64_t)usb_le32(body+12)<<32 | usb_le32(body+8)) != s->received+1 ||
-            usb_le32(body+16) != count || usb_le32(body+20) != s->hz ||
-            usb_le32(body+24) != s->format)
-            return LIBUSB_ERROR_OVERFLOW;
-        const char *header = count == s->frame_banks ? full : last;
-        vec[vectors++] = (struct iovec){(void *)header, strlen(header)};
-        vec[vectors++] = (struct iovec){body + 28, count * s->bank_bytes};
-        s->received += count;
-        s->frames++;
-        if (s->banks && s->received == s->banks) break;
-        /* The controller continues filling the other posted URBs. Reap a
-           batch together instead of waking userspace for every completion. */
-        if (used == 1 && fd >= 0 && r->head == r->tail &&
-            (!s->banks || s->banks - s->received >= (BATCH - 1) * s->frame_banks)) {
-            struct timespec wait = {0, (long)(BATCH - 1) * s->frame_ns};
-            nanosleep(&wait, NULL);
-        }
-    }
-    if (fd >= 0 && !s->write_error)
-        s->write_error = send_frames(fd, vec, vectors);
-    for (int i = 0; i < used; i++) {
-        int rc = usb_rearm(r, held[i]);
+        int size = forward_packet(r, s, fd, full, last, control, t);
+        rc = usb_rearm(r, t);
         if (rc < 0) return rc;
+        if (size || s->write_error || (s->banks && s->received >= s->banks)) return size;
     }
-    return control_size;
+    return 0;
+}
+
+/* Called after the terminal and its last submitted URB, including when stop
+   leaves a partial record. Yield periodically so Python can observe a stop. */
+int usb_flush(struct receiver *r, struct stream_plan *s, int fd, const char *full)
+{
+    drain_spool(r, s, fd, strlen(full) + s->frame_banks * s->bank_bytes);
+    if (!s->spool_used || s->write_error) return 0;
+    struct timeval tv = {0, 0};
+    int rc = libusb_handle_events_timeout(r->ctx, &tv);
+    if (rc < 0 && rc != LIBUSB_ERROR_INTERRUPTED) return rc;
+    struct pollfd wait = {.fd = fd, .events = POLLOUT};
+    if (poll(&wait, 1, 10) < 0 && errno != EINTR) s->write_error = errno;
+    return 0;
 }
 #else
 #include <complex.h>

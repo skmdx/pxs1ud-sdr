@@ -7,6 +7,9 @@
 #ifdef __SSE2__
 #include <emmintrin.h>
 #endif
+#ifdef __SSSE3__
+#include <tmmintrin.h>
+#endif
 typedef uint8_t byte;
 
 static void write_lanes(byte *out, uint32_t word)
@@ -46,6 +49,31 @@ void unpack_xor24(const byte *restrict input, byte *restrict output, size_t size
 void unpack_paired(const byte *restrict input, byte *restrict output, size_t size, int format)
 {
     assert(format == WIRE_OFFSET_PAIRED || format == WIRE_SIGNED_ROTATED);
+#ifdef __SSSE3__
+    const __m128i order = _mm_setr_epi8(0,2,1,3, 4,6,5,7, 8,10,9,11, 12,14,13,15);
+#ifdef __AVX2__
+    while (size >= 32) {
+        __m256i w = _mm256_loadu_si256((const __m256i *)input);
+        w = format == WIRE_SIGNED_ROTATED
+            ? _mm256_or_si256(_mm256_srli_epi32(w, 4), _mm256_slli_epi32(w, 28))
+            : _mm256_xor_si256(w, _mm256_set1_epi8(-128));
+        _mm256_storeu_si256((__m256i *)output, _mm256_shuffle_epi8(w, _mm256_broadcastsi128_si256(order)));
+        input += 32;
+        output += 32;
+        size -= 32;
+    }
+#endif
+    while (size >= 16) {
+        __m128i w = _mm_loadu_si128((const __m128i *)input);
+        w = format == WIRE_SIGNED_ROTATED
+            ? _mm_or_si128(_mm_srli_epi32(w, 4), _mm_slli_epi32(w, 28))
+            : _mm_xor_si128(w, _mm_set1_epi8(-128));
+        _mm_storeu_si128((__m128i *)output, _mm_shuffle_epi8(w, order));
+        input += 16;
+        output += 16;
+        size -= 16;
+    }
+#endif
     for (size_t i = 0; i < size; i += 4) {
         uint32_t w = read_le32(input + i);
         w = format == WIRE_SIGNED_ROTATED ? ((w >> 4) | (w << 28)) : (w ^ 0x80808080u);

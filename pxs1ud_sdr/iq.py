@@ -17,7 +17,7 @@ BASE = 0x40260
 TAIL = 0x551a4
 LABEL = 0x52d14
 STOCK = b"SMS-ISDBT 07.03.09 RIO"
-VERSION = b"ISDB-IQ24"
+VERSION = b"ISDB-IQ25"
 
 
 FREQ_MIN, FREQ_MAX = 32_050_000, 1_255_500_000
@@ -57,8 +57,9 @@ HOOKS = ((0x40262, 8), (0x425c2, 6), (0x42692, 6), (0x487f2, 8),
          (0x50d4e, 6), (0x440c4, 4), (0x454ac, 4))
 DCCM = 0xf68704
 BACKUP = 0xe51000
+LOAN_BACKUP = 0x58000
 TX_BASE = BACKUP + 8192
-STATE = 0xe6b000
+STATE = 0xe6be00
 
 
 @dataclass(frozen=True)
@@ -142,7 +143,7 @@ PROFILES = {
     "raw14": Profile(2, 11, 222000000, 156, 13, DCCM, RAW_SLOTS, 1),
     "full12": Profile(3, 8, 180000000, 340, 6, DCCM, RAW_SLOTS, 1, 3),
     "raw16": Profile(4, 12, 244000000, 156, 13, DCCM, RAW_SLOTS, 1),
-    "raw19": Profile(5, 12, 292000000, 120, 17, DCCM, (69 * 512,) * 3, 1,
+    "raw19": Profile(5, 12, 292000000, 120, 17, DCCM, (71 * 512,) * 3, 1,
                      timer_floor=990000, slot_base=BACKUP),
     "full2p4": Profile(6, 8, 36000000, 340, 6, DCCM, RAW_SLOTS, 1, 3, pll2_word=0x20304802),
     "full1p05": Profile(7, 8, 15750000, 340, 6, DCCM, RAW_SLOTS, 1, 3, pll2_word=0x20603f02),
@@ -176,7 +177,8 @@ def validate_lpf(stage):
 def assembler_profiles():
     """Emit the fixed-width records consumed by the ARC polling loop."""
     lines = [f".equ dccm, {DCCM}", f".equ backup, {BACKUP}", ".global state",
-             f".equ state, {STATE}", f".equ band3_start, {BAND3_START}",
+             f".equ state, {STATE}", ".global loan_backup", f".equ loan_backup, {LOAN_BACKUP}",
+             f".equ band3_start, {BAND3_START}",
              f".equ freq_min, {FREQ_MIN}", f".equ freq_max, {FREQ_MAX}"]
     for name, p in PROFILES.items():
         end = p.ring_base + 4 * p.words * p.ring_banks
@@ -394,7 +396,7 @@ def build(stock):
             row[4] = (50 * bus_mhz << 16) | sample_mhz
             row[6] = 0x01000101 | (bus_mhz << 16)
             tail.extend(struct.pack("<9I", *row))
-    if not tail or len(tail) % 4 or TAIL + len(tail) > 0x5a000:
+    if not tail or len(tail) % 4 or TAIL + len(tail) > LOAN_BACKUP:
         raise ValueError("invalid overlay extent")
     image.extend(tail)
     start = 12 + LABEL - BASE
@@ -406,7 +408,7 @@ def build(stock):
 
 def recording_metadata(directory):
     meta = json.loads((directory / "capture.json").read_text())
-    if (meta["version"] not in ("ISDB-IQ23", VERSION.decode()) or meta["status"] != "ok" or
+    if (meta["version"] not in ("ISDB-IQ23", "ISDB-IQ24", VERSION.decode()) or meta["status"] != "ok" or
             meta["banks"] != meta["received"] or meta["overrun"] or
             meta["profile"] not in PROFILES):
         raise ValueError("unsupported or incomplete I/Q recording")

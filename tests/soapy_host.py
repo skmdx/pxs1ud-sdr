@@ -95,7 +95,7 @@ def session(listener, mode, endpoint, output="CF32", fmt=1, profile="auto", rate
                 data(zeros)
             # Hold the next frame until a capped, multi-frame read completes.
             assert select.select([reply], [], [], 3)[0] and reply.readline() == b"batch\n"
-            for _ in range(27):
+            for _ in range((16 * 1024 * 1024) // len(zeros) - 5):
                 data(zeros)
             data(zeros[:-8])  # Leave the read head four samples before the ring end.
             data(pack(range(1, 25), fmt))
@@ -157,8 +157,9 @@ def session(listener, mode, endpoint, output="CF32", fmt=1, profile="auto", rate
         else:
             start(profile="raw12")
             if mode == "ring":
-                for _ in range(96):
-                    data(bytes(65536))
+                zeros = bytes(65536)
+                for _ in range((16 * 1024 * 1024) // len(zeros) + 8):
+                    data(zeros)
             elif mode == "preempted":
                 emit("error", cause="preempted", reason="receiver taken over by a newer connection")
             elif mode == "overrun":

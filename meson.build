@@ -81,6 +81,11 @@ if usb_dep.found()
     install_dir: pkglibdir,
   )
   build_deps += [usb_lib]
+  usb_fixture = shared_module(
+    'usb_fixture', 'tests/usb_fixture.c',
+    c_args: ['-DBUILD_USB'], dependencies: [usb_dep],
+    build_by_default: false,
+  )
 endif
 
 isdbc_exe = disabler()
@@ -212,6 +217,9 @@ test_env = {
 }
 
 host_args = [files('tests/verify_isdbt_iq.py'), '--suite', 'host', '--work', meson.current_build_dir()]
+if usb_dep.found()
+  host_args += ['--usb-fixture', usb_fixture]
+endif
 if get_option('isdbc')
   host_args += ['--isdbc', isdbc_exe.full_path()]
 endif

@@ -199,9 +199,6 @@ def session(client, shutdown, capture, lna=0, mixer=0, lpf=0):
         client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     except OSError:
         pass
-    # Linux doubles SO_SNDBUF (~256 KiB kernel cap, ~43 ms at 2.4 Msps cu8).
-    # Absorbs normal Wi-Fi RTT jitter while preventing multi-megabyte Send-Q bloat.
-    client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 128 * 1024)
     client.sendall(HEADER)
     if sender is not None:
         client.setblocking(False)
@@ -217,6 +214,8 @@ def session(client, shutdown, capture, lna=0, mixer=0, lpf=0):
                     if failures:
                         raise failures[0]
                 if worker is None and time.monotonic() >= deadline:
+                    client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF,
+                                      max(128 * 1024, min(2 * 1024 * 1024, desired.rate // 10)))
                     stopping = threading.Event()
                     worker = threading.Thread(target=run, args=(desired, stopping))
                     worker.start()
@@ -262,6 +261,9 @@ def native_capture(plan, emit, stop):
 
         def header(self, n):
             return wire.line(dict(event="data", id=plan.id, n=n))
+
+        def abort(self):
+            emit.client.shutdown(socket.SHUT_WR)
 
         def write(self, data):
             if not stop.is_set():
@@ -338,6 +340,8 @@ def native_session(client, shutdown, capture):
         # Unix sockets have no TCP receive window. Buffer the incoming I/Q
         # while the client calibrates and replays its first 131072 samples.
         client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
+    else:
+        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     emit = NativeSender(client, shutdown)
     stopping = threading.Event()
 

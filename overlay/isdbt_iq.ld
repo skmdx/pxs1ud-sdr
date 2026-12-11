@@ -54,7 +54,8 @@ SECTIONS {
            "wideband TX overwrites backup")
     ASSERT(profile_fir4_slots_end <= state &&
            profile_raw12_slots_end <= state && profile_raw14_slots_end <= state, "TX overwrites state")
-    ASSERT(. <= 0x5a000, "overlay exceeds application extent")
+    ASSERT(. <= loan_backup, "overlay overlaps DCCM save area")
+    ASSERT(loan_backup == 0x58000 && loan_backup + 8192 == 0x5a000, "DCCM save extent")
     ASSERT(backup >= 0xe50eb0 && backup+8192 == 0xe53000, "TS/backup overlap")
     ASSERT(dccm == 0xf68704 && dccm+8192 == 0xf6a704, "diagnostic pages")
     ASSERT(profile_full12_ring_end <= dccm+8192 && profile_full12_slots_start >= backup+8192 &&
@@ -63,5 +64,9 @@ SECTIONS {
            profile_full2p4_slots_end <= state, "full2p4 DMA/TX outside reserved memory")
     ASSERT(profile_full1p05_ring_end <= dccm+8192 && profile_full1p05_slots_start >= backup+8192 &&
            profile_full1p05_slots_end <= state, "full1p05 DMA/TX outside reserved memory")
-    ASSERT(state == 0xe6b000 && descs_end <= 0xe6c000, "control extent")
+    ASSERT(profile_raw16_ring_end <= dccm+8192 && profile_raw16_slots_start >= backup+8192 &&
+           profile_raw16_slots_end <= state, "raw16 DMA/TX outside reserved memory")
+    ASSERT(profile_raw19_ring_end <= dccm+8192 && profile_raw19_slots_start == backup &&
+           profile_raw19_slots_end <= state, "raw19 DMA/TX outside reserved memory")
+    ASSERT(state == 0xe6be00 && descs_end <= 0xe6c000, "control extent")
 }

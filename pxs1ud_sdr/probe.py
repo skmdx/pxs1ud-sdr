@@ -6,7 +6,7 @@ import errno
 from fractions import Fraction
 import io
 import math
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 from pathlib import Path
 import secrets
@@ -27,6 +27,9 @@ from .iq import (
     PROFILES,
     STOCK,
     VERSION,
+    XOR24_12BIT,
+    _unpack_into,
+    _wire_samples,
     build,
     decode,
     native,
@@ -86,8 +89,9 @@ class UsbReader:
 
 
 class ForwardPlan(ctypes.Structure):
-    _fields_ = [(k, ctypes.c_uint32) for k in ("id", "hz", "format", "bank_bytes", "frame_banks", "banks", "terminal_bytes", "frame_ns")] + [
-        ("received", ctypes.c_uint64), ("frames", ctypes.c_uint64), ("write_error", ctypes.c_int)]
+    _fields_ = [(k, ctypes.c_uint32) for k in ("id", "hz", "format", "bank_bytes", "frame_banks", "banks", "terminal_bytes", "stopping")] + [
+        ("received", ctypes.c_uint64), ("frames", ctypes.c_uint64), ("write_error", ctypes.c_int),
+        ("spool_head", ctypes.c_uint32), ("spool_used", ctypes.c_uint32), ("record_rem", ctypes.c_uint32)]
 
 
 @contextmanager
@@ -102,6 +106,7 @@ def receiver():
         raise OSError(f"cannot claim one PX-S1UD High-Speed interface (libusb {rc})")
     lib.usb_forward.argtypes = [ctypes.c_void_p, ctypes.POINTER(ForwardPlan), ctypes.c_int,
                                 ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int]
+    lib.usb_flush.argtypes = lib.usb_forward.argtypes[:4]
     read = UsbReader(lib, ptr)
     try:
         def send(kind, body=b""):
@@ -207,6 +212,10 @@ class FrameWriter:
     def __init__(self, output, capacity, depth, fmt=None):
         self.output = output
         self.fmt = fmt
+        if fmt is not None:
+            self.lane_bytes = 4 if fmt == XOR24_12BIT else 2
+            self.unpacked = ctypes.create_string_buffer(capacity // (3 if fmt == XOR24_12BIT else 2) * self.lane_bytes)
+            self.view = memoryview(self.unpacked).cast("B")
         self.free = queue.SimpleQueue()
         for _ in range(depth):
             self.free.put(memoryview(bytearray(capacity)))
@@ -221,7 +230,9 @@ class FrameWriter:
                 buf, length = entry
                 data = buf[:length]
                 if self.fmt is not None:
-                    data = unpack_iq(data, self.fmt)
+                    samples = _wire_samples(length, self.fmt)
+                    _unpack_into(data, self.fmt, self.unpacked)
+                    data = self.view[:samples * self.lane_bytes]
                 if self.output.write(data) != len(data):
                     raise OSError("short output write")
                 self.free.put(buf)
@@ -257,6 +268,50 @@ class FrameWriter:
             raise self.error
 
 
+class SocketForwarder:
+    """Own the socket write lock while any data record is partially sent."""
+
+    def __init__(self, sink, read, plan, full, last):
+        self.sink, self.read, self.plan = sink, read, plan
+        self.full, self.last = full, last
+        self.locked = False
+
+    def call(self, function, *args):
+        if not self.locked:
+            self.sink.lock.acquire()
+            self.locked = True
+        result = function(self.read.ptr, ctypes.byref(self.plan), self.sink.fd, self.full, *args)
+        if not self.plan.record_rem:
+            self.sink.lock.release()
+            self.locked = False
+        if result < 0:
+            raise OSError(f"invalid stream or USB error (libusb {result})")
+        return result
+
+    def flush(self, stop):
+        deadline = time.monotonic() + 2
+        while self.plan.spool_used and not self.plan.write_error:
+            before = self.plan.spool_used
+            if stop and stop():
+                self.plan.stopping = 1
+            self.call(self.read.lib.usb_flush)
+            if self.plan.spool_used < before:
+                deadline = time.monotonic() + 2
+            elif time.monotonic() >= deadline:
+                self.plan.write_error = errno.ETIMEDOUT
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self.locked:
+            try:
+                # A failed partial record cannot be followed by a JSON error.
+                self.sink.abort()
+            finally:
+                self.sink.lock.release()
+
+
 def collect(send, read, output, meta, stop=None, canonical=False, end_of_data=None, socket_output=None):
     banks = meta["banks"]
     profile = PROFILES[meta["profile"]]
@@ -269,14 +324,21 @@ def collect(send, read, output, meta, stop=None, canonical=False, end_of_data=No
     prefix = pack(STREAM, *settings)
     frame_banks = profile.frame_banks(0)
     bank_seconds = Fraction(profile.bank_samples * meta["rate_den"], meta["rate_num"])
-    frame_period = float(frame_banks * bank_seconds)
     forward = None
     if socket_output is not None:
         sizes = profile.bank_bytes
         transfer = ForwardPlan(meta["id"], meta["hz"], header_format, sizes, frame_banks, banks,
-                               len(prefix) + TERMINAL.size, round(frame_period * 1e9))
+                               len(prefix) + TERMINAL.size)
         full, last = (socket_output.header(n * sizes) for n in (frame_banks, banks % frame_banks))
-        forward = socket_output, transfer, full, last
+        forward = SocketForwarder(socket_output, read, transfer, full, last)
+    with forward or nullcontext():
+        _receive_stream(send, read, output, meta, stop, canonical, end_of_data, forward, prefix, bank_seconds)
+
+
+def _receive_stream(send, read, output, meta, stop, canonical, end_of_data, forward, prefix, bank_seconds):
+    profile = PROFILES[meta["profile"]]
+    banks, fmt = meta["banks"], profile.wire_format
+    frame_period = float(profile.frame_banks(0) * bank_seconds)
     command = prefix + bytes(TERMINAL.size)
     send(503, command)
     admission_deadline = time.monotonic() + .5
@@ -311,13 +373,9 @@ def collect(send, read, output, meta, stop=None, canonical=False, end_of_data=No
             raise TimeoutError(f"stream stopped after {meta['received']} banks")
         ms = max(1, min(250, int(remaining * 1000)))
         if forward is not None:
-            sink, transfer, full, last = forward
-            with sink.lock:
-                size = read.lib.usb_forward(read.ptr, ctypes.byref(transfer),
-                                            -1 if stopping else sink.fd, full, last,
-                                            read.buffer, ms)
-            if size < 0:
-                raise OSError(f"invalid stream or USB error (libusb {size})")
+            transfer = forward.plan
+            transfer.stopping = int(stopping)
+            size = forward.call(read.lib.usb_forward, forward.last, read.buffer, ms)
             new_frames = transfer.frames - meta["received_frames"]
             meta["received"], meta["received_frames"] = transfer.received, transfer.frames
             if terminal:
@@ -327,6 +385,11 @@ def collect(send, read, output, meta, stop=None, canonical=False, end_of_data=No
             if transfer.write_error and write_error is None:
                 write_error = OSError(transfer.write_error, "socket stream write failed")
                 stopping = True
+                transfer.stopping = 1
+                # A full spool still has a writable socket. Preserve the
+                # original error while finishing any started record on stop.
+                if transfer.write_error == errno.ENOBUFS:
+                    transfer.write_error = 0
                 stop_reading()
             elif stopping and not terminal and new_frames:
                 stopping_frames += new_frames
@@ -381,7 +444,7 @@ def collect(send, read, output, meta, stop=None, canonical=False, end_of_data=No
             seq = meta["received"] + 1
             banks_per_frame = profile.frame_banks(meta["received_frames"])
             count = min(banks_per_frame, banks - seq + 1) if banks else banks_per_frame
-            expected = DATA.pack(BLOCK, meta["id"], seq, count, meta["hz"], header_format) if count > 0 else b""
+            expected = DATA.pack(BLOCK, meta["id"], seq, count, meta["hz"], profile.number | fmt << 8) if count > 0 else b""
             if ((flags & ~0x300) != 5 or not expected or len(body) != DATA.size + count * profile.bank_bytes
                     or body[:DATA.size] != expected):
                 raise ValueError(f"invalid block, expected sequence {seq}")
@@ -407,9 +470,13 @@ def collect(send, read, output, meta, stop=None, canonical=False, end_of_data=No
 
     if meta["received"] != meta["submitted"] or meta["received_frames"] != meta["submitted_frames"]:
         raise ValueError("terminal and data frame counts disagree")
+    if forward is not None:
+        forward.flush(stop)
+        if forward.plan.write_error and write_error is None:
+            write_error = OSError(forward.plan.write_error, "socket stream flush failed")
     if write_error is not None:
         peer_closed = write_error.errno in (errno.EPIPE, errno.ECONNRESET)
-        if banks or not (socket_output and peer_closed and meta.get("interrupted")):
+        if banks or not (forward and peer_closed and meta.get("interrupted")):
             raise write_error
 
 
@@ -530,8 +597,7 @@ def acquire(connection, hz, banks, filtering, settle_ms, output, *, streaming=Fa
                 raise ValueError(f"QAM band centre outside acquisition range: {offsets} Hz")
             meta["qualification_offsets_hz"] = offsets
         fmt = profile.wire_format if streaming else None
-        # Allow half a second of sink latency at the actual frame cadence.
-        buffer_banks = math.ceil(rate / (2 * profile.bank_samples))
+        buffer_banks = math.ceil(2 * rate / profile.bank_samples)
         frame_banks = min(profile.frame_banks(i) for i in range(len(profile.slot_sizes)))
         depth = math.ceil(min(banks or buffer_banks, buffer_banks) / frame_banks)
         if socket_output is not None:

@@ -32,7 +32,7 @@ struct Record {
 };
 }
 
-RxStream::RxStream(Output output) : output(output), ring(2 * 1024 * 1024) {}
+RxStream::RxStream(Output output) : output(output), ring(16 * 1024 * 1024) {}
 RxStream::~RxStream() { close(); }
 
 void RxStream::open(const std::string &endpoint)

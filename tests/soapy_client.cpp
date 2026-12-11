@@ -75,7 +75,9 @@ void batches(Device &d, Stream *s, T scale)
     check(read(0, 0) == 0, "zero count");
     check(read(batch+1, 5000000) == int(batch), "multi-frame read at batch threshold");
     std::cout << "batch" << std::endl;
-    for (int j = 0; j < 6; ++j) check(read(batch, 1000000) == int(batch), "full batch");
+    constexpr size_t ringSamples = 8 * 1024 * 1024;
+    for (size_t j = 0; j < ringSamples / batch - 2; ++j)
+        check(read(batch, 1000000) == int(batch), "full batch");
     check(read(batch-4, 1000000) == int(batch-4), "position ring head");
     check(read(8, 1000000) == 8, "short read across ring end");
     for (int j = 0; j < 16; ++j) check(lanes[j] == (j+1)*scale, "wrapped lane");
