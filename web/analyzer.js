@@ -3,7 +3,7 @@
 const el = (id) => document.getElementById(id),
   num = (id) => Number(el(id).value);
 const DEFAULT_BW_KHZ = { wfm: 180, nfm: 12, am: 6, usb: 2.7, lsb: 2.7 };
-const PROFILE_SPAN_MHZ = { raw12: 12, raw14: 14.8, raw16: 16.27, raw19: 19.47, full12: 12, fir4: 6, full2p4: 2.4, full1p05: 1.05 };
+const PROFILE_SPAN_MHZ = { raw12: 12, raw14: 14.8, raw16: 16.27, raw19: 19.47, raw20: 20, full12: 12, fir4: 6, full2p4: 2.4, full1p05: 1.05 };
 let appMode = 'live',
   running = null,
   pendingAutoLo = false,
@@ -502,7 +502,7 @@ function updateAdvMeta() {
       ? ' · LPF ' + lpfSel.options[lpfSel.selectedIndex].textContent
       : '';
   if (isEntropy()) {
-    const entProf = ['fir4', 'raw16', 'raw19'].includes(sel.value) ? prof : 'raw14 (自動)';
+    const entProf = ['fir4', 'raw16', 'raw19', 'raw20'].includes(sel.value) ? prof : 'raw14 (自動)';
     const entFft = Math.max(8192, num('fft'));
     el('advMeta').textContent =
       entProf +
@@ -670,7 +670,7 @@ async function start(jumping = false, autoLo = pendingAutoLo) {
   if (ent) {
     cmd = {
       op: 'entropy',
-      profile: ['fir4', 'raw16', 'raw19'].includes(profile) ? profile : 'auto',
+      profile: ['fir4', 'raw16', 'raw19', 'raw20'].includes(profile) ? profile : 'auto',
       fft: Math.max(8192, num('fft')),
       start_hz: Math.round(num('lo') * 1e6),
       stop_hz: Math.round(num('hi') * 1e6),

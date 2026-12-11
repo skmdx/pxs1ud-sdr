@@ -68,5 +68,7 @@ SECTIONS {
            profile_raw16_slots_end <= state, "raw16 DMA/TX outside reserved memory")
     ASSERT(profile_raw19_ring_end <= dccm+8192 && profile_raw19_slots_start == backup &&
            profile_raw19_slots_end <= state, "raw19 DMA/TX outside reserved memory")
+    ASSERT(profile_raw20_words == profile_raw19_words && profile_raw20_ring_end <= dccm+8192 &&
+           profile_raw20_slots_start == backup && profile_raw20_slots_end <= state, "raw20 DMA/TX geometry")
     ASSERT(state == 0xe6be00 && descs_end <= 0xe6c000, "control extent")
 }

@@ -17,7 +17,7 @@ BASE = 0x40260
 TAIL = 0x551a4
 LABEL = 0x52d14
 STOCK = b"SMS-ISDBT 07.03.09 RIO"
-VERSION = b"ISDB-IQ25"
+VERSION = b"ISDB-IQ26"
 
 
 FREQ_MIN, FREQ_MAX = 32_050_000, 1_255_500_000
@@ -148,6 +148,8 @@ PROFILES = {
                      timer_floor=990000, slot_base=BACKUP),
     "full2p4": Profile(6, 8, 36000000, 340, 6, DCCM, RAW_SLOTS, 1, 3, pll2_word=0x20304802),
     "full1p05": Profile(7, 8, 15750000, 340, 6, DCCM, RAW_SLOTS, 1, 3, pll2_word=0x20603f02),
+    "raw20": Profile(8, 12, 300000000, 120, 17, DCCM, (107 * 512,) * 2, 1,
+                     timer_floor=990000, slot_base=BACKUP),
 }
 
 
@@ -387,15 +389,18 @@ def build(stock):
         pos += size
     # Private selector-12 tables follow the overlay, two crystal rows per profile.
     tail = bytearray(patch[pos:])
-    for name, bus_mhz in (("raw16", 212), ("raw19", 255)):
+    # PLL1 post-divider and multiplier are independent of the byte-wide peripheral dividers.
+    for name, bus_mhz, post, mult, aux in (("raw16", 212, 4, 212, 212),
+                                           ("raw19", 255, 4, 255, 255),
+                                           ("raw20", 272, 3, 204, 255)):
         sample_mhz = PROFILES[name].sysclk // 1000000
         for address in (0x52c18, 0x52c3c):  # 12/16 MHz crystal
             row = list(struct.unpack_from("<9I", stock, 12 + address - BASE))
-            row[1] = 0x00040000 | bus_mhz
-            row[2] = 0x02000000 | bus_mhz
+            row[1] = post << 16 | mult
+            row[2] = 0x02000000 | aux
             row[3] = (row[3] & 0xffff0000) | (sample_mhz // 2)
             row[4] = (50 * bus_mhz << 16) | sample_mhz
-            row[6] = 0x01000101 | (bus_mhz << 16)
+            row[6] = 0x01000101 | (aux << 16)
             tail.extend(struct.pack("<9I", *row))
     if not tail or len(tail) % 4 or TAIL + len(tail) > LOAN_BACKUP:
         raise ValueError("invalid overlay extent")
@@ -409,7 +414,7 @@ def build(stock):
 
 def recording_metadata(directory):
     meta = json.loads((directory / "capture.json").read_text())
-    if (meta["version"] not in ("ISDB-IQ23", "ISDB-IQ24", VERSION.decode()) or meta["status"] != "ok" or
+    if (meta["version"] not in ("ISDB-IQ23", "ISDB-IQ24", "ISDB-IQ25", VERSION.decode()) or meta["status"] != "ok" or
             meta["banks"] != meta["received"] or meta["overrun"] or
             meta["profile"] not in PROFILES):
         raise ValueError("unsupported or incomplete I/Q recording")

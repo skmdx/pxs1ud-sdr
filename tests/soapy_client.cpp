@@ -156,6 +156,7 @@ void controls(Device &d)
     d.setSampleRate(rx, 0, 14800000);
     d.setSampleRate(rx, 0, 16266667);
     d.setSampleRate(rx, 0, 19466667);
+    d.setSampleRate(rx, 0, 20000000);
     d.setSampleRate(rx, 0, 6000000);
     d.writeSetting("profile", "full2p4");
     d.setSampleRate(rx, 0, 2400000);

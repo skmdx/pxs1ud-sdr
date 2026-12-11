@@ -137,7 +137,7 @@ def session(listener, mode, endpoint, output="CF32", fmt=1, profile="auto", rate
                        dict(pga=0), dict(pga=27), dict(pga=89)]
             updates += [dict(lpf=i) for i in (*range(1, 12), 0)]
             updates += [dict(fast_tune=True), dict(profile="raw14"), dict(profile="raw16"), dict(profile="raw19"),
-                        dict(profile="fir4"), dict(profile="full2p4"), dict(profile="full12")]
+                        dict(profile="raw20"), dict(profile="fir4"), dict(profile="full2p4"), dict(profile="full12")]
             expected = {k: getattr(plan, k) for k in ("profile", "start", "ppm", "lna", "mixer",
                                                       "pga", "lpf", "fast_tune")}
             for update in updates:

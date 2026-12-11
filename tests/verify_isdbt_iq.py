@@ -53,8 +53,8 @@ def verify_source_tree():
         (ROOT / "overlay/isdbt_iq.ld").read_text(),
         iq.assembler_profiles(),
     )
-    assert built == assembled and len(built) == 7026
-    assert iq.sha256(built).hexdigest() == "47da94fb302399f6a011007b438a6424019c28f9918fcf660cdc3c460016e386"
+    assert built == assembled and len(built) == 7354
+    assert iq.sha256(built).hexdigest() == "153f2d58823d441c5a0a895c8a8fc0f289d4d0ba126748b1de16b71c6a6086ff"
     assert data_path("web", "index.html").is_file() and data_path("web", "analyzer.js").is_file()
 
 
@@ -392,7 +392,7 @@ def verify_delayed_timer_reply():
 
 
 def verify_host_retune():
-    assert iq.VERSION == b"ISDB-IQ25"
+    assert iq.VERSION == b"ISDB-IQ26"
     p = iq.PROFILES["full2p4"]
     assert p.number == 6 and p.bit_depth == 12 and p.wire_format == iq.XOR24_12BIT
     def shifted_clock(kind, body):
@@ -551,11 +551,12 @@ def verify_archives(work):
                         received=1, overrun=0, wire_format=fmt,
                         effective_sysclk_hz=clock, rate_num=rate.numerator, rate_den=rate.denominator)
             manifest = directory/"capture.json"
-            manifest.write_text(json.dumps(dict(meta, version="ISDB-IQ24")))
-            assert iq.recording_metadata(directory)["profile"] == name
-            if name != "full1p05":
-                manifest.write_text(json.dumps(dict(meta, version="ISDB-IQ23")))
-                assert iq.recording_metadata(directory)["profile"] == name
+            if name != "raw20":
+                for version in ("ISDB-IQ25", "ISDB-IQ24", "ISDB-IQ23"):
+                    if version == "ISDB-IQ23" and name == "full1p05":
+                        continue
+                    manifest.write_text(json.dumps(dict(meta, version=version)))
+                    assert iq.recording_metadata(directory)["profile"] == name
             manifest.write_text(json.dumps(meta))
             archive = directory/"decoded.npz"
             iq.decode(directory, archive)
@@ -2246,7 +2247,8 @@ def transmit_qam(exe, work, multiplex):
         np.pi*u*(1-(4*alpha*u)**2))
     pulse[~other] = 1+alpha*(4/np.pi-1)
     for fs_nom, names in ((12000000, ("raw12", "full12")), (14800000, ("raw14",)),
-                          (48800000 / 3, ("raw16",)), (58400000 / 3, ("raw19",))):
+                          (48800000 / 3, ("raw16",)), (58400000 / 3, ("raw19",)),
+                          (20000000, ("raw20",))):
         length = round(len(values)*fs_nom/5274000)
         up[::4] = values
         center = np.asarray(resample(lfilter(pulse, [1.], up), length))
@@ -2912,14 +2914,23 @@ def firmware(language, image, syms):
                 assert not pending and settled_at is not None
                 assert (settled_at-m.word(timer)) & 0xffffffff >= 2000
             if sel == 12:
-                bus, multiplier = (255, 146) if name == "raw19" else (212, 122)
-                assert (m.reg("r1"),m.reg("r2")) == (syms["raw16_clocks"] + (72 if name == "raw19" else 0),2)
+                table, bus, multiplier, pll1, aux = {
+                    "raw16": (0, 212, 122, 0x400d4, 212),
+                    "raw19": (1, 255, 146, 0x400ff, 255),
+                    "raw20": (2, 272, 150, 0x300cc, 255),
+                }[name]
+                assert (m.reg("r1"),m.reg("r2")) == (syms["raw16_clocks"] + 72 * table, 2)
                 for i, xtal in enumerate((1200, 1600)):
                     row = struct.unpack("<9I", m.read(m.reg("r1") + i * 36, 36))
                     assert row[0] & 0xffffff == (12 << 16 | xtal)
                     assert (row[1], row[2], row[3] & 0xffff, row[4], row[6]) == (
-                        0x40000 | bus, 0x2000000 | bus, multiplier,
-                        50 * bus << 16 | 2 * multiplier, 0x1000101 | bus << 16)
+                        pll1, 0x2000000 | aux, multiplier,
+                        50 * bus << 16 | 2 * multiplier, 0x1000101 | aux << 16)
+                if name == "raw20":
+                    crystal12 = m.word(0x40240) == 12000000
+                    m.word(0x900008, (0x200ccc03 if crystal12 else 0x200ccc04) ^ int(fault == "bus_pll"))
+                    m.word(0x900004, 0x200c9602 if crystal12 else 0x20109602)
+                    m.word(0x90001c, gate)
                 m.word(0xf67890, multiplier)
                 m.word(0xf6ac6c, bus * 1000000)
             else:
@@ -3186,8 +3197,8 @@ def firmware(language, image, syms):
                     assert (clk, multiplier) == (p.sysclk, (p.pll2_word >> 8) & 1023)
         if code==0:
             assert packed==sent==banks and prod==max(banks,seen) and clk==p.sysclk and 0 < first <= ticks
-            if name == "raw19":
-                assert not expected and (low,high,total)==(0,0,0) and multiplier==146
+            if name in ("raw19", "raw20"):
+                assert not expected and (low,high,total)==(0,0,0) and multiplier==p.sysclk//2000000
             elif fault=="submit_backlog":
                 assert deferred_submit and (low,high)==(2,3*period)
             else:
@@ -3276,8 +3287,9 @@ def firmware(language, image, syms):
         assert not m.capture_writes
         m.capture_writes = None
     for name, banks in (("fir4",5),("raw12",241),("raw14",106),
-                        ("raw16",106),("raw19",153),("full12",98)):
+                        ("raw16",106),("raw19",153),("raw20",457),("full12",98)):
         assert burst(name,banks)==(0,0)
+    assert burst("raw20", 1, "bus_pll") == (6,8)
     assert burst("raw19", 1)== (0,0)
     raw19 = iq.PROFILES["raw19"]
     frame = raw19.frame_banks(0)

@@ -14,7 +14,7 @@ RATES = {
     round(iq.PROFILES[name].rate / factor): (name, factor)
     for name, factors in (("full2p4", (1, 2, 3, 4, 5, 6, 8, 10)),
                           ("full1p05", (1, 2, 3, 4, 5, 6, 7, 8, 10)), ("fir4", (1, 2, 3, 4, 6)),
-                          ("raw12", (1,)), ("raw14", (1,)), ("raw16", (1,)), ("raw19", (1,)))
+                          ("raw12", (1,)), ("raw14", (1,)), ("raw16", (1,)), ("raw19", (1,)), ("raw20", (1,)))
     for factor in factors
 }
 

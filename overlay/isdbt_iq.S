@@ -453,7 +453,8 @@ configure:
     mov r1,profile_pll2
     add2 r1,r1,r0
     ld r20,[r1]
-    brne r20,0,configure_pll2
+    cmp r20,0
+    bne configure_pll2
     ld r0,[r16,16]
     cmp r0,8
     beq read_clock
@@ -461,6 +462,8 @@ configure:
     cmp r0,1
     bne clock_error
 read_clock:
+    cmp r16,profiles+64*profile_raw20
+    beq read_raw20_clock
     cmp r16,profiles+64*profile_raw19
     bne stock_clock_report
     /* get_clock returns a fixed 244 MHz for selector 12. set_clock records
@@ -471,6 +474,32 @@ read_clock:
     ld r1,[0xf67890]
     cmp r1,146
     bne clock_error
+    b private_clock_ready
+read_raw20_clock:
+    /* Confirm the actual PLL words as well as the ROM clock report. */
+    ld r2,[0x40240]
+    cmp r2,12000000
+    mov.eq r2,0x200ccc03
+    mov.ne r2,0x200ccc04
+    mov.eq r3,0x200c9602
+    mov.ne r3,0x20109602
+    ld.di r0,[0x900008]
+    cmp r0,r2
+    bne clock_error
+    ld.di r0,[pll2]
+    cmp r0,r3
+    bne clock_error
+    ld.di r0,[pll_gate]
+    and r0,r0,48
+    cmp r0,48
+    bne clock_error
+    ld r0,[0xf6ac6c]
+    cmp r0,272000000
+    bne clock_error
+    ld r1,[0xf67890]
+    cmp r1,150
+    bne clock_error
+private_clock_ready:
     ld r0,[r16,20]
     st r0,[0xf6cc58]
     b report_clocks
@@ -672,8 +701,12 @@ init_slots:
     st.di r0,[r15]
     ld r26,[r16,8]
     ld r27,[r16,12]
+    .macro cmp_dual_slot profile
+    cmp \profile,profiles+64*profile_raw19
+    cmp.ne \profile,profiles+64*profile_raw20
+    .endm
 next_bank:
-    cmp r16,profiles+64*profile_raw19
+    cmp_dual_slot r16
     bne service_bank
     /* Opening a free TX slot consumes no input headroom. Keep a bounded
        hold across the frame boundary until the backlog subsides. */
@@ -739,7 +772,7 @@ have_first_ready:
     ld r0,[r3,28]
     cmp r0,0
     beq slot_ready
-    cmp r16,profiles+64*profile_raw19
+    cmp_dual_slot r16
     bne queue_full
     /* A completion can release this slot within the remaining input
        headroom. Bound the wait even if DMA makes no further progress. */
@@ -790,7 +823,7 @@ frame_banks_ready:
 append_bank:
     mov r2,r25
     mov r1,r18
-    cmp r16,profiles+64*profile_raw19
+    cmp_dual_slot r16
     bne select_packer
     mov lp_count,profile_raw19_words/4-1
     mov r7,0x0ff00ff0
@@ -967,7 +1000,7 @@ packed:
     add r18,r18,r17
     cmp r18,r27
     mov.eq r18,r26
-    cmp r16,profiles+64*profile_raw19
+    cmp_dual_slot r16
     beq bank_accounted
     sub r23,r23,r24
     ld r1,[r14,pack_min]
@@ -988,7 +1021,7 @@ bank_accounted:
     add r21,r21,1
     sub.f r20,r20,1
     bz submit_frame
-    cmp r16,profiles+64*profile_raw19
+    cmp_dual_slot r16
     bne check_pending_slot
     breq r23,0,check_mid_elapsed
 raw19_kick_window:
@@ -1043,7 +1076,7 @@ submit_frame:
     cmp r2,r0
     mov.eq r2,0
     st r2,[r13,72]
-    cmp r16,profiles+64*profile_raw19
+    cmp_dual_slot r16
     bne kick_after_frame
     add r23,r23,1
     b raw19_kick_window
@@ -1089,7 +1122,7 @@ kick_with_limit:
     add r0,r0,r4
     cmp r0,r5
     bhs kick_done
-    cmp r16,profiles+64*profile_raw19
+    cmp_dual_slot r16
     bne submit_descriptor
     sub r23,r23,1
 submit_descriptor:
@@ -1134,15 +1167,19 @@ observe:
     sub.f r5,r2,r19
     mov r19,r2
     add.mi r5,r5,r1
-    /* At the fastest profile and slowest qualified timer, <16 words/tick.
-       Allow two tick edges and a DMA burst at the observation boundary. */
+    /* Allow two tick edges and a DMA burst at the observation boundary. */
     add r4,r4,3
-    cmp r16,profiles+64*profile_raw19
+    cmp_dual_slot r16
     bne ordinary_slope
-    /* ceil(4 * 292 MHz / (15 * 990 kHz)) = 79 bytes per tick. */
+    /* At the 990 kHz timer floor raw19 allows 79 bytes/tick and raw20 allows 81. */
     add2 r0,r4,r4
     asl r0,r0,4
+    cmp r16,profiles+64*profile_raw20
+    beq raw20_slope
     sub r4,r0,r4
+    b check_slope
+raw20_slope:
+    add r4,r0,r4
     b check_slope
 ordinary_slope:
     asl r4,r4,6
@@ -1395,6 +1432,8 @@ change_clock:
     mov r1,raw16_clocks
     cmp r16,profiles+64*profile_raw19
     mov.eq r1,raw16_clocks+72
+    cmp r16,profiles+64*profile_raw20
+    mov.eq r1,raw16_clocks+144
     mov r2,2
 apply_clock:
     bl set_clock
