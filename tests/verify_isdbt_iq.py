@@ -735,10 +735,15 @@ def verify_rtl_protocol():
     import termios
     import threading
     rtl = rtl_tcp
-    with (patch.object(sys, "argv", ["pxs1ud-rtl-tcp", "--lpf", "7", "--port", "0", "--iq-port", "0"]),
+    argv = ["pxs1ud-rtl-tcp", "--lpf", "7", "--port", "0", "--iq-port", "0"]
+    with (patch.object(sys, "argv", argv), patch.dict(os.environ, PXS1UD_SDR_RTL_PPM="6.66"),
           patch.object(rtl.signal, "signal"), patch.object(rtl, "serve") as serve,
           patch.object(probe, "receiver", return_value=nullcontext((lambda _: fw.VERSION, None, None)))):
         rtl.main()
+        assert serve.call_args.kwargs["rtl_ppm"] == 6.66
+        argv.extend(["--rtl-ppm", "-1.5"])
+        rtl.main()
+    assert serve.call_args.kwargs["rtl_ppm"] == -1.5
     assert serve.call_args.kwargs["rtl_lpf"] == 7
 
     def shifted_frames(connection, hz, banks, name, timeout, output, **kwargs):
@@ -753,6 +758,19 @@ def verify_rtl_protocol():
         rtl.receive(rtl.Settings(frequency=93_300_000, rate=1_000_000), sender_sock, threading.Event())
         sender_sock.shutdown(socket.SHUT_WR)
         assert len(reader_sock.recv(16384, socket.MSG_WAITALL)) == 2 * 1200
+
+    # A write may be the first indication of peer closure. Stop the producer
+    # without turning a client disconnect into a USB capture failure.
+    sender_sock, reader_sock = socket.socketpair()
+    with (sender_sock, patch.object(probe, "receiver", return_value=nullcontext()),
+          patch.object(rtl, "acquire", shifted_frames)):
+        reader_sock.close()
+        stop = threading.Event()
+        tx = rtl.LiveSender(sender_sock, 1_000_000)
+        rtl.receive(rtl.Settings(frequency=93_300_000, rate=1_000_000), sender_sock, stop, sender=tx)
+        assert stop.is_set() and tx.peer_closed
+        tx.reset(closing=True)
+        assert (tx.sent_frames, tx.overflow_frames, tx.discarded_frames) == (0, 0, 1)
 
     events = queue.Queue()
     shutdown = threading.Event()
@@ -778,7 +796,8 @@ def verify_rtl_protocol():
 
     with socket.create_server(("127.0.0.1",0)) as listener:
         address = listener.getsockname()
-        thread = threading.Thread(target=rtl.serve, args=(listener,shutdown,capture), kwargs={"rtl_lna": 2, "rtl_mixer": 6, "rtl_lpf": 1})
+        thread = threading.Thread(target=rtl.serve, args=(listener,shutdown,capture),
+                                  kwargs={"rtl_lna": 2, "rtl_mixer": 6, "rtl_lpf": 1, "rtl_ppm": 6.66})
         thread.start()
         try:
             with socket.create_connection(address,timeout=3) as c:
@@ -803,13 +822,17 @@ def verify_rtl_protocol():
                 assert events.get(timeout=3)==("idle",)
                 assert events.get(timeout=3)==("tune",787_998_424,14_800_000)
                 assert c.recv(2,socket.MSG_WAITALL)==bytes((128,129))
+                c.sendall(rtl.COMMAND.pack(1,352_603_125) + rtl.COMMAND.pack(5,0))
+                assert events.get(timeout=3) == ("idle",)
+                assert events.get(timeout=3) == ("tune",352_605_473,14_800_000)
+                assert c.recv(2,socket.MSG_WAITALL) == bytes((128,129))
                 with socket.create_connection(address,timeout=3) as second:
                     second.settimeout(1)  # gr-osmosdr's read timeout
                     assert second.recv(12,socket.MSG_WAITALL) == rtl.HEADER
                     assert c.recv(1) == b""
                     assert events.get(timeout=3) == ("idle",)
                     assert second.recv(2, socket.MSG_WAITALL) == bytes((128,129))
-                    assert events.get(timeout=1) == ("tune",100_000_000,2_400_000)
+                    assert events.get(timeout=1) == ("tune",100_000_666,2_400_000)
                 assert events.get(timeout=1) == ("idle",)
         finally:
             shutdown.set()
@@ -833,8 +856,24 @@ def verify_rtl_protocol():
             self.sent.extend(chunk)
             return len(chunk)
 
-    fake = PartialSocket([3, 0, 0, 1, 4])
-    tx = rtl.LiveSender(fake)
+    # The converter reuses one buffer. A stalled write must own its tail and
+    # every queued frame until the socket accepts them, in order.
+    fake = PartialSocket([1, 0, 0, 0])
+    tx = rtl.LiveSender(fake, 4)
+    buf = bytearray(4)
+    def reuse(data):
+        buf[:] = data
+        return memoryview(buf)
+    for chunk in (b"abcd", b"efgh", b"ijkl"):
+        assert tx.send_frame(reuse, chunk)
+    assert not tx.send_frame(reuse, b"mnop")
+    fake.allowances.extend([3, 2, 2, 4, 4])
+    assert tx.send_frame(reuse, b"qrst")
+    assert bytes(fake.sent) == b"abcdefghijklqrst"
+    assert (tx.sent_frames, tx.dropped_frames, tx.sent_bytes) == (4, 1, 16)
+
+    fake = PartialSocket([3, 0, 0, 0, 1, 4])
+    tx = rtl.LiveSender(fake, 1)
     calls = 0
     def payload(data):
         nonlocal calls
@@ -842,12 +881,14 @@ def verify_rtl_protocol():
         return data
     assert tx.send_frame(lambda: payload(b"\x01\x02\x03\x04\x05\x06")) is True
     assert bytes(fake.sent) == b"\x01\x02\x03" and calls == 1
-    assert tx.send_frame(lambda: payload(b"\xaa\xbb")) is False  # dropped without running converter
-    assert calls == 1
+    assert tx.send_frame(lambda: payload(b"\xaa\xbb"))
+    assert not tx.send_frame(lambda: payload(b"\xcc\xdd"))  # full queue: skip conversion
+    assert calls == 2
     tx.reset()  # retune discards stale tail except 1 byte needed to close the odd (I, Q) pair
     assert tx.send_frame(lambda: payload(b"\x10\x20\x30\x40")) is True
     assert bytes(fake.sent) == b"\x01\x02\x03\x04\x10\x20\x30\x40" and len(fake.sent) % 2 == 0
-    assert (tx.sent_frames, tx.dropped_frames, tx.sent_bytes) == (1, 2, len(fake.sent))
+    assert (tx.sent_frames, tx.dropped_frames, tx.sent_bytes) == (1, 3, len(fake.sent))
+    assert (tx.overflow_frames, tx.discarded_frames) == (1, 2)
     # A TCP peer with a closed receive window must leave only a bounded Send-Q.
     for rate, requested_buffer in ((1_050_000, 128 * 1024), (19_466_667, 1_946_666)):
         with socket.create_server(("127.0.0.1", 0)) as listener, socket.socket() as peer:
@@ -872,8 +913,9 @@ def verify_rtl_protocol():
                 assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF) == capacity
                 assert 0 < queued <= capacity + len(frame), queued
                 warning.assert_called_once()
-                _, sent, dropped, written = warning.call_args.args
+                _, sent, dropped, written, overflow, discarded = warning.call_args.args
                 assert 0 < sent < 512 and sent + dropped == 512
+                assert overflow > 0 and discarded > 0 and dropped == overflow + discarded
                 assert sent * len(frame) <= written < (sent + 1) * len(frame)
             assert peer.recv(len(rtl.HEADER), socket.MSG_WAITALL) == rtl.HEADER
             assert sum(map(len, iter(lambda: peer.recv(65536), b""))) == written

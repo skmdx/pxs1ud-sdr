@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 """Share one ISDB I/Q receiver between rtl_tcp and native wire-I/Q clients."""
 import argparse
+from collections import deque
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 import logging
 import json
+import os
 from pathlib import Path
 import selectors
 import signal
@@ -31,7 +33,7 @@ LOG = logging.getLogger("rtl_tcp")
 class Settings:
     frequency: int = 100_000_000
     rate: int = 2_400_000
-    ppm: int = 0
+    ppm: float = 0
     manual_gain: bool = False
     gain_code: int = 6
     lna: int = 0
@@ -40,9 +42,9 @@ class Settings:
 
     @property
     def tuned(self):
-        return wire.corrected(self.frequency, self.ppm)
+        return int(wire.corrected(self.frequency, self.ppm))
 
-    def command(self, cmd, value):
+    def command(self, cmd, value, *, default_ppm=0):
         if cmd == 1:
             updated = replace(self, frequency=value)
         elif cmd == 2:
@@ -52,7 +54,8 @@ class Settings:
             return replace(self, rate=rate)
         elif cmd == 5:
             ppm = value if value < 1 << 31 else value - (1 << 32)
-            updated = replace(self, ppm=ppm)
+            # Many clients always send SET_FREQ_CORRECTION(0) during startup.
+            updated = replace(self, ppm=ppm or default_ppm)
         elif cmd == 3:
             return replace(self, manual_gain=bool(value))
         elif cmd in (4, 0x0d):
@@ -67,7 +70,7 @@ class Settings:
             return self
         if FREQ_MIN <= updated.frequency <= FREQ_MAX and FREQ_MIN <= updated.tuned <= FREQ_MAX:
             return updated
-        LOG.warning("ignored unsupported tune (%d Hz, %d ppm)", updated.frequency, updated.ppm)
+        LOG.warning("ignored unsupported tune (%d Hz, %g ppm)", updated.frequency, updated.ppm)
         return self
 
 
@@ -92,17 +95,34 @@ def acquire(*args, **kwargs):
 
 
 class LiveSender:
-    """Non-blocking rtl_tcp sender that drops whole frames on backpressure while keeping 2-byte I/Q alignment."""
+    """Non-blocking CU8 output. Own stalled frames before the converter reuses its buffer."""
 
-    def __init__(self, client):
+    def __init__(self, client, rate):
         self.client = client
         self.pending = memoryview(b"")
         self._pending_frame = False
+        self._backlog = deque()
+        self._queued = 0
+        self.set_rate(rate)
+        self.peer_closed = False
         self.last_send = time.monotonic()
-        self.sent_frames = self.dropped_frames = self.sent_bytes = 0
+        self.sent_frames = self.sent_bytes = 0
+        self.overflow_frames = self.discarded_frames = 0
+
+    @property
+    def dropped_frames(self):
+        return self.overflow_frames + self.discarded_frames
+
+    def set_rate(self, rate):
+        # Up to one second behind the in-flight frame, capped for wideband streams.
+        self._limit = min(2 * rate, 2 * 1024 * 1024)
 
     def _flush(self):
-        while self.pending:
+        while self.pending or self._backlog:
+            if not self.pending:
+                self.pending = memoryview(self._backlog.popleft())
+                self._queued -= len(self.pending)
+                self._pending_frame = True
             try:
                 sent = self.client.send(self.pending, socket.MSG_DONTWAIT)
             except BlockingIOError:
@@ -112,26 +132,37 @@ class LiveSender:
             self.pending = self.pending[sent:]
             self.sent_bytes += sent
             self.last_send = time.monotonic()
-        if self._pending_frame:
-            self.sent_frames += 1
-            self._pending_frame = False
+            if not self.pending and self._pending_frame:
+                self.sent_frames += 1
+                self._pending_frame = False
         return True
 
     def send_frame(self, make_payload, *args):
         if not self._flush():
-            self.dropped_frames += 1
-            return False
-        # The converter can now reuse the buffer that backed the preceding frame.
+            if self._queued >= self._limit:
+                self.overflow_frames += 1
+                return False
+            frame = make_payload(*args)
+            if self._queued + len(frame) > self._limit:
+                self.overflow_frames += 1
+                return False
+            self._backlog.append(bytes(frame))
+            self._queued += len(frame)
+            return True
         self.pending = memoryview(make_payload(*args))
         self._pending_frame = True
-        self._flush()
+        if not self._flush():
+            self.pending = memoryview(bytes(self.pending))
         return True
 
     def reset(self, *, closing=False):
+        self.discarded_frames += len(self._backlog)
+        self._backlog.clear()
+        self._queued = 0
         # On retune, keep the Q byte if the peer already has its I byte.
         keep = 0 if closing else len(self.pending) % 2
         if len(self.pending) > keep:
-            self.dropped_frames += int(self._pending_frame)
+            self.discarded_frames += int(self._pending_frame)
             self._pending_frame = False
             self.pending = self.pending[:keep]
 
@@ -149,7 +180,7 @@ def enable_keepalive(client):
 def receive(settings, client, stop, sender=None):
     rate, name, up, down = rates.resolve_rate(settings.rate)
     profile = iq.PROFILES[name]
-    tx = sender if sender is not None else LiveSender(client)
+    tx = sender if sender is not None else LiveSender(client, rate)
 
     class Output:
         def start(self, native):
@@ -166,7 +197,13 @@ def receive(settings, client, stop, sender=None):
 
         def write(self, data):
             if not stop.is_set():
-                tx.send_frame(self.convert, data)
+                try:
+                    tx.send_frame(self.convert, data)
+                except (BrokenPipeError, ConnectionResetError):
+                    # The writer can observe a disconnect before the command
+                    # reader. Use the same request-stop and USB drain path.
+                    tx.peer_closed = True
+                    stop.set()
             return len(data)
 
         def flush(self):
@@ -185,15 +222,15 @@ def receive(settings, client, stop, sender=None):
             tx.send_frame(lambda: silence)
 
 
-def session(client, shutdown, capture, lna=0, mixer=0, lpf=0):
-    desired = Settings(lna=lna, mixer=mixer, lpf=lpf)
+def session(client, shutdown, capture, lna=0, mixer=0, lpf=0, default_ppm=0):
+    desired = Settings(lna=lna, mixer=mixer, lpf=lpf, ppm=default_ppm)
     partial = bytearray()
     awaiting_command = True
     deadline = time.monotonic() + 0.28
     worker = None
     stopping = threading.Event()
     failures = []
-    sender = LiveSender(client) if capture is receive else None
+    sender = LiveSender(client, desired.rate) if capture is receive else None
 
     def run(settings, stop):
         try:
@@ -222,11 +259,15 @@ def session(client, shutdown, capture, lna=0, mixer=0, lpf=0):
                 if worker and not worker.is_alive():
                     worker.join()
                     worker = None
-                    if sender is not None:
-                        sender.reset()
                     if failures:
                         raise failures[0]
+                    if sender is not None:
+                        if sender.peer_closed:
+                            return
+                        sender.reset()
                 if worker is None and time.monotonic() >= deadline:
+                    if sender is not None:
+                        sender.set_rate(desired.rate)
                     client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF,
                                       max(128 * 1024, min(2 * 1024 * 1024, desired.rate // 10)))
                     stopping = threading.Event()
@@ -246,7 +287,7 @@ def session(client, shutdown, capture, lna=0, mixer=0, lpf=0):
                     new = desired
                     length = len(partial) // COMMAND.size * COMMAND.size
                     for cmd, value in COMMAND.iter_unpack(partial[:length]):
-                        new = new.command(cmd, value)
+                        new = new.command(cmd, value, default_ppm=default_ppm)
                     del partial[:length]
                     if new != desired or (length and awaiting_command and worker is None):
                         desired = new
@@ -260,9 +301,10 @@ def session(client, shutdown, capture, lna=0, mixer=0, lpf=0):
             worker.join()
         if sender is not None:
             sender.reset(closing=True)
-            log = LOG.warning if sender.dropped_frames else LOG.info
-            log("sent_frames=%d dropped_frames=%d sent_bytes=%d",
-                sender.sent_frames, sender.dropped_frames, sender.sent_bytes)
+            log = LOG.warning if sender.overflow_frames else LOG.info
+            log("sent_frames=%d dropped_frames=%d sent_bytes=%d overflow_frames=%d discarded_frames=%d",
+                sender.sent_frames, sender.dropped_frames, sender.sent_bytes,
+                sender.overflow_frames, sender.discarded_frames)
         if failures:
             LOG.warning("stream ended: %s", failures[0])
 
@@ -416,7 +458,7 @@ def native_session(client, shutdown, capture):
 
 
 def serve(listener, shutdown, capture=receive, native_listener=None, native=native_capture, unix_listener=None,
-          rtl_lna=0, rtl_mixer=0, rtl_lpf=0):
+          rtl_lna=0, rtl_mixer=0, rtl_lpf=0, rtl_ppm=0):
     """Hand the receiver to the latest accepted connection after the old capture drains."""
 
     def handle(client, is_native, stop):
@@ -428,7 +470,7 @@ def serve(listener, shutdown, capture=receive, native_listener=None, native=nati
                         client.sendall(wire.line(dict(event="error", id=last_id, cause="preempted",
                                                       reason="receiver taken over by a newer connection")))
                 else:
-                    session(client, stop, capture, rtl_lna, rtl_mixer, rtl_lpf)
+                    session(client, stop, capture, rtl_lna, rtl_mixer, rtl_lpf, rtl_ppm)
             except (OSError, ValueError) as exc:
                 LOG.info("client closed: %s", exc)
         LOG.info("idle")
@@ -465,6 +507,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--rtl-tcp-port", "--port", type=int, default=1234)
+    parser.add_argument("--rtl-ppm", type=float, default=os.environ.get("PXS1UD_SDR_RTL_PPM", "0"),
+                        help="RTL-TCP tuning correction when client ppm is zero or absent "
+                             "(default: PXS1UD_SDR_RTL_PPM or 0)")
     parser.add_argument("--iq-port", type=int, default=1235)
     parser.add_argument("--lna", type=int, choices=range(6), default=0, help="RF LNA stage for rtl_tcp clients (0: stock AGC)")
     parser.add_argument("--mixer", type=int, choices=range(8), default=0, help="RF mixer stage for rtl_tcp clients (0: stock AGC)")
@@ -473,6 +518,8 @@ def main():
     parser.add_argument("--iq-unix", type=Path, help="also listen on this native Unix socket")
     parser.add_argument("--stock", type=Path, default=iq.DEFAULT_STOCK, help="load the current I/Q overlay if required")
     args = parser.parse_args()
+    if not -1000 <= args.rtl_ppm <= 1000:
+        parser.error("--rtl-ppm must be in [-1000, 1000]")
     logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
     shutdown = threading.Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
@@ -493,7 +540,7 @@ def main():
             if current != iq.VERSION:
                 probe.reload_firmware(request, send, iq.build(args.stock.read_bytes()), previous=current)
         serve(listener, shutdown, native_listener=iq_listener, unix_listener=unix_listener,
-              rtl_lna=args.lna, rtl_mixer=args.mixer, rtl_lpf=args.lpf)
+              rtl_lna=args.lna, rtl_mixer=args.mixer, rtl_lpf=args.lpf, rtl_ppm=args.rtl_ppm)
 
 
 if __name__ == "__main__":
