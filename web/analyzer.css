@@ -1,0 +1,325 @@
+/* SPDX-License-Identifier: Apache-2.0 OR MIT */
+:root {
+  color-scheme: dark;
+  --bg: #0a0f16;
+  --panel: #131c27;
+  --field: #0d1520;
+  --line: #283545;
+  --border: #36465a;
+  --text: #edf3fc;
+  --muted: #9eafc3;
+  --mint: #5ce5c1;
+  --blue: #82bcff;
+  --amber: #ffbf72;
+  --mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  --rail: clamp(276px, 22vw, 330px);
+  --gap: 16px;
+  --pad: 18px;
+}
+* { box-sizing: border-box; min-width: 0 }
+[hidden] { display: none !important }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, sans-serif; -webkit-text-size-adjust: 100% }
+button, input, select {
+  font: inherit;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0 10px;
+  min-height: 36px;
+  background: var(--field);
+  touch-action: manipulation;
+}
+input, select { width: 100%; font: 14px var(--mono); font-variant-numeric: tabular-nums }
+input[type=number] { appearance: textfield; -moz-appearance: textfield }
+input::-webkit-inner-spin-button, input::-webkit-outer-spin-button { appearance: none; margin: 0 }
+input::placeholder { color: var(--muted); font-size: 13px }
+button, select, input[type=range], input[type=checkbox] { cursor: pointer }
+button, h1, h2, .actions, nav, .bar, .graph-head, .legend, .graph-actions, .zoom, .hint,
+#waterfallHead, .scale, .toggle, .unit, .markers > div, .audio-level, #tapHint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+button { justify-content: center; background: #1c2836; font-size: 13px; white-space: nowrap }
+button:disabled { color: #718399; cursor: default }
+button:hover:enabled, select:hover, input:hover { border-color: #607a92 }
+button:focus-visible, select:focus-visible, input:focus-visible, .unit:focus-within {
+  outline: 2px solid var(--mint);
+  outline-offset: 2px;
+}
+button[aria-pressed=true] { color: var(--mint); background: #16352f; border-color: #388f79 }
+svg { flex: none; width: 17px; height: 17px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
+h1, h2, p { margin: 0 }
+h1 { font-size: 19px; letter-spacing: -.025em; white-space: nowrap; gap: 9px }
+h1 svg { color: var(--mint); width: 32px; height: 32px; stroke-width: 2.2 }
+h1 small { font: 12px var(--mono); color: var(--muted); letter-spacing: .08em }
+h2 { font-size: 14px; font-weight: 620; letter-spacing: .025em; min-height: 24px }
+h2 svg { color: var(--mint); width: 18px; height: 18px }
+h2 button, h2 .toggle { margin-left: auto }
+label { display: grid; gap: 6px; font-size: 12px; color: var(--muted) }
+p, .hint, .readouts, .audio-level, .scale { color: var(--muted); font-size: 12px }
+.unit { padding-right: 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--field); gap: 2px }
+.unit input { border: none; outline: none; background: transparent; padding-right: 0; min-height: 34px }
+.unit span { flex: none; font: 12px var(--mono) }
+.pair, .gains { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px }
+.gains { grid-template-columns: repeat(3,minmax(0,1fr)) }
+.pair:not(:has(> :not([hidden]))) { display: none }
+.toggle { cursor: pointer; justify-content: space-between; font-weight: 400 }
+.toggle input {
+  appearance: none;
+  width: 32px;
+  min-height: 18px;
+  margin: 0;
+  background: #425066;
+  border: 0;
+  border-radius: 12px;
+  position: relative;
+}
+.toggle input::before { content: ""; position: absolute; width: 12px; height: 12px; background: #dbe5f1; border-radius: 50%; left: 3px; top: 3px }
+.toggle input:checked { background: var(--mint) }
+.toggle input:checked::before { transform: translateX(14px); background: #103329 }
+
+/* Mode selection and receiver state */
+.topbar { background: #101822; border-bottom: 1px solid var(--line) }
+.bar, main { max-width: 1840px; padding-inline: clamp(14px, 1.8vw, 32px); margin: 0 auto }
+.bar { gap: var(--gap); height: 66px }
+.bar h1 { flex: 0 0 var(--rail) }
+nav { height: 100%; gap: 14px }
+nav button, nav button[aria-pressed=true] {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  height: 100%;
+  padding-inline: 10px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 550;
+}
+nav button[aria-pressed=true] { color: var(--mint); border-color: currentColor }
+nav button:hover:enabled { color: white }
+.actions { margin-left: auto; gap: 12px }
+#state { display: flex; align-items: center; color: var(--muted); font-size: 13px; gap: 8px; white-space: nowrap; margin-right: 8px }
+#state::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor }
+#state.active { color: var(--mint) }
+#state.error { color: #ff9797 }
+#start, #stop { min-width: 92px; font-weight: 700; font-size: 14px; border: 0; background: var(--mint); color: #072d26 }
+#stop { background: #ff9899; color: #441617 }
+#start:hover, #stop:hover { filter: brightness(1.1) }
+#start svg, #stop svg { fill: currentColor; width: 15px }
+
+/* Receiver and audio controls */
+main {
+  display: grid;
+  grid-template-columns: var(--rail) minmax(0,1fr);
+  height: clamp(726px, calc(100dvh - 67px), 1182px);
+  grid-template-rows: auto minmax(0,1fr);
+  grid-template-areas: "tune graph" "audio graph";
+  gap: var(--gap);
+  padding-block: var(--gap) calc(var(--gap) + env(safe-area-inset-bottom,0px));
+}
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden }
+.tune, .audio, #liveFields, #sweepFields, fieldset { display: grid; gap: 12px; align-content: start }
+.tune, .audio, #detectionsBox { padding: var(--pad) }
+.tune { grid-area: tune; align-self: start }
+#liveFields, #sweepFields { gap: 10px }
+.frequency .unit { background: #0a131c; border-color: #35514f; padding-right: 13px }
+.frequency input { color: var(--mint); font: 600 clamp(24px,1.95vw,31px) var(--mono); min-height: 52px; letter-spacing: -.04em }
+.frequency span span { color: var(--mint); font-size: 14px }
+.stepper { display: grid; grid-template-columns: 40px 1fr 40px; gap: 8px }
+.stepper label { display: flex; align-items: center; gap: 6px; white-space: nowrap }
+.stepper .unit { flex: 1 }
+.stepper input { text-align: center; padding-left: 4px }
+#stations, #presets, #lpf { font: 13px system-ui,sans-serif }
+.audio { grid-area: audio; align-content: space-between; max-height: 380px; min-height: min-content }
+.audio h2 svg, #audioMeter { color: var(--blue) }
+#audioToggle { min-height: 26px; padding-inline: 12px; font: bold 12px var(--mono); color: var(--muted) }
+#audioToggle[aria-pressed=true] { color: var(--blue); background: #1b354e; border-color: #4774a4 }
+.audio-level { justify-content: space-between; border-top: 1px solid var(--line); padding-top: 10px }
+.slider { display: grid; grid-template-columns: 4.4em 1fr 4.7em; gap: 4px; align-items: center }
+input[type=range] { padding: 0; margin: 0; min-height: 22px; accent-color: var(--blue) }
+.slider output, #audioMeter { text-align: right; font: 12px var(--mono) }
+.slider output { color: var(--text) }
+
+/* Spectrum, waterfall and markers */
+.graph {
+  grid-area: graph;
+  display: grid;
+  grid-template-rows: auto auto minmax(205px, 2fr) auto minmax(90px, 1fr) auto auto;
+}
+.graph.spectrum-only { grid-template-rows: auto auto minmax(340px, 1fr) auto auto }
+.graph-head, #waterfallHead, .markers, .hint, .readouts { padding-inline: var(--pad) }
+.graph-head { border-bottom: 1px solid var(--line); min-height: 56px; gap: 18px; flex-wrap: wrap; padding-block: 10px }
+.legend { gap: 13px; font: 12px var(--mono) }
+.legend label { display: flex; align-items: center; cursor: pointer; gap: 5px; font-size: 13px }
+.legend > :first-child { --tone: var(--mint) }
+.legend > :nth-child(2), .legend > :nth-child(4) { --tone: var(--amber) }
+.legend > :nth-child(3) { --tone: var(--blue) }
+.legend span, .legend label:has(:checked) { color: var(--tone) }
+.legend input { cursor: pointer; width: 14px; min-height: 14px; padding: 0; margin: 0; accent-color: var(--tone) }
+.graph-actions { margin-left: auto; flex-wrap: wrap; gap: 6px }
+.graph-actions button, #clear, #clearMarks, #closeSettings { min-height: 32px; font-size: 12px; padding: 0 8px; gap: 5px }
+.graph-actions svg, #clear svg { width: 15px; height: 15px }
+#clear, #clearMarks, #closeSettings { border: 0; background: transparent; padding: 0 4px }
+#clear:hover:enabled, #clearMarks:hover:enabled, #closeSettings:hover { color: var(--mint) }
+.zoom { gap: 0; margin-left: 6px }
+.zoom button { border-radius: 0; border-left-width: 0; font-family: var(--mono) }
+.zoom button:first-child { border-radius: 6px 0 0 6px; border-left-width: 1px }
+.zoom button:last-child { border-radius: 0 6px 6px 0 }
+#zoomReset { min-width: 49px }
+#zoomReset[data-zoomed=true] { color: var(--mint) }
+.readouts { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding-block: 11px 4px; background: var(--field) }
+#status { text-wrap: balance; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; color: #c3d2e3 }
+#status.error { color: #ff9797 }
+#advMeta { text-align: right; font-family: var(--mono) }
+.plot { position: relative; background: var(--field); overflow: hidden }
+canvas { width: 100%; height: 100%; display: block; position: absolute; inset: 0; touch-action: pan-y; cursor: crosshair }
+.graph[data-zoomed=true] canvas { cursor: grab }
+.graph[data-dragging=true] canvas { cursor: grabbing }
+#empty { position: absolute; background: radial-gradient(ellipse 155px 78px at center, var(--field) 18%, transparent 100%); inset: 0; pointer-events: none; display: grid; place-content: center; justify-items: center; gap: 6px; color: var(--muted); font-size: 12px }
+#empty strong { color: var(--text); font-size: 15px; font-weight: 550 }
+#empty svg { width: 54px; height: 46px; color: var(--mint); stroke-width: 1.2 }
+#waterfallHead { justify-content: space-between; min-height: 42px; border-block: 1px solid var(--line) }
+#waterfallHead svg { color: var(--blue) }
+.scale { font: 11px var(--mono); gap: 6px }
+.scale i { width: clamp(70px,9vw,156px); height: 6px; border-radius: 2px }
+#waterfallPlot { background: #0a1422 }
+.markers { display: grid; grid-template-columns: 1fr 1fr 1fr auto; align-items: center; min-height: 68px; border-top: 1px solid var(--line); gap: 14px }
+.markers > div + div { border-left: 1px solid var(--line); padding-left: 16px }
+.markers b { display: grid; place-items: center; flex: 0 0 24px; height: 24px; font: bold 14px var(--mono); background: #453627; color: var(--amber); border-radius: 5px }
+.markers > :nth-child(2) b { background: #213852; color: var(--blue) }
+.markers > :nth-child(3) b { background: #253244; color: #c7d4e5 }
+.markers output { font: 12px/1.6 var(--mono); white-space: pre-line; overflow-wrap: anywhere }
+.hint { display: flex; justify-content: space-between; border-top: 1px solid var(--line); min-height: 38px; font-size: 11px }
+#pickMode { display: flex; align-items: center; white-space: nowrap }
+#action { min-height: 28px; font: 12px system-ui,sans-serif; padding: 0 4px; width: auto }
+#detectionsBox { grid-area: audio; align-self: start; display: flex; flex-direction: column; max-height: 100%; overflow: auto }
+#detSummary { font-size: 14px; flex: none }
+#detectionsBox p, #rejectedDetails { flex: none; margin: 4px 0; overflow-wrap: anywhere }
+#rejectedDetails { font-size: 12px; color: var(--muted) }
+#rejectedDetails summary { cursor: pointer }
+#detList { display: grid; grid-auto-rows: max-content; align-content: start; gap: 6px; overflow: auto; margin-top: 4px }
+.det-pill { display: grid; min-height: 54px; justify-content: start; justify-items: start; padding: 7px 10px; gap: 2px 6px; font: 12px/1.4 var(--mono) }
+.det-pill strong { font-size: 13px }
+.det-pill span:first-of-type { grid-row: 2; grid-column: 1/-1; color: var(--muted) }
+.det-pill:hover { color: var(--mint) }
+.det-burst { color: var(--amber) }
+
+/* Advanced settings */
+dialog.panel { color: var(--text); padding: 20px; width: min(436px, 94vw); max-height: 90dvh; overflow: auto }
+dialog::backdrop { background: #0009 }
+dialog h2 { font-size: 16px }
+fieldset { border: 0; border-top: 1px solid var(--line); padding: 12px 0; margin: 16px 0 0 }
+legend { color: var(--text); padding: 0 12px 0 0; font-size: 13px }
+dialog p { margin-top: 10px }
+
+@media (max-width: 1080px), (max-height: 790px) {
+  :root { --pad: 13px; --gap: 12px }
+  .bar { height: 58px }
+  .graph-head { column-gap: 12px; row-gap: 6px }
+  main { height: clamp(652px, calc(100dvh - 59px), 1174px) }
+  .tune, .audio { gap: 9px }
+  #liveFields, #sweepFields { gap: 8px }
+  .audio-level { padding-top: 6px }
+  .audio .pair, .audio label { gap: 4px }
+  .markers { min-height: 60px }
+  .legend { gap: 9px }
+  nav { gap: 4px }
+  .actions { gap: 8px }
+  .bar h1 { flex-basis: auto; margin-right: auto }
+  #settings span { display: none }
+}
+@media (max-width: 980px) {
+  .graph-head { justify-content: space-between }
+  .readouts { flex-direction: column }
+  #advMeta { text-align: left }
+  .graph-actions { width: 100%; margin: 0 }
+  .zoom { margin-left: auto }
+  .markers { gap: 6px }
+  .markers > div + div { padding-left: 6px }
+  .markers > div { gap: 5px }
+  .markers output { font-size: 11px }
+  .hint > span:last-child { display: none }
+  .readouts { flex-wrap: wrap; gap: 2px 10px }
+  .frequency input { font-size: 23px }
+}
+@media (max-width: 820px) {
+  :root { --gap: 10px; --pad: 12px }
+  .bar, main { padding-inline: var(--gap) }
+  .bar { height: auto; flex-wrap: wrap; gap: 0; padding-top: 8px }
+  nav { width: 100%; order: 3; height: 45px; margin-top: 4px }
+  nav button { flex: 1; padding: 0 4px; font-size: 13px; gap: 6px }
+  #start, #stop { min-width: 74px }
+  .topbar { position: sticky; top: 0; z-index: 1 }
+  main { height: auto; grid-template-columns: 1fr; grid-template-rows: auto; grid-template-areas: "tune" "graph" "detections" "audio" }
+  .tune { grid-template-columns: repeat(2,minmax(0,1fr)); align-items: end; gap: 8px }
+  .tune h2, #sweepFields { grid-column: 1/-1 }
+  #liveFields { display: contents }
+  .frequency { grid-column: 1; grid-row: 2 }
+  .stepper { grid-column: 2; grid-row: 2; height: 44px }
+  .stepper label { display: grid; gap: 0; text-align: center; font-size: 10px }
+  .stepper .unit input { min-height: 26px }
+  .frequency input { min-height: 42px }
+  #stations { grid-area: 3/1 }
+  #liveFields .pair { grid-area: 3/2 }
+  .profile { grid-column: 1/-1; display: flex; align-items: center; white-space: nowrap; gap: 12px }
+  .profile select { flex: 1 }
+  #sweepFields { grid-template-columns: 1fr 1fr; align-items: end }
+  #sweepFields .pair, #sweepFields .toggle { grid-column: 1/-1 }
+  #presets { grid-column: 1/-1 }
+  #detectionsBox { grid-area: detections; max-height: 350px }
+  .graph { height: auto; grid-template-rows: auto auto clamp(218px,32dvh,360px) auto clamp(94px,15dvh,170px) auto auto }
+  .graph.spectrum-only { grid-template-rows: auto auto clamp(260px,40dvh,420px) auto auto }
+  .graph-head { padding-block: 7px }
+  .scale i { width: 58px }
+  .audio { grid-template-columns: 1fr 1fr; align-items: end; max-height: none }
+  .audio h2, .audio-level { grid-column: 1/-1 }
+  input, select { font-size: 16px }
+}
+@media (max-width: 540px) {
+  :root { --gap: 7px; --pad: 10px }
+  h1 { font-size: 16px; gap: 6px }
+  h1 small, nav button svg, #waterfallHead svg { display: none }
+  h1 svg { width: 25px }
+  #state { margin-right: 0; font-size: 12px; gap: 5px }
+  .actions { gap: 7px }
+  #settings { padding-inline: 7px }
+  #start, #stop { min-width: 64px; font-size: 13px; gap: 4px }
+  .frequency { grid-column: 1/-1; display: flex; align-items: center; gap: 8px; white-space: nowrap }
+  .frequency .unit { flex: 1; padding-right: 7px }
+  .frequency input { font-size: clamp(19px,5.7vw,25px); text-align: right; padding-right: 6px }
+  .stepper { grid-area: 3/1/auto/-1; height: auto }
+  .stepper label { display: flex; justify-content: center; font-size: 12px; gap: 10px }
+  .stepper .unit { max-width: 112px }
+  .stepper .unit input { min-height: 34px }
+  #stations { grid-area: 4/1 }
+  #liveFields .pair { grid-area: 4/2; gap: 4px }
+  #liveFields .pair button { font-size: 12px; padding: 0 3px }
+  .profile { display: grid; grid-template-columns: auto 1fr; gap: 8px }
+  .profile select, #stations { font-size: 13px; padding: 0 4px }
+  .graph-head h2, #waterfallHead h2 { font-size: 12px; gap: 5px }
+  .graph-head { column-gap: 4px; row-gap: 4px }
+  .legend { gap: 8px }
+  .legend label { font-size: 12px; gap: 4px }
+  .graph-actions button { padding: 0 6px }
+  #zoomReset { min-width: 43px }
+  #waterfallHead { min-height: 35px }
+  .scale { gap: 4px; font-size: 10px }
+  .scale i { width: 42px }
+  .readouts { padding-top: 7px; font-size: 11px; flex-direction: row }
+  .markers { gap: 3px; padding-block: 8px; align-items: start }
+  .markers > div { flex-direction: column; align-items: start; gap: 4px }
+  .markers b { flex-basis: 18px; width: 18px; font-size: 12px }
+  .markers output { font-size: 10px; line-height: 1.45 }
+  .audio { grid-template-columns: 1fr; gap: 10px }
+}
+@media (max-width: 374px) {
+  .frequency input { font-size: 18px; padding-left: 3px }
+  .profile { grid-template-columns: 1fr; gap: 4px }
+  #liveFields .pair { grid-template-columns: .85fr 1.15fr }
+  .graph-actions button svg { display: none }
+  .zoom button svg { display: block }
+  .graph-head h2 svg { display: none }
+  .legend { gap: 5px }
+  #state { font-size: 11px }
+}

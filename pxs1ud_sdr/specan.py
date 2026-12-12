@@ -727,6 +727,7 @@ def handler(endpoint):
             files = {
                 "/": ("index.html", "text/html"),
                 "/analyzer.js": ("analyzer.js", "text/javascript"),
+                "/analyzer.css": ("analyzer.css", "text/css"),
             }
             if self.path not in files:
                 self.send_error(404)

@@ -57,7 +57,6 @@ def verify_source_tree():
     )
     assert built == assembled and len(built) == 7354
     assert sha256(built).hexdigest() == "153f2d58823d441c5a0a895c8a8fc0f289d4d0ba126748b1de16b71c6a6086ff"
-    assert data_path("web", "index.html").is_file() and data_path("web", "analyzer.js").is_file()
 
 
 def verify_usb_spool(library):
@@ -370,6 +369,7 @@ def host(work, isdbc_exe):
     verify_rtl_dsp()
     verify_rtl_protocol()
     verify_takeover(work, isdbc_exe)
+    verify_analyzer_ui()
     verify_spectrum_analyzer(work)
     verify_scanner()
     verify_demodulator()
@@ -954,6 +954,38 @@ def verify_takeover(work, isdbc_exe):
             shutdown.set()
             thread.join(5)
         assert not thread.is_alive()
+
+
+def verify_analyzer_ui():
+    """Exercise the Web asset routes without acquiring a receiver."""
+    from http.server import HTTPServer
+    from threading import Thread
+    from urllib.request import build_opener, ProxyHandler
+
+    client = build_opener(ProxyHandler({}))
+    with HTTPServer(("127.0.0.1", 0), analyzer.handler("unused")) as http:
+        worker = Thread(target=http.serve_forever, kwargs={"poll_interval": 0.05})
+        worker.start()
+        try:
+            def get(path, kind):
+                with client.open(f"http://127.0.0.1:{http.server_port}/{path}", timeout=3) as response:
+                    assert response.headers.get_content_type() == kind
+                    return response.read().decode()
+
+            html = get("", "text/html")
+            for asset, mime in (("analyzer.js", "text/javascript"), ("analyzer.css", "text/css")):
+                assert f'"/{asset}"' in html
+                assert get(asset, mime) == data_path("web", asset).read_text()
+        finally:
+            http.shutdown()
+            worker.join()
+    ids = re.findall(r'\bid="([^"]+)"', html)
+    assert len(ids) == len(set(ids))
+    profiles = html.split('<select id="profile">')[1].split("</select>")[0]
+    values = re.findall(r'<option value="([^"]+)"', profiles)
+    spans = {str(rate) for rate, (_, factor) in wire.RATES.items() if factor > 1}
+    assert len(values) == len(set(values)) and set(values) == set(iq.PROFILES) | spans
+    assert re.findall(r'<option value="([^"]+)"[^>]* selected>', profiles) == ["raw12"]
 
 
 def verify_spectrum_analyzer(work):

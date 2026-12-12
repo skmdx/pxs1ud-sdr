@@ -12,7 +12,8 @@ let appMode = 'live',
   low = [],
   marks = [],
   nextMark = 0;
-let dbScale = { ref: -60, range: 80 },
+// Auto-fit applies to the current trace. Keep the user's scale for the next acquisition.
+const dbScale = { ref: num('ref'), range: num('range') },
   sigmaScale = { ref: 50, range: 50 };
 const isBandMode = () => appMode !== 'live',
   isEntropy = () => appMode === 'entropy';
@@ -192,10 +193,10 @@ function applyDemodMode(m) {
 function setCenter(mhz, autoLo = false) {
   el('hz').value = clampFreqMhz(mhz).toFixed(6);
   pendingAutoLo = autoLo;
-  if (running) start();
+  retune();
 }
 
-for (const [label, mhz, dmode, desc, prefLo] of [
+const stations = [
   ['FM COCOLO', 76.5, 'wfm', 'FM COCOLO'],
   ['FM802', 80.2, 'wfm', 'FM802 (LTE 11次高調波回避 LO 81.75 / 81.0 MHz)', [81.75, 81.0]],
   ['FM大阪', 85.1, 'wfm', 'FM大阪'],
@@ -216,26 +217,29 @@ for (const [label, mhz, dmode, desc, prefLo] of [
   ['緊急 121.5', 121.5, 'am', '航空緊急周波数'],
   ['2m', 145.0, 'nfm', 'アマチュア無線 2m'],
   ['70cm', 433.0, 'nfm', 'アマチュア無線 70cm'],
-]) {
-  const b = document.createElement('button');
-  b.textContent = label;
-  b.title = desc + ' · ' + mhz.toFixed(3) + ' MHz ' + dmode.toUpperCase();
-  b.onclick = () => {
-    applyDemodMode(dmode);
-    el('demodHz').value = mhz.toFixed(4);
-    updateAdvMeta();
-    if (audioEnabled) ensureAudio();
-    setCenter(offsetCenterMhz(mhz, prefLo ?? null), !isNarrowLpf());
-  };
-  el('stations').append(b);
+];
+const stationGroups = { wfm: 'fmStations', am: 'airStations', nfm: 'hamStations' };
+for (const [index, [name, mhz, modulation, description]] of stations.entries()) {
+  const option = new Option(name + ' · ' + mhz + ' MHz', index);
+  option.title = description;
+  el(stationGroups[modulation]).append(option);
 }
+
+el('stations').onchange = () => {
+  if (!el('stations').value) return;
+  const [, mhz, modulation, , preferredLo] = stations[Number(el('stations').value)];
+  applyDemodMode(modulation);
+  el('demodHz').value = mhz.toFixed(4);
+  if (audioEnabled) ensureAudio();
+  setCenter(offsetCenterMhz(mhz, preferredLo ?? null), !isNarrowLpf());
+};
 el('down').onclick = () => setCenter(num('hz') - num('increment'));
 el('up').onclick = () => setCenter(num('hz') + num('increment'));
 el('autoLo').onclick = () => {
   if (isNarrowLpf()) return;
   const target = num('demodHz');
   el('hz').value = offsetCenterMhz(target).toFixed(6);
-  start(Boolean(running), true);
+  start(true);
 };
 el('narrowRx').onclick = () => {
   const target = num('demodHz');
@@ -249,16 +253,16 @@ el('narrowRx').onclick = () => {
   updateAdvMeta();
   setCenter(offsetCenterMhz(target), !isNarrowLpf());
 };
-for (const [label, a, b] of presets) {
-  const button = document.createElement('button');
-  button.textContent = label + ' ' + a + '–' + b;
-  button.onclick = () => {
-    el('lo').value = a;
-    el('hi').value = b;
-    if (running) start();
-  };
-  el('presets').append(button);
+for (const [index, [label, lo, hi]] of presets.entries()) {
+  el('presets').add(new Option(label + ' · ' + lo + '–' + hi + ' MHz', index));
 }
+el('presets').onchange = () => {
+  if (!el('presets').value) return;
+  const [, lo, hi] = presets[Number(el('presets').value)];
+  el('lo').value = lo;
+  el('hi').value = hi;
+  retune();
+};
 
 function ensureAudio() {
   if (!audioCtx) {
@@ -353,12 +357,24 @@ function scheduleDemodSync() {
 function setAudioUi(enabled) {
   audioEnabled = enabled;
   el('audioToggle').setAttribute('aria-pressed', String(enabled));
-  el('audioToggle').textContent = enabled ? '音声 ON' : '音声 OFF';
+  el('audioToggle').textContent = enabled ? 'ON' : 'OFF';
+  el('tapText').textContent = enabled ? 'タップで復調周波数を変更' : 'タップでマーカーを配置';
   if (!enabled) {
     flushAudio();
     el('audioMeter').textContent = 'ミュート';
   }
   draw();
+}
+
+let preferredFft = num('fft');
+let preferredProfile = el('profile').value;
+
+function updateWaterfall() {
+  const singleSweep = appMode === 'sweep' && el('clean').checked && !el('repeat').checked;
+  const hidden = isEntropy() || singleSweep;
+  el('waterfallHead').hidden = hidden;
+  el('waterfallPlot').hidden = hidden;
+  el('graphCard').classList.toggle('spectrum-only', hidden);
 }
 
 function updateSweepUi() {
@@ -370,7 +386,44 @@ function updateSweepUi() {
   el('dwellWrap').hidden = !ent;
   el('zThreshWrap').hidden = !ent;
   el('singleLoWrap').hidden = !ent;
-  if (cleanSweep || ent) el('corr').checked = true;
+  el('cleanWrap').hidden = ent;
+  updateWaterfall();
+  el('corrWrap').hidden = ent || el('clean').checked;
+  el('avgWrap').hidden = isBandMode();
+  el('ref').nextElementSibling.textContent = ent ? 'σ' : 'dBFS/Hz';
+  el('range').nextElementSibling.textContent = ent ? 'σ' : 'dB';
+  el('lpf').querySelector('optgroup').disabled = isBandMode();
+  // Both analyzers choose a scan-safe clock when the live profile cannot sweep.
+  for (const option of el('profile').querySelectorAll('option[data-rate]')) {
+    option.disabled = (cleanSweep || ent) && option.dataset.scan !== '1';
+  }
+  const profile = el('profile');
+  profile.value = preferredProfile;
+  if (profile.selectedOptions[0].matches(':disabled')) profile.value = 'raw12';
+  const base = el('profile').querySelector('option[value="raw12"]');
+  base.dataset.label ??= base.text;
+  base.text = ent ? '自動 · raw14' : cleanSweep ? '自動 · raw12 / raw14' : base.dataset.label;
+  const minimum = ent ? 8192 : cleanSweep ? 4096 : 1024;
+  for (const opt of el('fft').options) opt.disabled = Number(opt.value) < minimum;
+  el('fft').value = String(Math.max(minimum, preferredFft));
+}
+
+function setState(label, error = false) {
+  el('start').hidden = Boolean(running);
+  el('stop').hidden = !running;
+  el('state').textContent = label;
+  el('state').classList.toggle('active', Boolean(running) && !error);
+  el('state').classList.toggle('error', error);
+  el('status').classList.toggle('error', error);
+  el('empty').hidden = Boolean(trace);
+  el('empty').querySelector('strong').textContent = error ? '測定エラー' : running ? '受信中' : '受信待機中';
+  el('empty').querySelector('span').textContent = running ? 'データを待っています' : '「開始」で測定を始めます';
+}
+
+function retune() {
+  if (running) return start();
+  reset();
+  setState('待機中');
 }
 
 function stop() {
@@ -379,33 +432,27 @@ function stop() {
   running = null;
   sessionId = null;
   flushAudio();
-  el('status').textContent = '停止';
-  if (!audioEnabled) el('audioMeter').textContent = '待機';
+  el('audioMeter').textContent = '待機';
+  if (!trace) el('status').textContent = '';
+  setState('停止中');
 }
 
 function mode(next) {
+  if (next === appMode) return;
   stop();
-  const prevEntropy = isEntropy();
   const nextEntropy = next === 'entropy';
-  if (prevEntropy !== nextEntropy) {
-    if (prevEntropy) sigmaScale = { ref: num('ref'), range: num('range') };
-    else dbScale = { ref: num('ref'), range: num('range') };
-    const target = nextEntropy ? sigmaScale : dbScale;
-    el('ref').value = target.ref;
-    el('range').value = target.range;
-  }
   appMode = next;
   const band = isBandMode();
   el('liveFields').hidden = band;
   el('audioBar').hidden = band;
   el('sweepFields').hidden = !band;
   el('pickMode').hidden = !band;
-  el('waterfall').hidden = nextEntropy;
+  el('tapHint').hidden = band;
+  el('tuneTitle').textContent = band ? '測定範囲' : '受信設定';
   el('legendPsd').hidden = nextEntropy;
   el('legendEntropy').hidden = !nextEntropy;
   el('clear').hidden = nextEntropy;
   el('subspans').disabled = band;
-  if (band && num('profile')) el('profile').value = 'raw12';
   if (band && isNarrowLpf()) {
     el('lpf').value = String(prevWideLpf);
     updateNarrowUi();
@@ -414,9 +461,8 @@ function mode(next) {
   el('sweepMode').setAttribute('aria-pressed', String(next === 'sweep'));
   el('entropyMode').setAttribute('aria-pressed', String(nextEntropy));
   updateSweepUi();
-  if (prevEntropy !== nextEntropy) reset();
-  updateAdvMeta();
-  draw();
+  pendingAutoLo = false;
+  retune();
 }
 
 function renderDetections(info) {
@@ -431,30 +477,26 @@ function renderDetections(info) {
   const counts = Object.entries(info.rejected_counts || {})
     .map(([k, v]) => k + '=' + v)
     .join(', ');
-  el('detSummary').textContent =
-    (info.entropy ? '検出された低エントロピー波: ' : '検出された実波: ') +
-    info.signals.length +
-    ' 件　/　自動除外: ' +
-    info.rejected_total +
-    ' 件' +
-    (counts ? ' (' + counts + ')' : '');
+  el('detSummary').textContent = '検出 ' + info.signals.length + ' 件';
+  el('rejections').textContent = '除外 ' + info.rejected_total + ' 件';
+  el('rejectionCounts').textContent = counts;
+  el('rejectedDetails').hidden = !counts;
+  el('listenHint').hidden = !info.signals.length;
   for (const s of info.signals) {
     const btn = document.createElement('button');
     btn.className = info.entropy && s.lo_hits === 1 ? 'det-pill det-burst' : 'det-pill';
     const bwText = s.bw_hz >= 1e6 ? (s.bw_hz / 1e6).toFixed(2) + ' MHz' : (s.bw_hz / 1e3).toFixed(1) + ' kHz';
+    const frequency = document.createElement('strong');
+    frequency.textContent = (s.freq_hz / 1e6).toFixed(4) + ' MHz';
+    const details = document.createElement('span');
+    const snr = info.entropy ? s.peak_snr_db : s.snr_db;
+    const level = (snr >= 0 ? '+' : '') + snr.toFixed(1) + ' dB';
+    details.textContent = level + ' · ' + bwText;
+    btn.append(frequency, details);
     if (info.entropy) {
-      const pkSign = s.peak_snr_db >= 0 ? '+' : '';
-      btn.textContent =
-        (s.freq_hz / 1e6).toFixed(4) +
-        ' MHz (' +
-        s.z_t.toFixed(1) +
-        'σ · ' +
-        pkSign +
-        s.peak_snr_db.toFixed(1) +
-        'd · ' +
-        bwText +
-        (s.lo_hits === 1 ? ' · 1LO' : '') +
-        ')';
+      const confidence = document.createElement('span');
+      confidence.textContent = s.z_t.toFixed(1) + 'σ' + (s.lo_hits === 1 ? ' · 1 LO' : '');
+      btn.append(confidence);
       btn.title =
         'Z_t=' +
         s.z_t.toFixed(1) +
@@ -473,8 +515,6 @@ function renderDetections(info) {
         ' (' +
         s.kind +
         ')';
-    } else {
-      btn.textContent = (s.freq_hz / 1e6).toFixed(4) + ' MHz (+' + s.snr_db.toFixed(1) + ' dB · ' + bwText + ')';
     }
     btn.onclick = () => jumpToListen(s.freq_hz / 1e6, s.bw_hz);
     list.append(btn);
@@ -489,64 +529,54 @@ function jumpToListen(mhz, bwHz) {
     el('status').textContent = e.message;
   }
   mode('live');
+  el('stations').value = '';
   applyDemodMode(guessMode(mhz, bwHz));
   el('demodHz').value = clampFreqMhz(mhz).toFixed(6);
   el('hz').value = offsetCenterMhz(mhz).toFixed(6);
   setAudioUi(true);
-  start(true, true);
+  start(true);
 }
 
 function updateAdvMeta() {
-  const sel = el('profile');
-  const prof = sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].textContent : sel.value;
-  const lpfSel = el('lpf');
-  const lpfTag =
-    num('lpf') > 0 && lpfSel.options[lpfSel.selectedIndex]
-      ? ' · LPF ' + lpfSel.options[lpfSel.selectedIndex].textContent
-      : '';
-  if (isEntropy()) {
-    const entProf = scanProfile() !== 'auto' ? prof : 'raw14 (自動)';
-    const entFft = Math.max(8192, num('fft'));
-    el('advMeta').textContent =
-      entProf +
-      lpfTag +
-      ' · FFT ' +
-      entFft +
-      ' · 滞在 ' +
-      num('dwell').toFixed(1) +
-      's · Z>=' +
-      num('zThresh').toFixed(1) +
-      'σ · ' +
-      el('ref').value +
-      '/' +
-      el('range').value +
-      ' σ';
-  } else {
-    el('advMeta').textContent =
-      prof +
-      lpfTag +
-      ' · FFT ' +
-      el('fft').value +
-      ' · 平均 ' +
-      el('avg').value +
-      ' · ' +
-      el('ref').value +
-      '/' +
-      el('range').value +
-      ' dB';
-  }
+  const fields = ['FFT ' + el('fft').value];
+  if (!isBandMode()) fields.push('平均 ' + el('avg').value);
+  if (num('lpf')) fields.push('LPF ' + el('lpf').selectedOptions[0].textContent);
+  el('advMeta').textContent = fields.join(' · ');
+  el('scaleMin').textContent = num('ref') - num('range');
+  el('scaleMax').textContent = num('ref');
+}
+
+function selectedRange() {
+  const span = activeSpanMhz();
+  const lo = isBandMode() ? num('lo') : num('hz') - span / 2;
+  const hi = isBandMode() ? num('hi') : num('hz') + span / 2;
+  return { lo: lo * 1e6, span: (hi - lo) * 1e6 };
+}
+
+function resetMarks() {
+  marks = [];
+  nextMark = 0;
+  for (const id of ['markA', 'markB', 'markDelta']) el(id).textContent = '—';
+  el('clearMarks').disabled = true;
 }
 
 function reset() {
+  const scale = isEntropy() ? sigmaScale : dbScale;
+  el('ref').value = scale.ref;
+  el('range').value = scale.range;
   trace = null;
   view = null;
   high = [];
   low = [];
-  marks = [];
-  nextMark = 0;
+  resetMarks();
   historyRows = [];
   renderDetections(null);
-  el('markers').textContent = 'A —　 B —';
+  const { lo, span } = selectedRange();
+  el('status').textContent = (lo / 1e6).toFixed(3) + ' – ' + ((lo + span) / 1e6).toFixed(3) + ' MHz';
+  if (!isBandMode() && (num('demodHz') * 1e6 < lo || num('demodHz') * 1e6 > lo + span)) {
+    el('stations').value = '';
+  }
+  updateAdvMeta();
   updateZoomUi();
   draw();
 }
@@ -565,6 +595,7 @@ function message(m) {
   }
   if (m.event === 'detections') {
     renderDetections(m);
+    draw();
     return;
   }
   if (m.event === 'progress') {
@@ -589,6 +620,7 @@ function message(m) {
   }
   if (m.event === 'terminal') acquired++;
   if (m.event === 'start') {
+    setState(isBandMode() ? '測定中' : '受信中');
     if (m.entropy) {
       el('status').textContent =
         'エントロピー [' +
@@ -622,21 +654,14 @@ function message(m) {
   if (m.event !== 'spectrum') return;
   const firstFrame = !trace;
   trace = m;
+  if (firstFrame) el('empty').hidden = true;
   if (firstFrame || (m.clean && !m.provisional)) updateZoomUi();
-  if (m.entropy && !m.provisional) {
-    let maxVal = (m.z_threshold || 5) * 2;
-    for (const v of m.db) if (Number.isFinite(v) && v > maxVal) maxVal = v;
-    const top = Math.min(120, Math.max(25, 10 * Math.ceil((maxVal * 1.1) / 10)));
-    el('ref').value = top;
-    el('range').value = top;
-    sigmaScale = { ref: top, range: top };
-    updateAdvMeta();
-  }
+  if (m.entropy && !m.provisional) fitScale(0, m.db.length - 1);
   if (m.clean && !m.provisional) {
     // Replace provisional preview holds with the finalized Dual-LO cleaned spectrum.
     high = m.db.map((v) => (v === null ? -Infinity : v));
     low = m.db.map((v) => (v === null ? Infinity : v));
-    historyRows = m.entropy ? [] : [m.db];
+    if (!m.entropy) addWaterfallRow(m.db);
     draw();
     return;
   }
@@ -654,19 +679,23 @@ function message(m) {
       low[i] = Math.min(low[i], m.db[i]);
     }
   }
-  historyRows.unshift(m.db);
-  if (historyRows.length > 100) historyRows.pop();
+  if (!m.provisional) addWaterfallRow(m.db);
   draw();
 }
 
-async function start(jumping = false, autoLo = pendingAutoLo) {
+function addWaterfallRow(row) {
+  historyRows.unshift(row);
+  if (historyRows.length > 100) historyRows.pop();
+}
+
+async function start(autoLo = pendingAutoLo) {
   pendingAutoLo = false;
-  const replacing = jumping === true || Boolean(running);
   stop();
   reset();
   const id = generation,
     controller = new AbortController();
   running = controller;
+  setState('接続中');
   const profile = el('profile').value;
   const clean = el('clean').checked;
   const ent = isEntropy();
@@ -676,7 +705,7 @@ async function start(jumping = false, autoLo = pendingAutoLo) {
     cmd = {
       op: 'entropy',
       profile: scanProfile(),
-      fft: Math.max(8192, num('fft')),
+      fft: num('fft'),
       start_hz: Math.round(num('lo') * 1e6),
       stop_hz: Math.round(num('hi') * 1e6),
       dwell_s: num('dwell'),
@@ -687,9 +716,9 @@ async function start(jumping = false, autoLo = pendingAutoLo) {
     cmd = {
       op: swp ? 'sweep' : 'stream',
       profile: swp && clean ? scanProfile() : profile,
-      fft: swp && clean ? Math.max(4096, num('fft')) : num('fft'),
+      fft: num('fft'),
       average: num('avg'),
-      if_correction: el('corr').checked,
+      if_correction: clean || el('corr').checked,
       clean,
     };
     if (!swp) {
@@ -714,6 +743,7 @@ async function start(jumping = false, autoLo = pendingAutoLo) {
   cmd.lna = num('lna');
   cmd.mixer = num('mixer');
   cmd.lpf = num('lpf');
+  let failed = false;
   try {
     for (;;) {
       acquired = skipped = 0;
@@ -730,6 +760,7 @@ async function start(jumping = false, autoLo = pendingAutoLo) {
         ended = false;
       for (;;) {
         const { done, value } = await reader.read();
+        if (id !== generation) return;
         if (done) break;
         text += value;
         let newline;
@@ -744,6 +775,7 @@ async function start(jumping = false, autoLo = pendingAutoLo) {
       if (!(swp && el('repeat').checked)) break;
       await new Promise((r) => setTimeout(r, 100));
     }
+    if (id !== generation) return;
     if (ent && lastDetections) {
       el('status').textContent =
         'エントロピー完了 · 実波 ' +
@@ -759,15 +791,19 @@ async function start(jumping = false, autoLo = pendingAutoLo) {
         ' 件 / 除外 ' +
         lastDetections.rejected_total +
         ' 件';
-    } else {
+    } else if (swp) {
       el('status').textContent = 'スイープ完了 · ' + acquired + ' 点取得 / ' + skipped + ' 点スキップ';
     }
   } catch (e) {
-    if (!controller.signal.aborted) el('status').textContent = e.message;
+    if (id === generation) {
+      el('status').textContent = e.message;
+      failed = true;
+    }
   } finally {
     if (id === generation) {
       running = null;
       sessionId = null;
+      setState(failed ? 'エラー' : '完了', failed);
     }
   }
 }
@@ -807,6 +843,7 @@ function updateZoomUi() {
   el('zoomReset').disabled = !zoomed;
   el('zoomOut').disabled = !zoomed;
   el('zoomIn').disabled = !full || maxed;
+  for (const id of ['auto', 'peak', 'clear']) el(id).disabled = !full;
   el('zoomReset').dataset.zoomed = String(zoomed);
   el('graphCard').dataset.zoomed = String(zoomed);
 }
@@ -866,6 +903,18 @@ function visibleBinSlice() {
   return [i0, i1];
 }
 
+// Use the same stops for the waterfall and its scale.
+const stops = [[10,20,34], [33,91,177], [28,185,200], [119,232,161], [255,221,102], [255,132,89]];
+document.querySelector('.scale i').style.background =
+  'linear-gradient(90deg,' + stops.map(rgb => 'rgb(' + rgb + ')').join(',') + ')';
+const palette = Array.from({length: 256}, (_, i) => {
+  const v = i / 255 * (stops.length - 1);
+  const j = Math.min(Math.floor(v), stops.length - 2);
+  return stops[j].map((a, k) => a + (stops[j + 1][k] - a) * (v - j));
+});
+const tile = document.createElement('canvas');
+tile.height = 100;
+
 function draw() {
   const c = el('spectrum'),
     wf = el('waterfall'),
@@ -875,8 +924,8 @@ function draw() {
   if (!w || !h) return;
   const { left, right } = plotMargins(w),
     narrow = w < 520,
-    top = 8,
-    bottom = h - 22,
+    top = 26,
+    bottom = h - 30,
     pw = Math.max(1, w - left - right),
     ph = Math.max(1, bottom - top);
   const dpr = devicePixelRatio || 1;
@@ -897,31 +946,36 @@ function draw() {
     range = Math.max(1, num('range'));
   const y = (v) => top + ((ref - v) * ph) / range;
   g.font = (narrow ? '10px' : '11px') + ' monospace';
+  const vis = visibleRange() || selectedRange();
+  const ticks = w < 440 ? 2 : w < 750 ? 4 : 8;
+  const divisions = ph >= 280 ? 8 : 4;
+  const decimals = vis.span > 100e6 ? 1 : vis.span < 2e6 ? 4 : 3;
+  g.fillStyle = '#93a6be';
+  g.textAlign = 'left';
+  g.fillText(sigmaMode ? 'Zₜ (σ)' : 'dBFS/Hz', 10, 15);
   g.textAlign = 'right';
-  for (let j = 0; j <= 4; j++) {
-    const yy = top + (ph * j) / 4;
-    g.strokeStyle = '#33414b';
-    g.beginPath();
-    g.moveTo(left, yy);
-    g.lineTo(w - right, yy);
-    g.stroke();
-    g.fillStyle = '#abbec5';
-    const val = (ref - (range * j) / 4).toFixed(0);
-    g.fillText(sigmaMode && j === 0 ? val + 'σ' : val, left - 4, yy + 4);
+  g.fillText('MHz', w - right, 15);
+  g.beginPath();
+  for (let j = 0; j <= divisions; j++) {
+    const yy = top + (ph * j) / divisions;
+    g.moveTo(left, Math.floor(yy) + 0.5);
+    g.lineTo(w - right, Math.floor(yy) + 0.5);
+    const val = ref - (range * j) / divisions;
+    g.fillText(Number(val.toFixed(1)).toString(), left - 6, yy + 4);
   }
-  const vis = visibleRange();
-  if (!trace || !vis) return;
+  for (let j = 0; j <= ticks; j++) {
+    const px = left + (pw * j) / ticks;
+    g.moveTo(Math.floor(px) + 0.5, top);
+    g.lineTo(Math.floor(px) + 0.5, bottom);
+    g.textAlign = j === 0 ? 'left' : j === ticks ? 'right' : 'center';
+    g.fillText(((vis.lo + (j * vis.span) / ticks) / 1e6).toFixed(decimals), px, h - 10);
+  }
+  g.strokeStyle = '#243345';
+  g.stroke();
+  if (!trace || !vis.span) return;
   const n = trace.db.length,
     xFreq = (f) => left + ((f - vis.lo) / vis.span) * pw,
     x = (i) => xFreq(trace.lo + i * trace.df);
-  const ticks = narrow ? 2 : 4,
-    decimals = vis.span > 100e6 ? 1 : vis.span < 2e6 ? 4 : 3;
-  for (let j = 0; j <= ticks; j++) {
-    const px = left + (pw * j) / ticks;
-    g.fillStyle = '#abbec5';
-    g.textAlign = j === 0 ? 'left' : j === ticks ? 'right' : 'center';
-    g.fillText(((vis.lo + (j * vis.span) / ticks) / 1e6).toFixed(decimals), px, h - 6);
-  }
   g.textAlign = 'left';
   g.save();
   g.beginPath();
@@ -935,15 +989,15 @@ function draw() {
       x1 = xFreq(df + bw / 2),
       xc = xFreq(df);
     if (x1 >= left && x0 <= w - right) {
-      g.fillStyle = audioEnabled ? '#60d5f52b' : '#60d5f514';
+      g.fillStyle = audioEnabled ? '#82bcff2b' : '#82bcff14';
       g.fillRect(x0, top, Math.max(2, x1 - x0), ph);
-      g.strokeStyle = audioEnabled ? '#60d5f5' : '#60d5f577';
+      g.strokeStyle = audioEnabled ? '#82bcff' : '#82bcff77';
       g.beginPath();
       g.moveTo(xc, top);
       g.lineTo(xc, bottom);
       g.stroke();
       if (xc >= left && xc <= w - right) {
-        g.fillStyle = audioEnabled ? '#60d5f5' : '#60d5f599';
+        g.fillStyle = audioEnabled ? '#82bcff' : '#82bcff99';
         g.fillText(el('demodMode').value.toUpperCase(), xc + 4, top + 24);
       }
     }
@@ -953,14 +1007,14 @@ function draw() {
     const yt = y(trace.z_threshold);
     if (yt >= top && yt <= bottom) {
       g.save();
-      g.strokeStyle = '#e7b576aa';
+      g.strokeStyle = '#ffbf72aa';
       g.setLineDash([4, 4]);
       g.beginPath();
       g.moveTo(left, yt);
       g.lineTo(w - right, yt);
       g.stroke();
       g.restore();
-      g.fillStyle = '#e7b576';
+      g.fillStyle = '#ffbf72';
       g.textAlign = 'right';
       g.fillText(Number(trace.z_threshold).toFixed(1) + 'σ', w - right - 4, Math.max(top + 11, yt - 3));
       g.textAlign = 'left';
@@ -970,11 +1024,11 @@ function draw() {
   const i0 = Math.max(0, i0Raw - 1),
     i1 = Math.min(n - 1, i1Raw + 1);
   const series = sigmaMode
-    ? [[trace.db, '#82e3b3', null]]
+    ? [[trace.db, '#5ce5c1', null]]
     : [
-        [high, '#e7b576', 'showMax'],
-        [low, '#92bbef', 'showMin'],
-        [trace.db, '#82e3b3', 'showLive'],
+        [high, '#ffbf72', 'showMax'],
+        [low, '#82bcff', 'showMin'],
+        [trace.db, '#5ce5c1', 'showLive'],
       ];
   for (const [data, color, id] of series) {
     if ((id && !el(id).checked) || !data.length) continue;
@@ -998,7 +1052,7 @@ function draw() {
     for (const s of lastDetections.signals) {
       const px = xFreq(s.freq_hz);
       if (px >= left && px <= w - right) {
-        g.fillStyle = lastDetections.entropy && s.lo_hits === 1 ? '#e7b576dd' : '#60d5f5cc';
+        g.fillStyle = lastDetections.entropy && s.lo_hits === 1 ? '#ffbf72dd' : '#82bcffcc';
         g.fillRect(px - 1, top, 2, 8);
       }
     }
@@ -1027,17 +1081,16 @@ function draw() {
       const v = row[colBins[k]],
         t = v === null || v === undefined ? 0 : Math.max(0, Math.min(1, 1 + (v - ref) / range)),
         idx = (j * cols + k) * 4;
-      img.data[idx] = 10 + 230 * t ** 3;
-      img.data[idx + 1] = 20 + 200 * t;
-      img.data[idx + 2] = 34 + 85 * Math.sin(t * Math.PI);
+      const rgb = palette[Math.round(t * 255)];
+      img.data[idx] = rgb[0];
+      img.data[idx + 1] = rgb[1];
+      img.data[idx + 2] = rgb[2];
       img.data[idx + 3] = 255;
     }
   }
-  const tile = document.createElement('canvas');
-  tile.width = cols;
-  tile.height = rows;
+  if (tile.width !== cols) tile.width = cols;
   tile.getContext('2d').putImageData(img, 0, 0);
-  z.drawImage(tile, left, 0, pw, (wh * rows) / 100);
+  z.drawImage(tile, 0, 0, cols, rows, left, 0, pw, (wh * rows) / 100);
 }
 
 function graphPoint(e) {
@@ -1175,23 +1228,14 @@ function mark(i) {
   const sigma = Boolean(trace && trace.unit === 'sigma');
   marks[nextMark] = { f, v };
   nextMark = 1 - nextMark;
-  el('markers').textContent =
-    marks
-      .map(
-        (m, j) =>
-          'AB'[j] +
-          ' ' +
-          (m.f / 1e6).toFixed(6) +
-          ' MHz  ' +
-          (sigma ? m.v.toFixed(1) + 'σ' : m.v.toFixed(2) + ' dBFS/Hz')
-      )
-      .join('    ') +
-    (marks.length === 2
-      ? '    Δ ' +
-        ((marks[1].f - marks[0].f) / 1e6).toFixed(6) +
-        ' MHz  ' +
-        (sigma ? (marks[1].v - marks[0].v).toFixed(1) + 'σ' : (marks[1].v - marks[0].v).toFixed(2) + ' dB')
-      : '');
+  const level = (value, delta) => sigma ? value.toFixed(1) + ' σ' : value.toFixed(2) + (delta ? ' dB' : ' dBFS/Hz');
+  for (const [j, m] of marks.entries()) {
+    el(j ? 'markB' : 'markA').textContent = (m.f / 1e6).toFixed(6) + ' MHz\n' + level(m.v, false);
+  }
+  if (marks.length === 2) {
+    el('markDelta').textContent = ((marks[1].f - marks[0].f) / 1e6).toFixed(6) + ' MHz\n' + level(marks[1].v - marks[0].v, true);
+  }
+  el('clearMarks').disabled = false;
   draw();
 }
 
@@ -1224,27 +1268,31 @@ el('peak').onclick = () => {
   }
   if (best >= 0) mark(best);
 };
-el('auto').onclick = () => {
-  if (!trace) return;
-  const [i0, i1] = visibleBinSlice();
-  const levels = [];
-  for (let i = i0; i <= i1; i++) {
-    const v = trace.db[i];
-    if (Number.isFinite(v)) levels.push(v);
+function fitScale(first, last) {
+  let min = Infinity, max = -Infinity;
+  for (let i = first; i <= last; i++) {
+    const value = trace.db[i];
+    if (!Number.isFinite(value)) continue;
+    min = Math.min(min, value);
+    max = Math.max(max, value);
   }
-  if (!levels.length) return;
+  if (max === -Infinity) return;
   if (trace.unit === 'sigma') {
-    const peak = Math.max(...levels, Number(trace.z_threshold || 5) * 2);
+    const peak = Math.max(max, Number(trace.z_threshold || 5) * 2);
     const top = Math.max(20, 10 * Math.ceil((peak * 1.1) / 10));
     el('ref').value = top;
     el('range').value = top;
-    sigmaScale = { ref: top, range: top };
   } else {
-    const top = 5 * Math.ceil((Math.max(...levels) + 3) / 5);
+    const top = 5 * Math.ceil((max + 3) / 5);
     el('ref').value = top;
-    el('range').value = Math.max(20, top - 5 * Math.floor(Math.min(...levels) / 5));
+    el('range').value = Math.max(20, top - 5 * Math.floor(min / 5));
   }
   updateAdvMeta();
+}
+
+el('auto').onclick = () => {
+  if (!trace) return;
+  fitScale(...visibleBinSlice());
   draw();
 };
 el('spectrum').onclick = (e) => {
@@ -1254,10 +1302,11 @@ el('spectrum').onclick = (e) => {
   const f = trace.lo + i * trace.df;
   if (isBandMode() && el('action').value === 'zoom') {
     mode('live');
+    el('stations').value = '';
     el('demodHz').value = clampFreqMhz(f / 1e6).toFixed(6);
     el('hz').value = offsetCenterMhz(f / 1e6).toFixed(6);
     applyDemodMode(guessMode(f / 1e6, 0));
-    start(true);
+    start();
     return;
   }
   if (!isBandMode() && e.shiftKey) {
@@ -1265,6 +1314,7 @@ el('spectrum').onclick = (e) => {
     return;
   }
   if (!isBandMode() && audioEnabled) {
+    el('stations').value = '';
     el('demodHz').value = clampFreqMhz(f / 1e6).toFixed(6);
     syncDemod();
     return;
@@ -1289,6 +1339,7 @@ el('audioToggle').onclick = () => {
   }
 };
 el('demodMode').onchange = () => {
+  el('stations').value = '';
   const dmode = el('demodMode').value;
   el('demodBw').value = DEFAULT_BW_KHZ[dmode] || 12;
   const prevLpf = num('lpf');
@@ -1304,7 +1355,10 @@ el('demodMode').onchange = () => {
   }
   syncDemod();
 };
-el('demodHz').onchange = syncDemod;
+el('demodHz').onchange = () => {
+  el('stations').value = '';
+  syncDemod();
+};
 el('demodBw').onchange = syncDemod;
 el('squelch').oninput = () => {
   const v = num('squelch');
@@ -1317,7 +1371,13 @@ el('volume').oninput = () => {
   if (gainNode) gainNode.gain.value = v / 100;
 };
 
-el('start').onclick = start;
+el('start').onclick = () => start();
+el('settings').onclick = () => el('advSettings').showModal();
+el('closeSettings').onclick = () => el('advSettings').close();
+el('clearMarks').onclick = () => {
+  resetMarks();
+  draw();
+};
 el('stop').onclick = stop;
 el('liveMode').onclick = () => mode('live');
 el('sweepMode').onclick = () => mode('sweep');
@@ -1329,12 +1389,18 @@ el('clear').onclick = () => {
     draw();
   }
 };
+el('repeat').onchange = updateWaterfall;
 el('clean').onchange = () => {
   updateSweepUi();
-  if (running) start();
+  retune();
 };
 for (const id of ['ref', 'range', 'showLive', 'showMax', 'showMin'])
   el(id).oninput = () => {
+    if (id === 'ref' || id === 'range') {
+      const scale = isEntropy() ? sigmaScale : dbScale;
+      scale.ref = num('ref');
+      scale.range = num('range');
+    }
     updateAdvMeta();
     draw();
   };
@@ -1351,18 +1417,22 @@ el('lpf').onchange = () => {
     }
   }
   updateNarrowUi();
-  updateAdvMeta();
-  if (running) start();
+  retune();
 };
 for (const id of ['hz', 'profile', 'pga', 'lna', 'mixer', 'fft', 'avg', 'corr', 'lo', 'hi', 'step', 'banks', 'dwell', 'zThresh', 'singleLo'])
   el(id).onchange = () => {
-    if (id === 'hz') pendingAutoLo = false;
-    updateAdvMeta();
-    if (running) start();
+    if (id === 'hz') {
+      el('stations').value = '';
+      pendingAutoLo = false;
+    }
+    if (id === 'profile') preferredProfile = el('profile').value;
+    if (id === 'lo' || id === 'hi') el('presets').value = '';
+    if (id === 'fft') preferredFft = num('fft');
+    retune();
   };
-window.addEventListener('resize', draw);
+const observer = new ResizeObserver(draw);
+observer.observe(el('spectrum'));
+observer.observe(el('waterfall'));
 updateSweepUi();
 updateNarrowUi();
-updateAdvMeta();
-updateZoomUi();
-draw();
+retune();
