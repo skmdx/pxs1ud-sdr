@@ -131,6 +131,10 @@ main {
 .stepper .unit { flex: 1 }
 .stepper input { text-align: center; padding-left: 4px }
 #stations, #presets, #lpf { font: 13px system-ui,sans-serif }
+.lo-controls { display: grid; gap: 6px }
+.lo-controls label { display: flex; align-items: center; white-space: nowrap; gap: 10px }
+#loTarget { color: var(--mint); font-size: 13px; padding-inline: 6px }
+#autoLo:enabled { color: var(--mint); border-color: #388f79 }
 .audio { grid-area: audio; align-content: space-between; max-height: 380px; min-height: min-content }
 .audio h2 svg, #audioMeter { color: var(--blue) }
 #audioToggle { min-height: 26px; padding-inline: 12px; font: bold 12px var(--mono); color: var(--muted) }
@@ -261,7 +265,9 @@ dialog p { margin-top: 10px }
   .stepper .unit input { min-height: 26px }
   .frequency input { min-height: 42px }
   #stations { grid-area: 3/1 }
-  #liveFields .pair { grid-area: 3/2 }
+  .lo-controls { grid-area: 3/2/5/3; align-self: stretch; align-content: end }
+  .tune:has(#liveFields:not([hidden])) .profile { grid-area: 4/1 }
+  .profile select { font-size: 13px; padding-inline: 6px }
   .profile { grid-column: 1/-1; display: flex; align-items: center; white-space: nowrap; gap: 12px }
   .profile select { flex: 1 }
   #sweepFields { grid-template-columns: 1fr 1fr; align-items: end }
@@ -292,8 +298,12 @@ dialog p { margin-top: 10px }
   .stepper label { display: flex; justify-content: center; font-size: 12px; gap: 10px }
   .stepper .unit { max-width: 112px }
   .stepper .unit input { min-height: 34px }
-  #stations { grid-area: 4/1 }
-  #liveFields .pair { grid-area: 4/2; gap: 4px }
+  #stations { grid-area: 4/1/auto/-1 }
+  .lo-controls { grid-area: 5/1/auto/-1; grid-template-columns: 1fr 1fr; align-items: end }
+  .lo-controls label { display: grid; gap: 3px }
+  #loTarget { padding: 0 3px; font-size: 12px }
+  .tune:has(#liveFields:not([hidden])) .profile { grid-area: 6/1/auto/-1 }
+  #liveFields .pair { gap: 4px }
   #liveFields .pair button { font-size: 12px; padding: 0 3px }
   .profile { display: grid; grid-template-columns: auto 1fr; gap: 8px }
   .profile select, #stations { font-size: 13px; padding: 0 4px }
@@ -316,7 +326,8 @@ dialog p { margin-top: 10px }
 @media (max-width: 374px) {
   .frequency input { font-size: 18px; padding-left: 3px }
   .profile { grid-template-columns: 1fr; gap: 4px }
-  #liveFields .pair { grid-template-columns: .85fr 1.15fr }
+  .lo-controls { grid-template-columns: 1fr }
+  .lo-controls label { display: flex; gap: 8px }
   .graph-actions button svg { display: none }
   .zoom button svg { display: block }
   .graph-head h2 svg { display: none }

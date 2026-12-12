@@ -108,12 +108,6 @@ function syncNarrowLpfForMode(dmode) {
   else if (dmode !== 'wfm' && cur === 11) el('lpf').value = '8';
 }
 
-function updateNarrowUi() {
-  const on = isNarrowLpf();
-  el('narrowRx').setAttribute('aria-pressed', String(on));
-  el('autoLo').disabled = on;
-}
-
 function offsetCenterMhz(targetMhz, preferredLoMhz = null) {
   // In ultra-narrow analog LPF mode (280..490 kHz), place the station at +80/+100 kHz IF.
   if (isNarrowLpf()) {
@@ -187,13 +181,54 @@ function applyDemodMode(m) {
   el('demodMode').value = m;
   el('demodBw').value = DEFAULT_BW_KHZ[m] || 12;
   syncNarrowLpfForMode(m);
-  updateNarrowUi();
+  updateLoTarget();
 }
 
-function setCenter(mhz, autoLo = false) {
+// Only user navigation selects the center. A measured LO must never become
+// the target of the next optimization.
+function updateLoTarget() {
+  const select = el('loTarget');
+  for (const option of select.options) {
+    const input = el(option.value);
+    const label = option.value === 'hz' ? '中心' : '復調';
+    option.disabled = !input.value || !input.validity.valid;
+    const mhz = Math.round(input.valueAsNumber * 1e6) / 1e6;
+    option.text = label + (option.disabled ? ' —' : ' ' + mhz + ' MHz');
+  }
+  const target = select.selectedOptions[0];
+  const narrow = isNarrowLpf();
+  el('narrowRx').setAttribute('aria-pressed', String(narrow));
+  el('autoLo').disabled = target.disabled || narrow;
+  el('narrowRx').disabled = target.disabled;
+  el('autoLo').setAttribute('aria-label', '最適 LO · ' + target.text);
+  el('narrowRx').setAttribute('aria-label', '単局狭帯域 · ' + target.text);
+}
+
+function editFrequency(id) {
+  el('stations').value = '';
+  el('loTarget').value = id;
+  pendingAutoLo = false;
+  updateLoTarget();
+}
+
+function setCenter(mhz) {
   el('hz').value = clampFreqMhz(mhz).toFixed(6);
-  pendingAutoLo = autoLo;
+  editFrequency('hz');
   retune();
+}
+
+function centerOnStation(preferredLo = null) {
+  el('loTarget').value = 'demodHz';
+  el('hz').value = offsetCenterMhz(num('demodHz'), preferredLo).toFixed(6);
+  pendingAutoLo = !isNarrowLpf();
+  retune();
+}
+
+function applyLoTarget() {
+  if (el('loTarget').value === 'hz') {
+    el('demodHz').value = num('hz').toFixed(6);
+    editFrequency('demodHz');
+  }
 }
 
 const stations = [
@@ -231,27 +266,25 @@ el('stations').onchange = () => {
   applyDemodMode(modulation);
   el('demodHz').value = mhz.toFixed(4);
   if (audioEnabled) ensureAudio();
-  setCenter(offsetCenterMhz(mhz, preferredLo ?? null), !isNarrowLpf());
+  centerOnStation(preferredLo);
 };
 el('down').onclick = () => setCenter(num('hz') - num('increment'));
 el('up').onclick = () => setCenter(num('hz') + num('increment'));
+el('loTarget').onchange = updateLoTarget;
 el('autoLo').onclick = () => {
-  if (isNarrowLpf()) return;
-  const target = num('demodHz');
-  el('hz').value = offsetCenterMhz(target).toFixed(6);
+  applyLoTarget();
+  el('hz').value = offsetCenterMhz(num('demodHz')).toFixed(6);
   start(true);
 };
 el('narrowRx').onclick = () => {
-  const target = num('demodHz');
+  applyLoTarget();
   if (isNarrowLpf()) {
     el('lpf').value = String(prevWideLpf);
   } else {
     prevWideLpf = num('lpf');
     el('lpf').value = String(defaultNarrowLpf());
   }
-  updateNarrowUi();
-  updateAdvMeta();
-  setCenter(offsetCenterMhz(target), !isNarrowLpf());
+  centerOnStation();
 };
 for (const [index, [label, lo, hi]] of presets.entries()) {
   el('presets').add(new Option(label + ' · ' + lo + '–' + hi + ' MHz', index));
@@ -335,7 +368,7 @@ async function syncDemod() {
       ? Math.abs(f - loHz) > 140_000 || Math.abs(f - loHz) < 40_000
       : f < trace.lo + 0.15 * span || f > trace.lo + 0.85 * span;
     if (outOfPassband) {
-      setCenter(offsetCenterMhz(f / 1e6), !narrow);
+      centerOnStation();
       return;
     }
   }
@@ -455,7 +488,7 @@ function mode(next) {
   el('subspans').disabled = band;
   if (band && isNarrowLpf()) {
     el('lpf').value = String(prevWideLpf);
-    updateNarrowUi();
+    updateLoTarget();
   }
   el('liveMode').setAttribute('aria-pressed', String(next === 'live'));
   el('sweepMode').setAttribute('aria-pressed', String(next === 'sweep'));
@@ -529,9 +562,9 @@ function jumpToListen(mhz, bwHz) {
     el('status').textContent = e.message;
   }
   mode('live');
-  el('stations').value = '';
   applyDemodMode(guessMode(mhz, bwHz));
   el('demodHz').value = clampFreqMhz(mhz).toFixed(6);
+  editFrequency('demodHz');
   el('hz').value = offsetCenterMhz(mhz).toFixed(6);
   setAudioUi(true);
   start(true);
@@ -561,6 +594,7 @@ function resetMarks() {
 }
 
 function reset() {
+  updateLoTarget();
   const scale = isEntropy() ? sigmaScale : dbScale;
   el('ref').value = scale.ref;
   el('range').value = scale.range;
@@ -637,6 +671,7 @@ function message(m) {
     } else {
       if (!isBandMode() && Number.isFinite(m.hz)) {
         el('hz').value = (m.hz / 1e6).toFixed(6);
+        updateLoTarget();
       }
       el('status').textContent =
         (m.clean ? 'クリーン掃引 · ' : '') +
@@ -645,7 +680,7 @@ function message(m) {
         (m.bit_depth ? ' · ' + m.bit_depth + ' bit' : '') +
         (m.down > 1 ? ' · 入力 ' + (m.rate_num / m.rate_den / 1e6).toFixed(3) + ' Msps → 出力 ' : ' · ') +
         (m.span_hz / 1e6).toFixed(3) +
-        ' Msps · ' +
+        (isBandMode() ? ' Msps · ' : ' Msps · LO ') +
         (m.hz / 1e6).toFixed(3) +
         ' MHz';
     }
@@ -747,7 +782,9 @@ async function start(autoLo = pendingAutoLo) {
   try {
     for (;;) {
       acquired = skipped = 0;
-      el('status').textContent = '接続中…';
+      el('status').textContent = cmd.auto_lo
+        ? (cmd.demod.freq_hz / 1e6) + ' MHz に適した LO を測定中…'
+        : '接続中…';
       const res = await fetch('/measure', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1302,8 +1339,8 @@ el('spectrum').onclick = (e) => {
   const f = trace.lo + i * trace.df;
   if (isBandMode() && el('action').value === 'zoom') {
     mode('live');
-    el('stations').value = '';
     el('demodHz').value = clampFreqMhz(f / 1e6).toFixed(6);
+    editFrequency('demodHz');
     el('hz').value = offsetCenterMhz(f / 1e6).toFixed(6);
     applyDemodMode(guessMode(f / 1e6, 0));
     start();
@@ -1314,8 +1351,8 @@ el('spectrum').onclick = (e) => {
     return;
   }
   if (!isBandMode() && audioEnabled) {
-    el('stations').value = '';
     el('demodHz').value = clampFreqMhz(f / 1e6).toFixed(6);
+    editFrequency('demodHz');
     syncDemod();
     return;
   }
@@ -1344,21 +1381,30 @@ el('demodMode').onchange = () => {
   el('demodBw').value = DEFAULT_BW_KHZ[dmode] || 12;
   const prevLpf = num('lpf');
   syncNarrowLpfForMode(dmode);
-  updateNarrowUi();
+  updateLoTarget();
   updateAdvMeta();
   if (isNarrowLpf()) {
     const wantLo = offsetCenterMhz(num('demodHz'));
     if (num('lpf') !== prevLpf || Math.abs(wantLo - num('hz')) > 0.01) {
-      setCenter(wantLo, false);
+      centerOnStation();
       return;
     }
   }
   syncDemod();
 };
-el('demodHz').onchange = () => {
-  el('stations').value = '';
-  syncDemod();
-};
+for (const id of ['hz', 'demodHz']) {
+  el(id).oninput = () => {
+    editFrequency(id);
+    if (id === 'hz' && !running && !trace && el(id).value && el(id).validity.valid) reset();
+  };
+  el(id).onchange = () => {
+    // A click on either LO button commits this edit as part of its own tune.
+    if (document.querySelector('.lo-controls button:active')) return;
+    if (!el(id).value || !el(id).reportValidity()) return;
+    if (id === 'hz') retune();
+    else syncDemod();
+  };
+}
 el('demodBw').onchange = syncDemod;
 el('squelch').oninput = () => {
   const v = num('squelch');
@@ -1416,15 +1462,10 @@ el('lpf').onchange = () => {
       el('hz').value = offsetCenterMhz(target).toFixed(6);
     }
   }
-  updateNarrowUi();
   retune();
 };
-for (const id of ['hz', 'profile', 'pga', 'lna', 'mixer', 'fft', 'avg', 'corr', 'lo', 'hi', 'step', 'banks', 'dwell', 'zThresh', 'singleLo'])
+for (const id of ['profile', 'pga', 'lna', 'mixer', 'fft', 'avg', 'corr', 'lo', 'hi', 'step', 'banks', 'dwell', 'zThresh', 'singleLo'])
   el(id).onchange = () => {
-    if (id === 'hz') {
-      el('stations').value = '';
-      pendingAutoLo = false;
-    }
     if (id === 'profile') preferredProfile = el('profile').value;
     if (id === 'lo' || id === 'hi') el('presets').value = '';
     if (id === 'fft') preferredFft = num('fft');
@@ -1434,5 +1475,4 @@ const observer = new ResizeObserver(draw);
 observer.observe(el('spectrum'));
 observer.observe(el('waterfall'));
 updateSweepUi();
-updateNarrowUi();
 retune();

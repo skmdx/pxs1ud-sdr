@@ -32,7 +32,7 @@
       <label id="cleanWrap" class="toggle" title="ノイズ、ゴースト、高調波の影響を抑える">クリーン<input type="checkbox" id="clean" checked></label>
     </h2>
     <div id="liveFields">
-      <label class="frequency">中心周波数<span class="unit"><input id="hz" type="number" inputmode="decimal" min="32.05" max="1255.5" step="any" value="81.000000"><span>MHz</span></span></label>
+      <label class="frequency">中心周波数 (LO)<span class="unit"><input id="hz" type="number" inputmode="decimal" min="32.05" max="1255.5" step="any" value="81.000000"><span>MHz</span></span></label>
       <div class="stepper">
         <button type="button" id="down" aria-label="周波数を下げる"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 12h14"/></svg></button>
         <label>ステップ<span class="unit"><input id="increment" type="number" inputmode="decimal" min=".001" step="any" value="1"><span>MHz</span></span></label>
@@ -44,9 +44,15 @@
         <optgroup id="airStations" label="航空無線"></optgroup>
         <optgroup id="hamStations" label="アマチュア無線"></optgroup>
       </select>
-      <div class="pair">
-        <button type="button" id="autoLo" title="復調周波数の周辺を測定し、妨害が少ない局発周波数を選択">最適 LO</button>
-        <button type="button" id="narrowRx" aria-pressed="false" title="単局用の LPF と IF オフセットを設定">単局狭帯域</button>
+      <div class="lo-controls">
+        <label>選局対象<select id="loTarget">
+          <option value="hz">中心</option>
+          <option value="demodHz" selected>復調</option>
+        </select></label>
+        <div class="pair">
+          <button type="button" id="autoLo" title="選局対象を復調周波数に設定し、妨害の少ない中心周波数を探して受信">最適 LO</button>
+          <button type="button" id="narrowRx" aria-pressed="false" title="選局対象に合わせて単局用の LPF と IF オフセットを設定">単局狭帯域</button>
+        </div>
       </div>
     </div>
     <div id="sweepFields" hidden>
