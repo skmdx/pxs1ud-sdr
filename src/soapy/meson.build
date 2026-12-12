@@ -10,7 +10,7 @@ endif
 
 profiles = custom_target(
   'soapy-profiles', output: 'profiles.inc', input: 'profiles.py',
-  command: [py, '@INPUT@'], capture: true, depend_files: files('../../pxs1ud_sdr/iq.py', '../../pxs1ud_sdr/wire.py'),
+  command: [py, '@INPUT@'], capture: true, depend_files: files('../../pxs1ud_sdr/iq.py', '../../pxs1ud_sdr/profiles.py', '../../pxs1ud_sdr/rates.py'),
   env: {'PYTHONPATH': meson.project_source_root(), 'PYTHONDONTWRITEBYTECODE': '1'},
 )
 soapy_module = shared_module(

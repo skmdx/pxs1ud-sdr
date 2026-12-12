@@ -296,7 +296,7 @@ def assemble_overlay(source, linker, profiles):
 def main():
     import argparse
     from pathlib import Path
-    from pxs1ud_sdr.iq import assembler_profiles
+    from pxs1ud_sdr.firmware import assembler_profiles
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("assembly", type=Path)

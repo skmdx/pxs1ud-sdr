@@ -1122,10 +1122,12 @@ static inline void apply_agc(demod_ctx *d, float *re, float *im, int n)
         energy = sum8(acc);
     } else
 #endif
-    for (int i = 0; i < n; i++) {
-        re[i] *= d->agc_gain;
-        im[i] *= d->agc_gain;
-        energy += re[i]*re[i] + im[i]*im[i];
+    {
+        for (int i = 0; i < n; i++) {
+            re[i] *= d->agc_gain;
+            im[i] *= d->agc_gain;
+            energy += re[i]*re[i] + im[i]*im[i];
+        }
     }
     d->agc_gain = clampf(d->agc_gain * (1.f + .00025f * (n - energy)), .2f, 5.f);
 }
@@ -1522,13 +1524,21 @@ static bool parse_channel(const char *spec, uint64_t *hz_out, uint16_t *tsid_out
     return true;
 }
 
+typedef struct {
+    const char *name;
+    unsigned bank_words;
+    int rate_num, rate_den, format;
+} capture_profile;
+
+#include "isdbc_profiles.inc"
+
 static void usage(const char *argv0)
 {
     fprintf(stderr,
             "Usage: %s --channel <MHz|Hz|Cnn>[:<tsid>] [options]\n"
             "  --endpoint <host:port|/path|auto> native receiver (auto: local socket, then TCP)\n"
             "  --b25                    decode selected TS using the local B-CAS card\n"
-            "  --profile <raw12|raw14|raw16|raw19|raw20|full12> wire profile (default: raw12)\n"
+            "  --profile <" ISDBC_PROFILE_NAMES "> wire profile (default: raw12)\n"
             "  --tsid <hex|dec>         override TSMF TSID filter (0 = auto)\n"
             "  --seconds <sec>          stop after N seconds (default: 0 = indefinite)\n"
             "  --stats                  print summary metrics to stderr on exit\n",
@@ -1543,21 +1553,6 @@ static const char *read_receiver_header(sock_reader *sr, char *line, size_t size
         return "receiver taken over by a newer connection";
     return NULL;
 }
-
-typedef struct {
-    const char *name;
-    unsigned bank_words;
-    int rate_num, rate_den, format;
-} capture_profile;
-
-static const capture_profile capture_profiles[] = {
-    {"raw12", 204, 12000000, 1, WIRE_SIGNED_ROTATED},
-    {"raw14", 156, 14800000, 1, WIRE_SIGNED_ROTATED},
-    {"raw16", 156, 48800000, 3, WIRE_SIGNED_ROTATED},
-    {"raw19", 120, 58400000, 3, WIRE_SIGNED_ROTATED},
-    {"raw20", 120, 20000000, 1, WIRE_SIGNED_ROTATED},
-    {"full12", 340, 12000000, 1, WIRE_XOR24_12BIT},
-};
 
 static const char *request_stream(sock_reader *sr, int id, uint64_t hz,
                                   const capture_profile *profile, uint64_t banks, double *fs_out)

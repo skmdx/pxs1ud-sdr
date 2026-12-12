@@ -13,7 +13,7 @@ import struct
 import threading
 import time
 
-from . import iq, probe, wire
+from . import iq, probe, rates, wire
 
 
 # The greeting advertises R820T compatibility. Its index table is defined by
@@ -147,14 +147,26 @@ def enable_keepalive(client):
 
 
 def receive(settings, client, stop, sender=None):
-    _, name, up, down = wire.resolve_rate(settings.rate)
-    convert = iq.IQDecimator(down, up=up).cu8_converter(iq.PROFILES[name])
+    rate, name, up, down = rates.resolve_rate(settings.rate)
+    profile = iq.PROFILES[name]
     tx = sender if sender is not None else LiveSender(client)
 
     class Output:
+        def start(self, native):
+            # rtl_tcp cannot signal the actual clock in its byte stream.
+            u, d = up, down
+            if native != profile.rate:
+                ratio = rates.tuned_ratio(rate, native)
+                if ratio is None:
+                    LOG.warning("FIR cannot compensate tuned clock: requested %d samples/s, using %.3f",
+                                rate, float(native * up / down))
+                else:
+                    u, d = ratio.numerator, ratio.denominator
+            self.convert = iq.IQDecimator(d, up=u).cu8_converter(profile)
+
         def write(self, data):
             if not stop.is_set():
-                tx.send_frame(convert, data)
+                tx.send_frame(self.convert, data)
             return len(data)
 
         def flush(self):
@@ -162,7 +174,8 @@ def receive(settings, client, stop, sender=None):
 
     try:
         with probe.receiver() as connection:
-            acquire(connection, settings.tuned, 0, name, 100, Output(),
+            output = Output()
+            acquire(connection, settings.tuned, 0, name, 100, output, on_start=output.start,
                     stop=stop.is_set, pga=settings.gain_code if settings.manual_gain else 0,
                     lna=settings.lna, mixer=settings.mixer, lpf=settings.lpf)
     except probe.TuneUnlocked as error:

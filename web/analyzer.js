@@ -3,7 +3,6 @@
 const el = (id) => document.getElementById(id),
   num = (id) => Number(el(id).value);
 const DEFAULT_BW_KHZ = { wfm: 180, nfm: 12, am: 6, usb: 2.7, lsb: 2.7 };
-const PROFILE_SPAN_MHZ = { raw12: 12, raw14: 14.8, raw16: 16.27, raw19: 19.47, raw20: 20, full12: 12, fir4: 6, full2p4: 2.4, full1p05: 1.05 };
 let appMode = 'live',
   running = null,
   pendingAutoLo = false,
@@ -50,7 +49,7 @@ function activeSpanMhz() {
   const prof = el('profile').value;
   const sub = Number(prof);
   if (sub > 0) return sub / 1e6;
-  return PROFILE_SPAN_MHZ[prof] || 12;
+  return Number(el('profile').selectedOptions[0].dataset.rate) / 1e6;
 }
 
 function integerNGridMhz(mhz) {
@@ -76,8 +75,12 @@ function loCandidateGridMhz(mhz) {
 
 function isSel8Profile() {
   const option = el('profile').selectedOptions[0];
-  const prof = option.dataset.profile || option.value;
-  return ['fir4', 'raw12', 'full12'].includes(prof);
+  return option.dataset.tuned === '1';
+}
+
+function scanProfile() {
+  const option = el('profile').selectedOptions[0];
+  return option.dataset.scan === '1' && option.value !== 'raw12' ? option.value : 'auto';
 }
 
 function inSel8HarmonicCollision(mhz) {
@@ -129,7 +132,7 @@ function offsetCenterMhz(targetMhz, preferredLoMhz = null) {
     if (lo >= minMhz && lo <= maxMhz && off >= 0.15 && off <= 0.43 * span &&
         !(avoidSel8 && inSel8HarmonicCollision(lo))) return lo;
   }
-  const narrow = ['fir4', 'full2p4', 'full1p05'].includes(el('profile').value) || Boolean(num('profile'));
+  const narrow = el('profile').selectedOptions[0].dataset.narrow === '1' || Boolean(num('profile'));
   const off = narrow ? Math.min(0.35, 0.32 * span) : 1.0;
   const minOff = Math.min(0.15, 0.15 * span);
   const maxOff = 0.42 * span;
@@ -502,7 +505,7 @@ function updateAdvMeta() {
       ? ' · LPF ' + lpfSel.options[lpfSel.selectedIndex].textContent
       : '';
   if (isEntropy()) {
-    const entProf = ['fir4', 'raw16', 'raw19', 'raw20'].includes(sel.value) ? prof : 'raw14 (自動)';
+    const entProf = scanProfile() !== 'auto' ? prof : 'raw14 (自動)';
     const entFft = Math.max(8192, num('fft'));
     el('advMeta').textContent =
       entProf +
@@ -605,8 +608,10 @@ function message(m) {
       }
       el('status').textContent =
         (m.clean ? 'クリーン掃引 · ' : '') +
+        (m.requested_profile && m.requested_profile !== m.profile ? m.requested_profile + ' → ' : '') +
         m.profile +
-        ' · ' +
+        (m.bit_depth ? ' · ' + m.bit_depth + ' bit' : '') +
+        (m.down > 1 ? ' · 入力 ' + (m.rate_num / m.rate_den / 1e6).toFixed(3) + ' Msps → 出力 ' : ' · ') +
         (m.span_hz / 1e6).toFixed(3) +
         ' Msps · ' +
         (m.hz / 1e6).toFixed(3) +
@@ -670,7 +675,7 @@ async function start(jumping = false, autoLo = pendingAutoLo) {
   if (ent) {
     cmd = {
       op: 'entropy',
-      profile: ['fir4', 'raw16', 'raw19', 'raw20'].includes(profile) ? profile : 'auto',
+      profile: scanProfile(),
       fft: Math.max(8192, num('fft')),
       start_hz: Math.round(num('lo') * 1e6),
       stop_hz: Math.round(num('hi') * 1e6),
@@ -681,7 +686,7 @@ async function start(jumping = false, autoLo = pendingAutoLo) {
   } else {
     cmd = {
       op: swp ? 'sweep' : 'stream',
-      profile: swp && clean && (profile === 'raw12' || profile === 'full12') ? 'auto' : profile,
+      profile: swp && clean ? scanProfile() : profile,
       fft: swp && clean ? Math.max(4096, num('fft')) : num('fft'),
       average: num('avg'),
       if_correction: el('corr').checked,

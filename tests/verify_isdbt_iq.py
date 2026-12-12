@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 """Offline tests for the ISDB overlay, its Siano frames and its ARC machine code."""
 import argparse
+from hashlib import sha256
 import ctypes
 import errno
 from collections import deque
@@ -25,7 +26,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from overlay.arc_overlay import assemble_overlay
-from pxs1ud_sdr import data_path, demod, iq, probe, rtl_tcp, scan as scanner, specan as analyzer, wire
+from pxs1ud_sdr import data_path, demod, firmware as fw, iq, probe, rtl_tcp, rf as tuning, specan as analyzer, spectrum, wire
+from pxs1ud_sdr.scan import artifacts, cli, entropy, models, sweep
 
 DMA, MUX, TAP = 0x856000, 0x840280, 0x8403b0
 SAMPLES = 0xe51000
@@ -47,14 +49,14 @@ def verify_source_tree():
     if (ROOT / ".git").exists():
         tracked = subprocess.check_output(["git", "-C", ROOT, "ls-files", "-z"]).split(b"\0")
         assert not any(re.search(rb"\.(?:inp|fw|bin|elf|o|so)(?:\.\d+)*$", p, re.I) for p in tracked)
-    built = iq.overlay_bytes()
+    built = fw.overlay_bytes()
     assembled, _ = assemble_overlay(
         (ROOT / "overlay/isdbt_iq.S").read_text(),
         (ROOT / "overlay/isdbt_iq.ld").read_text(),
-        iq.assembler_profiles(),
+        fw.assembler_profiles(),
     )
     assert built == assembled and len(built) == 7354
-    assert iq.sha256(built).hexdigest() == "153f2d58823d441c5a0a895c8a8fc0f289d4d0ba126748b1de16b71c6a6086ff"
+    assert sha256(built).hexdigest() == "153f2d58823d441c5a0a895c8a8fc0f289d4d0ba126748b1de16b71c6a6086ff"
     assert data_path("web", "index.html").is_file() and data_path("web", "analyzer.js").is_file()
 
 
@@ -279,7 +281,7 @@ def host(work, isdbc_exe):
                     for packet in packets:
                         writer.write(packet[-1][probe.DATA.size:])
                 assert (directory / filename).read_bytes() == expected_data
-            (directory/"capture.json").write_text(json.dumps(dict(m,status="ok",version=iq.VERSION.decode(),effective_sysclk_hz=p.sysclk)))
+            (directory/"capture.json").write_text(json.dumps(dict(m,status="ok",version=fw.VERSION.decode(),effective_sysclk_hz=p.sysclk)))
             iq.decode(directory,directory/"decoded.npz")
             with np.load(directory/"decoded.npz") as rec:
                 assert rec["iq"].size == len(data)//p.sample_bytes and int(rec["rate_num"]) == rate.numerator
@@ -323,14 +325,14 @@ def host(work, isdbc_exe):
         probe.collect(lambda k, b: None, read_stop, io.BytesIO(), meta, stop=lambda: True)
         assert meta["interrupted"] and fake_sleep.call_count == 2, fake_sleep.call_count
     payload = bytes(range(240)) + pack(1)
-    image = pack(0, len(payload), iq.BASE) + payload
-    for initial in (iq.STOCK, b"ISDB-IQ0", b"ISDB-IQ21", iq.VERSION):
+    image = pack(0, len(payload), fw.BASE) + payload
+    for initial in (fw.STOCK, b"ISDB-IQ0", b"ISDB-IQ21", fw.VERSION):
         staged = bytearray()
         executed = []
 
         def request(kind, body=b""):
             if kind == 503:
-                return iq.VERSION if executed else initial
+                return fw.VERSION if executed else initial
             if kind == 702:
                 assert not body and not staged
                 return b""
@@ -350,16 +352,16 @@ def host(work, isdbc_exe):
     def cold_request(kind, body=b""):
         if kind == 503:
             if cold_triggered:
-                return iq.VERSION
+                return fw.VERSION
             raise TimeoutError("cold ROM")
         if kind == 660:
-            assert body[:4] == pack(iq.BASE + len(cold_staged)) and 0 < len(body[4:]) <= 240
+            assert body[:4] == pack(fw.BASE + len(cold_staged)) and 0 < len(body[4:]) <= 240
             cold_staged.extend(body[4:])
             return bytes(4)
         if kind == 662:
-            assert body == pack(iq.BASE, len(payload), 0) and cold_staged == payload
+            assert body == pack(fw.BASE, len(payload), 0) and cold_staged == payload
             return pack(sum(v for v, in struct.iter_unpack("<I", payload)) & 0xffffffff)
-        assert kind == 664 and body == pack(iq.BASE, 6, 0x200, 0, 4)
+        assert kind == 664 and body == pack(fw.BASE, 6, 0x200, 0, 4)
         cold_triggered.append(kind)
         return pack(1)
 
@@ -392,7 +394,7 @@ def verify_delayed_timer_reply():
 
 
 def verify_host_retune():
-    assert iq.VERSION == b"ISDB-IQ26"
+    assert fw.VERSION == b"ISDB-IQ26"
     p = iq.PROFILES["full2p4"]
     assert p.number == 6 and p.bit_depth == 12 and p.wire_format == iq.XOR24_12BIT
     def shifted_clock(kind, body):
@@ -414,7 +416,7 @@ def verify_host_retune():
         calls = []
         def request(kind, body=b""):
             if (kind, body) == (503, b""):
-                return iq.VERSION
+                return fw.VERSION
             calls.append((kind, body))
             if kind == 503 and body == probe.pack(probe.RETUNE, hz):
                 return probe.pack(probe.RETUNE, status)
@@ -446,7 +448,7 @@ def verify_host_retune():
         def narrow_req(kind, body=b""):
             nonlocal busy_left
             if (kind, body) == (503, b""):
-                return iq.VERSION
+                return fw.VERSION
             fcalls.append((kind, body))
             if kind == 503 and body == probe.pack(probe.RF_CLOCK, 0):
                 return probe.pack(probe.RF_CLOCK, 90)
@@ -547,7 +549,7 @@ def verify_archives(work):
             (directory/p.filename).write_bytes(payload)
             clock = 184_000_000 if name == "full12" else p.sysclk
             rate = iq.Fraction(clock, 15 * p.decim)
-            meta = dict(version=iq.VERSION.decode(), status="ok", hz=0, profile=name, banks=1,
+            meta = dict(version=fw.VERSION.decode(), status="ok", hz=0, profile=name, banks=1,
                         received=1, overrun=0, wire_format=fmt,
                         effective_sysclk_hz=clock, rate_num=rate.numerator, rate_den=rate.denominator)
             manifest = directory/"capture.json"
@@ -674,6 +676,8 @@ def verify_rtl_dsp():
     verify_rational_fir(1, 128, samples, wide)
     verify_rational_fir(3, 127, samples, wide)
     assert wire.resolve_rate(2625000) == (2625000, "fir4", 7, 16)
+    assert rtl.rates.tuned_ratio(1_000_000, iq.Fraction(6_800_000)) == iq.Fraction(5, 34)
+    assert rtl.rates.tuned_ratio(1_234_567, iq.Fraction(6_800_000)) is None
     for factor in range(1, 11):
         if factor == 1:
             for lanes in (samples, wide):
@@ -733,14 +737,28 @@ def verify_rtl_protocol():
     rtl = rtl_tcp
     with (patch.object(sys, "argv", ["pxs1ud-rtl-tcp", "--lpf", "7", "--port", "0", "--iq-port", "0"]),
           patch.object(rtl.signal, "signal"), patch.object(rtl, "serve") as serve,
-          patch.object(probe, "receiver", return_value=nullcontext((lambda _: iq.VERSION, None, None)))):
+          patch.object(probe, "receiver", return_value=nullcontext((lambda _: fw.VERSION, None, None)))):
         rtl.main()
     assert serve.call_args.kwargs["rtl_lpf"] == 7
+
+    def shifted_frames(connection, hz, banks, name, timeout, output, **kwargs):
+        assert hz == 93_300_000 and name == "fir4"
+        kwargs["on_start"](iq.Fraction(6_800_000))
+        output.write(bytes(2 * 8160))
+
+    # At 6.8 Msps a single 8160-sample frame spans 1200 output samples.
+    sender_sock, reader_sock = socket.socketpair()
+    with (sender_sock, reader_sock, patch.object(probe, "receiver", return_value=nullcontext()),
+          patch.object(rtl, "acquire", shifted_frames)):
+        rtl.receive(rtl.Settings(frequency=93_300_000, rate=1_000_000), sender_sock, threading.Event())
+        sender_sock.shutdown(socket.SHUT_WR)
+        assert len(reader_sock.recv(16384, socket.MSG_WAITALL)) == 2 * 1200
 
     events = queue.Queue()
     shutdown = threading.Event()
     def dc_frames(connection, hz, banks, name, timeout, output, **kwargs):
         assert name == "full1p05"
+        kwargs["on_start"](iq.PROFILES[name].rate)
         frame = xor24(np.tile(np.array([1024, -1024], dtype="i2"), (400, 1)))
         output.write(frame[:300])
         output.write(frame[300:])
@@ -956,6 +974,16 @@ def verify_spectrum_analyzer(work):
     np.testing.assert_allclose(
         analyzer.dbfs(corrected.power(tone)[p.argmax()] / p.max()), 1.21, atol=0.02
     )
+    offsets = [-5_500_000, 0, 5_500_000]
+    for lpf, expected in [(7, [-3.85, 0, -2.97]), (5, [-8.43, 0, -7.43]), (6, [0, 0, 0])]:
+        np.testing.assert_allclose(tuning.if_gain_db("raw20", offsets, lpf), expected)
+        fixed = analyzer.Spectrum(n, 20e6, "raw20", True, lpf)
+        grid, _, scale = spectrum.if_scale(n, 20e6, "raw20", lpf)
+        np.testing.assert_array_equal(fixed.freq, grid)
+        np.testing.assert_allclose(fixed.scale, scale)
+        uncorrected = analyzer.Spectrum(n, 20e6, "raw20", False, lpf)
+        np.testing.assert_allclose(analyzer.dbfs(scale / uncorrected.scale),
+                                   -tuning.if_gain_db("raw20", grid, lpf), atol=1e-10)
     stitched = analyzer.Stitch(100, 300, 10)
     stitched.add(120, np.array([-10, 10]), np.array([0.01, 0.1]), 60)
     assert stitched.levels()[:3] == [-20, -10, None]
@@ -1019,7 +1047,7 @@ def verify_spectrum_analyzer(work):
             received=banks,
             overrun=0,
             status_code=0 if banks else 5,
-            version_after=iq.VERSION.decode(),
+            version_after=fw.VERSION.decode(),
             timer_hz_bounds=[999999, 1000001],
         )
 
@@ -1093,10 +1121,10 @@ def verify_spectrum_analyzer(work):
                 events = list(analyzer.measure(local_path, dict(options, profile="raw12", fft=4096,
                                                                 lna=2, mixer=7, pga=30, lpf=7)))
                 assert events[-1]["event"] == "end" and set(calls) == {(2, 7, 30, 7, options["op"] == "sweep")}
-            _, win, scale = scanner.if_scale(4096, 12e6, "raw12")
+            _, win, scale = spectrum.if_scale(4096, 12e6, "raw12")
             for pga, explicit in ((0, False), (0, True), (31, False)):
                 calls.clear()
-                caps, skipped = scanner._capture_centers(local_path, [365_000_000], "raw12", 32,
+                caps, skipped = sweep._capture_centers(local_path, [365_000_000], "raw12", 32,
                                                          4096, win, scale, pga=pga, lpf=2, fast_tune=explicit)
                 assert caps and not skipped and calls == [(0, 0, pga, 2, explicit or pga != 0)]
             # End-to-end specan entropy mode over real native TCP protocol + persistent session stop handoff.
@@ -1228,7 +1256,7 @@ def verify_spectrum_analyzer(work):
     probe_n = 32_768
     t_pr = np.arange(probe_n, dtype=np.float64) / 12_000_000.0
     def make_probe_wire(lo_hz, target_hz, jam_amp=0.0):
-        g_if = 10.0 ** (analyzer._if_gain_db(8, float(target_hz - lo_hz)) / 20.0)
+        g_if = 10.0 ** (tuning.if_gain_db("raw12", float(target_hz - lo_hz)) / 20.0)
         sig = 0.015 * g_if * (rng_lo.standard_normal(probe_n) + 1j * rng_lo.standard_normal(probe_n))
         sig += 0.12 * g_if * np.exp(2j * np.pi * (target_hz - lo_hz) * t_pr)
         if jam_amp > 0.0:
@@ -1292,7 +1320,7 @@ def verify_spectrum_analyzer(work):
     evs_pre, sent_pre = run_auto_lo(118_100_000, 119_250_000, set(), preempt_on=2)
     assert len(sent_pre) == 2 and evs_pre[-1].get("cause") == "preempted", (sent_pre, evs_pre)
     # WFM raw14 candidates for OBC 91.9 MHz include 91.50 (SD=0) and 92.25 MHz (half-step, SD=-4096).
-    obc_cands = analyzer._probe_lo_candidates(91_900_000, 90_750_000, "raw14", 14_800_000, mode="wfm")
+    obc_cands = tuning._probe_lo_candidates(91_900_000, 90_750_000, "raw14", 14_800_000, mode="wfm")
     assert 91_500_000 in obc_cands and 92_250_000 in obc_cands, obc_cands
     # Narrowband analog LPF (8..11) skips wide-offset auto_lo probing so the station stays in passband.
     sock_narrow = ProbeSock(91_900_000, set())
@@ -1313,24 +1341,24 @@ def verify_spectrum_analyzer(work):
 def verify_scanner():
     nfft = 4096
     scale = np.ones(nfft)
-    _, bins = scanner.sweep_fft_grid(nfft, "raw12", 12000000, 13600000, scale)
+    _, bins = spectrum.sweep_fft_grid(nfft, "raw12", 12000000, 13600000, scale)
     # A 1.7 MHz IF tone is 512 bins above DC at 13.6 Msps.
     assert isinstance(bins, np.ndarray)
     assert bins[nfft//2 + round(1700000*nfft/12000000)] == nfft//2 + 512
-    assert scanner.parse_freq("76M") == 76_000_000
-    assert scanner.parse_freq("131.81m") == 131_810_000
-    assert scanner.parse_freq("435000k") == 435_000_000
-    assert scanner.parse_freq("1.09G") == 1_090_000_000
+    assert cli.parse_freq("76M") == 76_000_000
+    assert cli.parse_freq("131.81m") == 131_810_000
+    assert cli.parse_freq("435000k") == 435_000_000
+    assert cli.parse_freq("1.09G") == 1_090_000_000
     for bad in ("", "10M", "2000M", "abc", "100X"):
         try:
-            scanner.parse_freq(bad)
+            cli.parse_freq(bad)
         except ValueError:
             pass
         else:
             raise AssertionError(f"accepted invalid frequency {bad!r}")
 
     # Auto profile splitting uses raw14 for every k*90 MHz clock-shift zone.
-    segs = scanner.split_profile_ranges(76_000_000, 380_000_000, "auto")
+    segs = tuning.split_profile_ranges(76_000_000, 380_000_000, "auto")
     assert [(a, b, p) for a, b, p in segs] == [
         (76_000_000, 83_499_999, "raw12"),
         (83_500_000, 96_500_000, "raw14"),
@@ -1345,11 +1373,11 @@ def verify_scanner():
 
     # Dual-LO planning guarantees >=2 DC-free observations per frequency and exact grid alignment.
     fs, nfft, pb = 12_000_000.0, 8192, 4_000_000
-    quantum_hz, _ = scanner.grid_quantum(fs, nfft)
-    centers = scanner.plan_centers(128_000_000, 138_000_000, fs, nfft, pb, profile="raw12")
+    quantum_hz, _ = tuning.grid_quantum(fs, nfft)
+    centers = tuning.plan_centers(128_000_000, 138_000_000, fs, nfft, pb, profile="raw12")
     assert len(centers) >= 4 and all(c % quantum_hz == 0 for c in centers)
     for f in range(128_000_000, 138_000_001, 100_000):
-        cov = [lo for lo in centers if scanner.DC_MASK_HZ <= abs(f - lo) <= pb]
+        cov = [lo for lo in centers if tuning.DC_MASK_HZ <= abs(f - lo) <= pb]
         assert len(cov) >= 2, (f, cov)
 
     # End-to-end synthetic Dual-LO capture test:
@@ -1392,9 +1420,9 @@ def verify_scanner():
         add_signal(129_000_000.0, 1_500.0, 6.5, 0.72)  # weak jittery clock spur
         add_signal(134_123_000.0, 1_500.0, 22.0, 0.08)  # off-grid unmodulated CW spur
         add_signal(132_094_870.0, 4_000.0, 12.0, 0.80)  # DMA bank sideband of 132M clock spur
-        captures.append(scanner.Capture(lo_hz=lo, psd=psd, t_cv=cv))
+        captures.append(models.Capture(lo_hz=lo, psd=psd, t_cv=cv))
 
-    dets, rej = scanner.analyze_captures(
+    dets, rej = sweep.analyze_captures(
         captures, 128_000_000, 138_000_000, fs, nfft, pb, bank_rate_hz=94_872.0
     )
     det_mhz = [round(d.freq_hz / 1e6, 2) for d in dets]
@@ -1402,23 +1430,23 @@ def verify_scanner():
     reasons = {r.reason for r in rej}
     assert {"clock_spur", "cw_spur", "spur_sideband", "iq_image"} <= reasons, reasons
     # With --keep-cw, off-grid 134.123 MHz is kept while 129/132 MHz clock spurs stay rejected.
-    dets_cw, _ = scanner.analyze_captures(
+    dets_cw, _ = sweep.analyze_captures(
         captures, 128_000_000, 138_000_000, fs, nfft, pb, keep_cw=True, bank_rate_hz=94_872.0
     )
     assert [round(d.freq_hz / 1e6, 3) for d in dets_cw] == [131.2, 133.5, 134.123], dets_cw
 
     # In-band RF harmonic filtering rejects 2x harmonic of 80.2 MHz but never rejects a wide TV channel
     # because of an unrelated narrow signal at f/3.
-    fm = scanner.Detection(80_200_000.0, 80_200_000.0, 120_000.0, 32.0, 25.0, -50.0, 1.2, 0.15, "fm/mid")
-    h2 = scanner.Detection(160_400_000.0, 160_400_000.0, 200_000.0, 14.0, 11.0, -68.0, 1.1, 0.18, "fm/mid")
-    nar = scanner.Detection(157_714_000.0, 157_714_000.0, 10_000.0, 30.0, 26.0, -52.0, 0.8, 0.30, "narrow")
-    tv = scanner.Detection(473_143_000.0, 473_143_000.0, 5_600_000.0, 18.0, 15.0, -64.0, 0.9, 0.02, "wideband")
-    kept, harm = scanner.filter_rf_harmonics([fm, h2, nar, tv])
+    fm = models.Detection(80_200_000.0, 80_200_000.0, 120_000.0, 32.0, 25.0, -50.0, 1.2, 0.15, "fm/mid")
+    h2 = models.Detection(160_400_000.0, 160_400_000.0, 200_000.0, 14.0, 11.0, -68.0, 1.1, 0.18, "fm/mid")
+    nar = models.Detection(157_714_000.0, 157_714_000.0, 10_000.0, 30.0, 26.0, -52.0, 0.8, 0.30, "narrow")
+    tv = models.Detection(473_143_000.0, 473_143_000.0, 5_600_000.0, 18.0, 15.0, -64.0, 0.9, 0.02, "wideband")
+    kept, harm = artifacts.filter_rf_harmonics([fm, h2, nar, tv])
     assert [round(d.freq_hz / 1e6, 1) for d in kept] == [80.2, 157.7, 473.1]
     assert len(harm) == 1 and harm[0].reason == "rf_harmonic" and abs(harm[0].freq_hz - 160_400_000.0) < 1
 
     # Grid clean_dbfs flattens DC, LO ghosts and clock/CW spurs while preserving real signals.
-    grid = scanner.analyze_grid(captures, 128_000_000, 138_000_000, fs, nfft, pb, bank_rate_hz=94_872.0)
+    grid = sweep.analyze_grid(captures, 128_000_000, 138_000_000, fs, nfft, pb, bank_rate_hz=94_872.0)
     m_real = grid.dual & (np.abs(grid.freqs - 133_500_000.0) <= 50_000.0)
     m_spur = grid.dual & (np.abs(grid.freqs - 132_000_000.0) <= 2_000.0)
     m_bg = grid.dual & (np.abs(grid.freqs - 130_000_000.0) <= 100_000.0)
@@ -1437,7 +1465,7 @@ def verify_scanner():
     cv_live[spur_k] = 0.08
     m_mod = np.abs(f_live - 131_200_000.0) <= 25_000.0
     p_live[m_mod] = 1e-6  # +20 dB modulated signal
-    cleaned_live = scanner.clean_live_psd(p_live, cv_live, f_live)
+    cleaned_live = sweep.clean_live_psd(p_live, cv_live, f_live)
     assert cleaned_live[n_live // 2] < -78.0 and cleaned_live[spur_k] < -78.0
     assert float(cleaned_live[m_mod].max()) > -62.0
 
@@ -1445,8 +1473,8 @@ def verify_scanner():
     # constant CW spurs, drifting SSC clocks, fixed-IF artifacts, and IQ images.
     rng = np.random.default_rng(7)
     nfft_e = 4096
-    pb_e = scanner.PROFILE_PASSBAND_HZ["raw12"]
-    centers_e = scanner.plan_centers(126_000_000, 134_000_000, fs, nfft_e, pb_e, profile="raw12")
+    pb_e = iq.PROFILES["raw12"].scan_half_hz
+    centers_e = tuning.plan_centers(126_000_000, 134_000_000, fs, nfft_e, pb_e, profile="raw12")
     offsets_e = np.fft.fftshift(np.fft.fftfreq(nfft_e, 1.0 / fs))
     k_slices = 180
     ent_caps = []
@@ -1471,7 +1499,7 @@ def verify_scanner():
         m_real = np.abs(rf - 129_725_000.0) <= 4_500.0
         pwr[20:35, m_real] += 12.0 * 1e-8
         # Single-LO genuine burst at 131.450 MHz (active during one covering LO only) + IQ image of 129.725
-        if not b1_injected and scanner.DC_MASK_HZ <= abs(131_450_000 - lo) <= pb_e:
+        if not b1_injected and tuning.DC_MASK_HZ <= abs(131_450_000 - lo) <= pb_e:
             b1_injected = True
             m_b1 = np.abs(rf - 131_450_000.0) <= 6_000.0
             pwr[100:120, m_b1] += 25.0 * 1e-8
@@ -1482,15 +1510,15 @@ def verify_scanner():
             pwr[:145, m_gh1] += (10.0 + 8.0 * np.sin(np.linspace(0, 20, 145))[:, None]) * 1e-8
         # Hardware RF LNA AGC jump (-10 dB across entire spectrum during slices 40..90)
         pwr[40:90, :] *= 0.1
-        ent_caps.append(scanner.compute_entropy_capture(lo, pwr, fs, pb_e, 0.011))
+        ent_caps.append(entropy.compute_entropy_capture(lo, pwr, fs, pb_e, 0.011))
 
-    e_dets, e_rej = scanner.analyze_entropy_captures(ent_caps, 126_000_000, 134_000_000, fs, nfft_e, pb_e)
+    e_dets, e_rej = entropy.analyze_entropy_captures(ent_caps, 126_000_000, 134_000_000, fs, nfft_e, pb_e)
     assert len(e_dets) == 2, (e_dets, e_rej)
     assert abs(e_dets[0].freq_hz - 129_725_000.0) < 3_000.0 and e_dets[0].lo_hits >= 2
     assert abs(e_dets[1].freq_hz - 131_450_000.0) < 3_000.0 and e_dets[1].lo_hits == 1 and e_dets[1].kind == "burst_1lo"
     e_reasons = {r.reason for r in e_rej}
     assert {"clock_spur_drift", "iq_image", "lo_ghost_1lo"} <= e_reasons, e_rej
-    e_strict, _ = scanner.analyze_entropy_captures(
+    e_strict, _ = entropy.analyze_entropy_captures(
         ent_caps, 126_000_000, 134_000_000, fs, nfft_e, pb_e, include_single_lo=False
     )
     assert len(e_strict) == 1 and abs(e_strict[0].freq_hz - 129_725_000.0) < 3_000.0, e_strict
@@ -1498,7 +1526,7 @@ def verify_scanner():
     # High-occupancy (~92% packed 6 MHz TV OFDM with +-2 dB fading + AGC jump):
     # 3rd-percentile slice normalization keeps guard bands quiet (zero false notch hits)
     # while a genuine burst inside a guard band still triggers cleanly.
-    tv_centers = scanner.plan_centers(472_000_000, 484_000_000, fs, nfft_e, pb_e, profile="raw12")
+    tv_centers = tuning.plan_centers(472_000_000, 484_000_000, fs, nfft_e, pb_e, profile="raw12")
     tv_caps = []
     for lo in tv_centers:
         pwr = rng.gamma(16.0, 1.0 / 16.0, size=(k_slices, nfft_e)) * 1e-8
@@ -1512,8 +1540,8 @@ def verify_scanner():
         m_gb_burst = np.abs(rf - 476_143_000.0) <= 5_000.0
         pwr[60:78, m_gb_burst] += 18.0 * 1e-8
         pwr[40:90, :] *= 0.1  # -10 dB AGC jump
-        tv_caps.append(scanner.compute_entropy_capture(lo, pwr, fs, pb_e, 0.011))
-    tv_dets, _ = scanner.analyze_entropy_captures(tv_caps, 472_000_000, 484_000_000, fs, nfft_e, pb_e)
+        tv_caps.append(entropy.compute_entropy_capture(lo, pwr, fs, pb_e, 0.011))
+    tv_dets, _ = entropy.analyze_entropy_captures(tv_caps, 472_000_000, 484_000_000, fs, nfft_e, pb_e)
     assert len(tv_dets) == 1 and abs(tv_dets[0].freq_hz - 476_143_000.0) < 5_000.0 and tv_dets[0].peak_snr_db > 8.0, tv_dets
     # Direct negative-SNR guard-band notch gate in Step 1:
     notch_caps = []
@@ -1524,18 +1552,18 @@ def verify_scanner():
         m_notch = np.abs(rf - 482_143_000.0) <= 3_000.0
         z_mod[m_notch] = 14.0
         notch_caps.append(
-            scanner.EntropyCapture(
+            models.EntropyCapture(
                 lo_hz=cap.lo_hz, slices=cap.slices, dt_slice=cap.dt_slice,
                 h_t=cap.h_t, z_t=z_mod, chan_z_t=z_mod, mean_psd=cap.mean_psd,
                 mean_snr=pk_mod, peak_snr=pk_mod, duty=np.zeros_like(cap.duty),
             )
         )
-    n_dets, n_rej = scanner.analyze_entropy_captures(notch_caps, 472_000_000, 484_000_000, fs, nfft_e, pb_e)
+    n_dets, n_rej = entropy.analyze_entropy_captures(notch_caps, 472_000_000, 484_000_000, fs, nfft_e, pb_e)
     assert not n_dets and any(r.reason == "guard_band_notch" for r in n_rej), (n_dets, n_rej)
 
     # Post-scan entropy artifact filter & wideband coalescing:
     def mk_ed(f_mhz, bw_khz, z=25.0, pk=11.0, hits=2, kind="narrow_mod"):
-        return scanner.EntropyDetection(
+        return models.EntropyDetection(
             freq_hz=f_mhz * 1e6, peak_hz=f_mhz * 1e6, bw_hz=bw_khz * 1e3,
             z_t=z, z_t_max=z, h_t=0.95, chan_z_t=z * 0.6,
             mean_snr_db=pk - 4.0, peak_snr_db=pk, duty_pct=15.0,
@@ -1581,7 +1609,7 @@ def verify_scanner():
         # Real ADS-B -> survive
         mk_ed(1090.009, 12.6, z=17.0, hits=1, kind="burst_1lo"),
     ]
-    art_kept, art_rej = scanner.filter_entropy_artifacts(art_in)
+    art_kept, art_rej = artifacts.filter_entropy_artifacts(art_in)
     art_reasons = {r.reason for r in art_rej}
     assert {"receiver_clock", "ssc_comb", "clock_harmonic"} <= art_reasons, art_reasons
     kept_mhz = [round(d.freq_hz / 1e6, 3) for d in art_kept]
@@ -1602,7 +1630,7 @@ def verify_scanner():
     # LTE B8 45 kHz CRS (947-949 MHz), and DME (1055/1140 MHz) survive.
     ent_extra_in = [
         *(
-            scanner.EntropyDetection(
+            models.EntropyDetection(
                 f * 1e6, f * 1e6, bw * 1e3, z, z, 0.95, z, pk - 4.0, pk, 100.0, -70.0, 2, 2, "wide_mod"
             )
             for f, bw, z, pk in (
@@ -1626,7 +1654,7 @@ def verify_scanner():
         mk_ed(1055.004, 446.0, z=31.0, pk=26.4, kind="wide_mod"),
         mk_ed(1139.921, 5.4, z=6.9, pk=5.5),
     ]
-    ex_kept, ex_rej = scanner.filter_entropy_artifacts(ent_extra_in)
+    ex_kept, ex_rej = artifacts.filter_entropy_artifacts(ent_extra_in)
     ex_reasons = {r.reason for r in ex_rej}
     assert {"receiver_clock", "periodic_comb"} <= ex_reasons, ex_reasons
     assert any(abs(d.freq_hz - 888.326e6) < 5e3 for d in ex_kept), ex_kept
@@ -1639,7 +1667,7 @@ def verify_scanner():
 
     # Real-time streaming window: emits settled slices mid-scan before the final LO step,
     # holds boundary-straddling wideband signals without splitting, and diffs post-scan retractions.
-    live_centers = scanner.plan_centers(120_000_000, 140_000_000, fs, nfft, pb, profile="raw12")
+    live_centers = tuning.plan_centers(120_000_000, 140_000_000, fs, nfft, pb, profile="raw12")
     assert len(live_centers) >= 6, live_centers
     off_l = np.fft.fftshift(np.fft.fftfreq(nfft, 1.0 / fs))
     live_caps = []
@@ -1653,11 +1681,11 @@ def verify_scanner():
         ):
             m = np.abs((lo + off_l) - f_sig) <= 0.5 * bw_sig
             psd[m] += amp
-        live_caps.append(scanner.Capture(lo_hz=lo, psd=psd, t_cv=cv))
+        live_caps.append(models.Capture(lo_hz=lo, psd=psd, t_cv=cv))
 
     seen_steps = []
     starts = []
-    orig_cap = scanner._capture_centers
+    orig_cap = sweep._capture_centers
     try:
         step_log = [0]
 
@@ -1670,14 +1698,14 @@ def verify_scanner():
             step_log[0] = len(live_caps)
             return list(live_caps), []
 
-        scanner._capture_centers = fake_capture
-        live_res = scanner.scan_band(
+        sweep._capture_centers = fake_capture
+        live_res = sweep.scan_band(
             "unused", 120_000_000, 140_000_000, profile="raw12", nfft=nfft, probe_subharmonics=False,
             on_start=starts.append,
             on_signal=lambda s: seen_steps.append((step_log[0], s)),
         )
     finally:
-        scanner._capture_centers = orig_cap
+        sweep._capture_centers = orig_cap
 
     assert len(starts) == 1 and starts[0]["lo_steps"] == len(live_centers), starts
     assert len(seen_steps) == 3, seen_steps
@@ -1685,10 +1713,10 @@ def verify_scanner():
     assert abs(seen_steps[0][1]["freq_hz"] - 121_500_000.0) < 5e3, seen_steps
     assert abs(seen_steps[1][1]["freq_hz"] - 129_500_000.0) < 20e3 and seen_steps[1][1]["bw_hz"] > 2_500_000.0, seen_steps
     assert abs(seen_steps[2][1]["freq_hz"] - 138_500_000.0) < 5e3, seen_steps
-    assert scanner._diff_signals([s for _, s in seen_steps], live_res["signals"]) == ([], [])
+    assert cli._diff_signals([s for _, s in seen_steps], live_res["signals"]) == ([], [])
 
     # Entropy mode streaming emits early signal before final LO step without duplicating.
-    ent_live_ctrs = scanner.plan_centers(120_000_000, 140_000_000, fs, nfft_e, pb_e, profile="raw12")
+    ent_live_ctrs = tuning.plan_centers(120_000_000, 140_000_000, fs, nfft_e, pb_e, profile="raw12")
     off_el = np.fft.fftshift(np.fft.fftfreq(nfft_e, 1.0 / fs))
     rng_el = np.random.default_rng(7)
     ent_live_caps = []
@@ -1698,11 +1726,11 @@ def verify_scanner():
             m = np.abs((lo + off_el) - f_sig) <= 10_000.0
             if np.any(m):
                 pwr[10:35, m] += 2e-6
-        ent_live_caps.append(scanner.compute_entropy_capture(lo, pwr, fs, pb_e, 0.011))
+        ent_live_caps.append(entropy.compute_entropy_capture(lo, pwr, fs, pb_e, 0.011))
 
     ent_seen = []
-    orig_ent_cap = scanner._capture_entropy_centers
-    orig_sess = scanner._ReceiverSession
+    orig_ent_cap = entropy._capture_entropy_centers
+    orig_sess = entropy.ReceiverSession
     try:
         class DummySession:
             def __init__(self, *a, **kw):
@@ -1720,18 +1748,18 @@ def verify_scanner():
             ent_step[0] = len(ent_live_caps)
             return list(ent_live_caps), []
 
-        scanner._capture_entropy_centers = fake_ent_cap
-        scanner._ReceiverSession = DummySession
-        ent_res = scanner.scan_entropy_band(
+        entropy._capture_entropy_centers = fake_ent_cap
+        entropy.ReceiverSession = DummySession
+        ent_res = entropy.scan_entropy_band(
             "unused", 120_000_000, 140_000_000, profile="raw12", nfft=nfft_e,
             on_signal=lambda s: ent_seen.append((ent_step[0], s)),
         )
     finally:
-        scanner._capture_entropy_centers = orig_ent_cap
-        scanner._ReceiverSession = orig_sess
+        entropy._capture_entropy_centers = orig_ent_cap
+        entropy.ReceiverSession = orig_sess
 
     assert len(ent_seen) == 2 and ent_seen[0][0] < len(ent_live_ctrs) - 1, ent_seen
-    assert scanner._diff_signals([s for _, s in ent_seen], ent_res["signals"]) == ([], [])
+    assert cli._diff_signals([s for _, s in ent_seen], ent_res["signals"]) == ([], [])
 
     # Post-scan diff tracks added & retracted signals 1-to-1 while preserving close narrowband neighbors.
     emitted_d = [
@@ -1744,18 +1772,18 @@ def verify_scanner():
         {"freq_hz": 453_412_500.0, "bw_hz": 6_000.0},
         {"freq_hz": 473_143_000.0, "bw_hz": 5_600_000.0},
     ]
-    added_d, retr_d = scanner._diff_signals(emitted_d, final_d)
+    added_d, retr_d = cli._diff_signals(emitted_d, final_d)
     assert [s["freq_hz"] for s in added_d] == [473_143_000.0], added_d
     assert [s["freq_hz"] for s in retr_d] == [160_400_000.0], retr_d
-    note = scanner._rejection_note(
+    note = cli._rejection_note(
         retr_d[0],
         [{"freq_hz": 160_400_000.0, "bw_hz": 120_000.0, "reason": "rf_harmonic", "detail": "2x of 80.200 MHz"}],
     )
     assert note == "rf_harmonic: 2x of 80.200 MHz", note
-    assert scanner._rejection_note(retr_d[0], []) == "below final threshold"
+    assert cli._rejection_note(retr_d[0], []) == "below final threshold"
     # Spike-under-wideband preservation: strong clock & narrow transient spikes on top of a 5.6 MHz channel
     # must not swallow the underlying TV/LTE channel.
-    wb_ctrs = scanner.plan_centers(475_000_000, 484_000_000, fs, nfft, pb)
+    wb_ctrs = tuning.plan_centers(475_000_000, 484_000_000, fs, nfft, pb)
     wb_caps = []
     for lo in wb_ctrs:
         f_bins = lo + offsets
@@ -1771,13 +1799,13 @@ def verify_scanner():
         if abs(f_bins[k_spk] - 478_930_000.0) <= df:
             psd[max(0, k_spk - 2) : min(nfft, k_spk + 3)] += 1e-8 * (10.0 ** 3.6) * np.array([0.2, 0.5, 1.0, 0.5, 0.2])[: min(nfft, k_spk + 3) - max(0, k_spk - 2)]
             cv[k_spk] = 0.75
-        wb_caps.append(scanner.Capture(lo_hz=lo, psd=psd, t_cv=cv))
-    wb_dets, wb_rej = scanner.analyze_captures(wb_caps, 475_000_000, 484_000_000, fs, nfft, pb)
+        wb_caps.append(models.Capture(lo_hz=lo, psd=psd, t_cv=cv))
+    wb_dets, wb_rej = sweep.analyze_captures(wb_caps, 475_000_000, 484_000_000, fs, nfft, pb)
     assert any(abs(d.freq_hz - 479_143_000.0) < 250_000.0 and d.bw_hz >= 5_000_000.0 for d in wb_dets), wb_dets
     assert any(r.reason == "clock_spur" and abs(r.freq_hz - 480_000_000.0) < 2_000.0 for r in wb_rej), wb_rej
 
     # Non-1 MHz 0.25 MHz sub-grid AM/VOR carrier rescue vs integer-MHz clock, pure .25 MHz CW, and ultra-sharp CW.
-    vor_ctrs = scanner.plan_centers(113_000_000, 117_000_000, fs, nfft, pb)
+    vor_ctrs = tuning.plan_centers(113_000_000, 117_000_000, fs, nfft, pb)
     vor_caps = []
     for lo in vor_ctrs:
         f_bins = lo + offsets
@@ -1802,10 +1830,10 @@ def verify_scanner():
         add_tone(114_000_000.0, 16.0, 0.48, sb_snr_db=5.0)  # 1 MHz integer clock (cv=0.48 <= 0.55) -> reject
         add_tone(114_250_000.0, 16.0, 0.12)                 # pure .25 MHz clock -> reject
         add_tone(115_187_500.0, 16.0, 0.58)                 # off-grid conc3=1.00 razor CW -> reject unless keep_cw
-        vor_caps.append(scanner.Capture(lo_hz=lo, psd=psd, t_cv=cv))
-    vor_dets, _ = scanner.analyze_captures(vor_caps, 113_000_000, 117_000_000, fs, nfft, pb)
+        vor_caps.append(models.Capture(lo_hz=lo, psd=psd, t_cv=cv))
+    vor_dets, _ = sweep.analyze_captures(vor_caps, 113_000_000, 117_000_000, fs, nfft, pb)
     assert [round(d.freq_hz / 1e6, 3) for d in vor_dets] == [114.75], vor_dets
-    vor_dets_cw, _ = scanner.analyze_captures(vor_caps, 113_000_000, 117_000_000, fs, nfft, pb, keep_cw=True)
+    vor_dets_cw, _ = sweep.analyze_captures(vor_caps, 113_000_000, 117_000_000, fs, nfft, pb, keep_cw=True)
     assert len(vor_dets_cw) == 2 and abs(vor_dets_cw[0].freq_hz - 114_750_000.0) <= df and abs(vor_dets_cw[1].freq_hz - 115_187_500.0) <= df, vor_dets_cw
 
     # In-band periodic tone comb (4.042 kHz) is rejected while DME (33.3 kHz ripple) and 12.5 kHz T61 survive.
@@ -1813,18 +1841,18 @@ def verify_scanner():
     s_comb = np.full(len(f_tc), 8.0)
     for k in range(int(f_tc[-1] / 4_042.2) + 1):
         s_comb += 9.0 * np.exp(-0.5 * ((f_tc - k * 4_042.2) / (0.65 * df)) ** 2)
-    assert scanner._detect_tone_comb(s_comb, df) is not None
+    assert artifacts._detect_tone_comb(s_comb, df) is not None
     s_dme = 15.0 + 5.0 * np.cos(2.0 * np.pi * np.arange(200) * df / 33_333.0)
-    assert scanner._detect_tone_comb(s_dme, df) is None
+    assert artifacts._detect_tone_comb(s_dme, df) is None
     f_t61 = np.arange(90) * df
     s_t61 = np.full(len(f_t61), 8.0)
     for k in range(6):
         s_t61 += 12.0 * np.exp(-0.5 * ((f_t61 - k * 12_500.0) / (1.2 * df)) ** 2)
-    assert scanner._detect_tone_comb(s_t61, df) is None
+    assert artifacts._detect_tone_comb(s_t61, df) is None
 
     # Cross-band artifact filtering: crystal harmonics, SSC comb, wide-span periodic comb, broadband odd LO aliases.
     def mk_det(f_hz, bw_hz, snr_db=15.0, kind="narrow"):
-        return scanner.Detection(f_hz, f_hz, bw_hz, snr_db, snr_db - 2.0, -65.0, 0.9, 0.3, kind)
+        return models.Detection(f_hz, f_hz, bw_hz, snr_db, snr_db - 2.0, -65.0, 0.9, 0.3, kind)
 
     scan_art_in = [
         # 32 MHz (-5 ppm) and 12 MHz (+0 ppm) and 25 MHz (+12 ppm) crystal harmonic series
@@ -1854,8 +1882,8 @@ def verify_scanner():
         mk_det(168_000_000.0, 1_400_000.0, 22.0, "wideband"),
         mk_det(155_770_000.0, 516_000.0, 23.7, "fm/mid"),
     ]
-    art_plans = [(scanner.plan_centers(152_000_000, 172_000_000, fs, nfft, pb), pb)]
-    sa_kept, sa_rej = scanner.filter_scan_artifacts(scan_art_in, lo_plans=art_plans)
+    art_plans = [(tuning.plan_centers(152_000_000, 172_000_000, fs, nfft, pb), pb)]
+    sa_kept, sa_rej = artifacts.filter_scan_artifacts(scan_art_in, lo_plans=art_plans)
     sa_reasons = {r.reason for r in sa_rej}
     assert {"clock_harmonic", "periodic_comb", "ssc_comb", "lo_harmonic_3x"} <= sa_reasons, sa_reasons
     sa_kept_f = sorted(round(d.freq_hz / 1e6, 3) for d in sa_kept)
@@ -2021,42 +2049,42 @@ def verify_demodulator():
         (483_000_000, 24_000_000, 3_000_000, False),
         (1_176_000_000, 24_000_000, 3_000_000, True),
     ):
-        assert analyzer._integer_n_grid_hz(hz_lo) == int_step, hz_lo
-        assert analyzer._lo_candidate_grid_hz(hz_lo) == cand_step, hz_lo
-        assert analyzer._is_integer_n_lo(hz_lo) is is_int, hz_lo
-    cands_twr = analyzer._probe_lo_candidates(118_100_000, 119_250_000, "raw12", 12_000_000.0, mode="am")
+        assert tuning._integer_n_grid_hz(hz_lo) == int_step, hz_lo
+        assert tuning._lo_candidate_grid_hz(hz_lo) == cand_step, hz_lo
+        assert tuning._is_integer_n_lo(hz_lo) is is_int, hz_lo
+    cands_twr = tuning._probe_lo_candidates(118_100_000, 119_250_000, "raw12", 12_000_000.0, mode="am")
     assert cands_twr[0] == 119_250_000 and len(cands_twr) == 6, cands_twr
-    assert all(not analyzer._sel8_harmonic_collision(c) and analyzer._bqr1_zone(c) == 1 for c in cands_twr[1:]), cands_twr
+    assert all(not tuning._sel8_harmonic_collision(c) and tuning._bqr1_zone(c) == 1 for c in cands_twr[1:]), cands_twr
     assert 117_000_000 in cands_twr and 122_250_000 in cands_twr, cands_twr
-    cands_60 = analyzer._probe_lo_candidates(60_000_000, 60_000_000, "raw12", 12_000_000.0, mode="am")
-    assert all(not analyzer._sel8_harmonic_collision(c) and analyzer._bqr1_zone(c) == 0 for c in cands_60[1:]), cands_60
+    cands_60 = tuning._probe_lo_candidates(60_000_000, 60_000_000, "raw12", 12_000_000.0, mode="am")
+    assert all(not tuning._sel8_harmonic_collision(c) and tuning._bqr1_zone(c) == 0 for c in cands_60[1:]), cands_60
     fm = 80_200_000
-    fm_cands = analyzer._probe_lo_candidates(fm, 79_875_000, "fir4", 6_000_000, mode="wfm")
+    fm_cands = tuning._probe_lo_candidates(fm, 79_875_000, "fir4", 6_000_000, mode="wfm")
     assert {81_000_000, 81_750_000} <= set(fm_cands)
     for side in (-1, 1):
-        offsets = [side * (lo - fm) for lo in fm_cands[1:] if analyzer._is_integer_n_lo(lo)]
+        offsets = [side * (lo - fm) for lo in fm_cands[1:] if tuning._is_integer_n_lo(lo)]
         assert any(350_000 <= d <= 1_000_000 for d in offsets), fm_cands
         assert any(0.28 * 6_000_000 <= d <= 0.42 * 6_000_000 for d in offsets), fm_cands
     for edge in (84_000_000, 150_000_000, 313_000_000, 356_000_000):
         for initial in (edge - 1, edge):
-            candidates = analyzer._probe_lo_candidates(edge, initial, "raw14", 14_800_000)
+            candidates = tuning._probe_lo_candidates(edge, initial, "raw14", 14_800_000)
             assert candidates[0] == initial and len(set(candidates)) == len(candidates) > 1
             assert all((lo < edge) == (initial < edge) for lo in candidates)
     # IF-rolloff compensation: flat noise attenuated by measured IF_RESPONSE at 4.9 MHz must score same as at 1.1 MHz.
     n_sc = 32_768
     z_flat = (0.02 * (rng_am.standard_normal(n_sc) + 1j * rng_am.standard_normal(n_sc))).astype(np.complex64)
-    g_edge = 10.0 ** (analyzer._if_gain_db(8, 4_900_000.0) / 20.0)
-    g_mid = 10.0 ** (analyzer._if_gain_db(8, 1_100_000.0) / 20.0)
-    sc_mid, _ = analyzer._score_lo_capture(z_flat * g_mid, 12_000_000.0, 117_000_000, 118_100_000, 8, mode="am")
-    sc_edge, _ = analyzer._score_lo_capture(z_flat * g_edge, 12_000_000.0, 113_200_000, 118_100_000, 8, mode="am")
+    g_edge = 10.0 ** (tuning.if_gain_db("raw12", 4_900_000.0) / 20.0)
+    g_mid = 10.0 ** (tuning.if_gain_db("raw12", 1_100_000.0) / 20.0)
+    sc_mid, _ = tuning._score_lo_capture(z_flat * g_mid, 12_000_000.0, 117_000_000, 118_100_000, "raw12", mode="am")
+    sc_edge, _ = tuning._score_lo_capture(z_flat * g_edge, 12_000_000.0, 113_200_000, 118_100_000, "raw12", mode="am")
     assert abs(sc_mid - sc_edge) < 1.5, (sc_mid, sc_edge)
     # Real carrier inside +-1.8 kHz must not inflate the score, while +-3 kHz / +-8 kHz spurs must.
     t_sc = np.arange(n_sc, dtype=np.float64) / 12_000_000.0
     z_car = (z_flat + 0.30 * np.exp(2j * np.pi * 1_100_000.0 * t_sc)).astype(np.complex64)
     z_jam = (z_flat + 0.15 * np.exp(2j * np.pi * 1_103_000.0 * t_sc) + 0.15 * np.exp(2j * np.pi * 1_108_000.0 * t_sc)).astype(np.complex64)
-    sc_base, _ = analyzer._score_lo_capture(z_flat, 12_000_000.0, 117_000_000, 118_100_000, 8, mode="am")
-    sc_car, _ = analyzer._score_lo_capture(z_car, 12_000_000.0, 117_000_000, 118_100_000, 8, mode="am")
-    sc_jam, _ = analyzer._score_lo_capture(z_jam, 12_000_000.0, 117_000_000, 118_100_000, 8, mode="am")
+    sc_base, _ = tuning._score_lo_capture(z_flat, 12_000_000.0, 117_000_000, 118_100_000, "raw12", mode="am")
+    sc_car, _ = tuning._score_lo_capture(z_car, 12_000_000.0, 117_000_000, 118_100_000, "raw12", mode="am")
+    sc_jam, _ = tuning._score_lo_capture(z_jam, 12_000_000.0, 117_000_000, 118_100_000, "raw12", mode="am")
     assert abs(sc_car - sc_base) < 1.5 and sc_jam > sc_base + 12.0, (sc_base, sc_car, sc_jam)
 
     # 4. USB vs LSB sideband selectivity (+1.2 kHz vs -1.2 kHz).
@@ -2077,13 +2105,16 @@ def verify_demodulator():
         opts_d, direct, factor, _, _ = analyzer._resolve_measure_plan(dict(op="stream", profile="full2p4", hz=hz_shift))
         assert direct.profile == "full2p4" and factor == 1 and direct.lpf == 2 and opts_d["lpf"] == 2
     opts_sub, plan_sub, fac_sub, _, _ = analyzer._resolve_measure_plan(dict(op="stream", profile="raw12", subspan=3_000_000, hz=89_100_000))
-    assert plan_sub.profile == "raw14" and fac_sub == 5 and plan_sub.lpf == 2 and opts_sub["lpf"] == 2
+    assert plan_sub.profile == "raw14" and fac_sub == iq.Fraction(15, 74) and plan_sub.lpf == 2 and opts_sub["lpf"] == 2
     _, shifted, factor, _, _ = analyzer._resolve_measure_plan(dict(op="stream", subspan=1_000_000, hz=89_100_000))
-    assert shifted.profile == "raw14" and factor == 10
+    assert shifted.profile == "raw14" and factor == iq.Fraction(5, 74)
     for rate, (name, factor) in wire.RATES.items():
-        if name == "full2p4" and factor > 1:
-            opts, plan, fac, _, _ = analyzer._resolve_measure_plan(dict(op="stream", subspan=rate, hz=89_100_000))
-            assert (plan.profile, fac, plan.lpf, opts["lpf"]) == (name, factor, 1, 1)
+        if factor == 1:
+            continue
+        opts, plan, fac, _, _ = analyzer._resolve_measure_plan(dict(op="stream", subspan=rate, hz=89_100_000))
+        assert iq.PROFILES[plan.profile].rate * fac == rate
+        if name == "full2p4":
+            assert (plan.profile, fac, plan.lpf, opts["lpf"]) == (name, iq.Fraction(1, factor), 1, 1)
     opts_fir, plan_fir, _, _, _ = analyzer._resolve_measure_plan(dict(op="stream", profile="fir4", hz=81_200_000))
     assert plan_fir.profile == "fir4" and plan_fir.lpf == 4 and opts_fir["lpf"] == 4
     opts_ov, plan_ov, _, _, _ = analyzer._resolve_measure_plan(dict(op="stream", profile="raw12", subspan=1_200_000, hz=81_200_000, lpf=5))
@@ -2093,13 +2124,16 @@ def verify_demodulator():
     _, plan_sw, _, _, _ = analyzer._resolve_measure_plan(dict(op="sweep", profile="raw12", start_hz=76_000_000, stop_hz=108_000_000, step_hz=4_000_000, banks=32, fft=4096))
     assert plan_sw.profile == "raw14" and plan_sw.banks >= 27
     # Full-band auto split never schedules any raw12 LO inside any stock sel=8 clock-shift zone.
-    full_segs = scanner.split_profile_ranges(wire.FREQ_MIN, wire.FREQ_MAX, "auto")
+    with np.testing.assert_raises_regex(ValueError, "too small for nfft"):
+        sweep.scan_band("unused", 88_000_000, 94_000_000, dwell_s=0.00001, nfft=16384)
+
+    full_segs = tuning.split_profile_ranges(wire.FREQ_MIN, wire.FREQ_MAX, "auto")
     assert len(full_segs) > 20
     for seg_lo, seg_hi, seg_prof in full_segs:
         p_seg = iq.PROFILES[seg_prof]
-        cs = scanner.plan_centers(seg_lo, seg_hi, float(p_seg.rate), 8192, scanner.PROFILE_PASSBAND_HZ[seg_prof], profile=seg_prof)
+        cs = tuning.plan_centers(seg_lo, seg_hi, float(p_seg.rate), 8192, iq.PROFILES[seg_prof].scan_half_hz, profile=seg_prof)
         if seg_prof == "raw12":
-            assert all(not scanner.in_sel8_shift(lo) for lo in cs), (seg_lo, seg_hi, cs)
+            assert all(not tuning.in_sel8_shift(lo) for lo in cs), (seg_lo, seg_hi, cs)
     print("audio demodulator (WFM/NFM/AM/USB/LSB, squelch, fractional resample) passed")
 
 
@@ -2276,16 +2310,16 @@ def transmit_qam(exe, work, multiplex):
 def assemble(work, prefix):
     source = ROOT / "overlay"
     obj, elf, blob = (work / name for name in ("iq.o", "iq.elf", "iq.bin"))
-    (work / "profiles.inc").write_text(iq.assembler_profiles())
+    (work / "profiles.inc").write_text(fw.assembler_profiles())
     subprocess.run([prefix + "as", "-I", work, "-mcpu=arc700", "-o", obj, source / "isdbt_iq.S"], check=True)
     subprocess.run([prefix + "ld", "-T", source / "isdbt_iq.ld", "-o", elf, obj], check=True)
     subprocess.run([prefix + "objcopy", "-O", "binary", elf, blob], check=True)
     overlay, symbols = assemble_overlay(
         (source / "isdbt_iq.S").read_text(),
         (source / "isdbt_iq.ld").read_text(),
-        iq.assembler_profiles(),
+        fw.assembler_profiles(),
     )
-    assert blob.read_bytes() == overlay == iq.overlay_bytes()
+    assert blob.read_bytes() == overlay == fw.overlay_bytes()
     rows = subprocess.check_output([prefix + "nm", "-n", elf], text=True).splitlines()
     gnu_symbols = {name: int(addr, 16) for addr, _, name in (r.split() for r in rows)}
     assert all(gnu_symbols[name] == addr for name, addr in symbols.items())
@@ -2297,12 +2331,12 @@ def disassemble(fd, image, symbols):
 
     def instructions(pc, size):
         listing = subprocess.check_output(["unidasm", str(path), "-arch", "arcompact",
-            "-basepc", hex(pc), "-skip", str(pc - iq.BASE), "-count", str(size), "-norawbytes"],
+            "-basepc", hex(pc), "-skip", str(pc - fw.BASE), "-count", str(size), "-norawbytes"],
             text=True, pass_fds=(fd,))
         return {int(a, 16): s for a, s in re.findall(r"(?m)^([0-9a-fA-F]+): (.+)$", listing)}
 
-    tail = instructions(iq.TAIL, len(image) - 12 - (iq.TAIL - iq.BASE))
-    for literal in iq.UHF_LNA_LITERALS:
+    tail = instructions(fw.TAIL, len(image) - 12 - (fw.TAIL - fw.BASE))
+    for literal in fw.UHF_LNA_LITERALS:
         pc = literal - 2
         assert instructions(pc, 6)[pc].endswith(f"0x{356_000_000:08x}")
     assert instructions(0x426aa,8)[0x426aa] == "MOV r5, 0x00042c04"
@@ -2312,7 +2346,7 @@ def disassemble(fd, image, symbols):
              ("JL", "diag_gate"), ("B.", "fixed_ts_size"), ("B.", "demod_guard"),
              ("BEQ.", "select_503"), ("B.", "demod_tick"),
              ("B.", "select_vco_table"), ("B.", "trim_vco_table"), ("B.", "guard_gain_write"))
-    for (pc, size), (name, target) in zip(iq.HOOKS, hooks, strict=True):
+    for (pc, size), (name, target) in zip(fw.HOOKS, hooks, strict=True):
         op = instructions(pc, size)[pc]
         assert op.startswith(name) and int(op.split("0x")[-1], 16) == symbols[target], (hex(pc), op)
     for start, end in LOOPS:
@@ -2367,7 +2401,7 @@ class Rio:
                 raise illegal("write to excluded address range")
             if self.capture_writes is not None and (0x800000 <= a <= 0x90001c or 0xe50000 <= a < 0xf80000):
                 self.capture_writes.append(a)
-            if length and a < iq.LOAN_BACKUP and a + length > iq.BASE:
+            if length and a < fw.LOAN_BACKUP and a + length > fw.BASE:
                 raise illegal(f"write to RIO application at {a:#x}")
             if a == DMA + 0x44 and length == 4:
                 self.word(DMA + 0x3c, self.word(DMA + 0x3c) & ~int.from_bytes(bytes(value), "little"))
@@ -2395,7 +2429,7 @@ class Rio:
         self.thread = self.machine.newThread()
         self.interrupt = self.machine.newThread()
         data = self.array(image[12:])
-        self.memory.setVarInternal(self.space, self.array(probe.pack(iq.BASE)), len(data), data)
+        self.memory.setVarInternal(self.space, self.array(probe.pack(fw.BASE)), len(data), data)
 
     def write(self, addr, data):
         self.memory.setVar(self.space.getAddress(addr), len(data), False, self.array(data))
@@ -2524,8 +2558,8 @@ class Rio:
                     assert pointer == 258
                     self.reg("r0", 0x220000)
                 elif service == 0xfdac:
-                    assert self.reg("r1") == iq.LABEL and self.reg("r2") == 250
-                    self.write(pointer, self.read(iq.LABEL, 250).split(b"\0")[0].ljust(250, b"\0"))
+                    assert self.reg("r1") == fw.LABEL and self.reg("r2") == 250
+                    self.write(pointer, self.read(fw.LABEL, 250).split(b"\0")[0].ljust(250, b"\0"))
                 elif service == 0x444:
                     self.reg("r0", len(self.read(pointer, 250).split(b"\0")[0]))
             self.jump(self.reg("blink"))
@@ -2546,7 +2580,7 @@ def firmware(language, image, syms):
     m.enter(0x40262)
     m.until(0x445f0)
     assert m.word(state) == 0 and all(m.word(desc + i * 32 + 28) == 0 for i in range(3))
-    assert m.request(503) == iq.VERSION
+    assert m.request(503) == fw.VERSION
     assert m.word(policy) == 0
     assert m.word(state + syms["saved_pll2"]) == 0
     assert all(m.word(state + syms[mask]) == 0 for mask in ("gain_mask", "rf40_mask", "rf04_mask"))
@@ -3137,7 +3171,7 @@ def firmware(language, image, syms):
         m.hooks = {syms["next_bank"]:advance,syms["packed"]:after_pack,0x46068:apply,
                    syms["flush_or_drop_tx"]:check_restored,
                    syms["wait_tx"]:drain_tx, syms["settle_tx"]:settle_tx,
-                   syms["wait_raw19_slot"]:wait_for_slot}
+                   syms["wait_dual_slot"]:wait_for_slot}
         m.word(0xf6b2a4,13)
         m.word(0x8400e0,11)
         m.hooks[0x3a4] = frontend_return
@@ -3210,7 +3244,7 @@ def firmware(language, image, syms):
         elif p.selector!=8 and code not in (3,7) and fault != "nonuniform":
             raise AssertionError("missing profile switch")
         assert m.word(state)==(7 if code==7 else 0)
-        assert m.request(503)==iq.VERSION
+        assert m.request(503)==fw.VERSION
         for ptr,(addr,body) in pending.items():
             assert m.read(addr,len(body))==body
             m.callback(tx_done,ptr)
@@ -3345,7 +3379,7 @@ def verify_reload(language, sources, image, symbols):
     for source in sources:
         device = Rio(language,source,symbols)
         label = device.request(503)
-        assert label == source[12+iq.LABEL-iq.BASE:][:len(iq.STOCK)].split(b"\0")[0]
+        assert label == source[12+fw.LABEL-fw.BASE:][:len(fw.STOCK)].split(b"\0")[0]
         def request(kind, body=b""):
             return device.request(kind,body)
         def boot(kind):
@@ -3361,8 +3395,8 @@ def verify_reload(language, sources, image, symbols):
             device.enter(0x40262)
             device.until(0x445f0)
         probe.reload_firmware(request,boot,image)
-        assert device.request(503)==iq.VERSION
-        print("warm reload:",label.decode(),"->",iq.VERSION.decode(),flush=True)
+        assert device.request(503)==fw.VERSION
+        print("warm reload:",label.decode(),"->",fw.VERSION.decode(),flush=True)
 
 
 def main():
@@ -3390,8 +3424,8 @@ def main():
     from pyghidra.launcher import HeadlessPyGhidraLauncher
 
     original = args.stock.read_bytes()
-    image = iq.build(original)
-    assert reduce(xor, image) == 0 and struct.unpack_from("<II", image, 4) == (len(image) - 12, iq.BASE)
+    image = fw.build(original)
+    assert reduce(xor, image) == 0 and struct.unpack_from("<II", image, 4) == (len(image) - 12, fw.BASE)
     with TemporaryDirectory(dir=args.work or Path.cwd()) as work:
         syms = assemble(Path(work), args.tool_prefix)
         with os.fdopen(os.memfd_create("overlay", os.MFD_CLOEXEC), "wb") as application:

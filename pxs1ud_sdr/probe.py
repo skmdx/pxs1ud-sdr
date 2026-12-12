@@ -18,19 +18,16 @@ import tempfile
 import time
 import sys
 
+from .firmware import DEFAULT_STOCK, STOCK, VERSION, build
 from .iq import (
     BAND3_START,
-    DEFAULT_STOCK,
     FREQ_MIN,
     FREQ_MAX,
     IQDecimator,
     PROFILES,
-    STOCK,
-    VERSION,
     XOR24_12BIT,
     _unpack_into,
     _wire_samples,
-    build,
     decode,
     native,
     qam_offset,

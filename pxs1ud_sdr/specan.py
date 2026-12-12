@@ -6,8 +6,8 @@ import base64
 from collections import deque
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import asdict
+from fractions import Fraction
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from itertools import cycle
 import json
 import math
 import queue
@@ -16,83 +16,13 @@ import threading
 import time
 
 import numpy as np
-from . import data_path, demod, iq, scan, wire
+from . import data_path, demod, iq, rates, rf, wire
+from .profiles import SCAN_PROFILES
+from .receiver import ReceiverSession
+from .scan import artifacts, entropy, sweep as dual_lo
+from .scan.plan import plan_segments
+from .spectrum import PeakBinGrid, Spectrum, Stitch, dbfs, if_scale
 
-
-# Measured input-tap gain relative to the central passband, interpolated in dB.
-IF_RESPONSE = {
-    8: (
-        np.r_[-5.875, np.arange(-5.5, 6, 0.5), 5.875],
-        [
-            -14.16,
-            -12.26,
-            -8.93,
-            -5.90,
-            -3.50,
-            -1.80,
-            -0.91,
-            -0.47,
-            -0.24,
-            -0.09,
-            -0.05,
-            0.25,
-            -0.18,
-            0.10,
-            0,
-            -0.08,
-            -0.23,
-            -0.47,
-            -1.21,
-            -1.92,
-            -3.56,
-            -5.85,
-            -9.21,
-            -12.50,
-            -14.68,
-        ],
-    ),
-    11: (
-        np.arange(-7, 7.5, 0.5),
-        [
-            -16.76,
-            -15.20,
-            -12.42,
-            -9.46,
-            -6.93,
-            -4.63,
-            -2.69,
-            -1.37,
-            -0.43,
-            -0.20,
-            -0.20,
-            0.01,
-            0.01,
-            0.17,
-            -0.17,
-            0.08,
-            0.08,
-            0,
-            -0.05,
-            -0.29,
-            -1.07,
-            -1.66,
-            -2.66,
-            -4.73,
-            -7.10,
-            -9.95,
-            -12.96,
-            -15.75,
-            -17.92,
-        ],
-    ),
-    12: (
-        np.arange(-8, 8.5, 0.5),
-        [-20.13, -18.63, -16.19, -13.57, -11.08, -8.48, -6.11, -4.07,
-         -2.47, -1.33, -0.72, -0.18, -0.08, 0.03, 0.01, 0.09, -0.10,
-         0.00, 0.02, 0.05, -0.09, -0.09, -0.73, -1.22, -2.53,
-         -4.12, -6.13, -8.42, -11.24, -13.82, -16.53, -19.01, -20.81],
-    ),
-}
 
 _SESSIONS_LOCK = threading.Lock()
 _SESSIONS = {}
@@ -114,65 +44,6 @@ class _DemodSession:
             return self._config, self._version
 
 
-class Spectrum:
-    def __init__(self, n, fs, profile, correct):
-        self.n = n
-        self.freq = np.fft.fftshift(np.fft.fftfreq(n, 1 / fs))
-        self.window = np.hanning(n)
-        self.scale = 1 / (fs * np.sum(self.window**2))
-        if correct:
-            f, db = IF_RESPONSE[iq.PROFILES[profile].selector]
-            self.scale = self.scale * 10 ** (-np.interp(self.freq / 1e6, f, db) / 10)
-
-    def power(self, z):
-        blocks = z[: len(z) // self.n * self.n].reshape(-1, self.n)
-        fft = np.fft.fft((blocks - blocks.mean(axis=1, keepdims=True)) * self.window)
-        return np.fft.fftshift(np.mean(abs(fft) ** 2, axis=0)) * self.scale
-
-
-class Stitch:
-    def __init__(self, start, end, bins):
-        self.edges = np.linspace(start, end, bins + 1)
-        self.total = np.zeros(bins)
-        self.weight = np.zeros(bins)
-
-    def add(self, hz, offset, p, rate):
-        keep = abs(offset) <= rate / 3
-        freq = hz + offset[keep]
-        self.total += np.histogram(freq, self.edges, weights=p[keep])[0]
-        self.weight += np.histogram(freq, self.edges)[0]
-
-    def levels(self):
-        v = self.total / self.weight.clip(1)
-        return [round(float(y), 2) if count else None for y, count in zip(dbfs(v), self.weight)]
-
-
-class PeakBinGrid:
-    """Project fine cleaned spectra onto display pixels using max-dB so narrow signals stay crisp."""
-
-    def __init__(self, start, end, bins):
-        self.edges = np.linspace(start, end, bins + 1)
-        self.bins = bins
-        self.lo = (self.edges[0] + self.edges[1]) / 2.0
-        self.df = self.edges[1] - self.edges[0]
-        self.values = np.full(bins, -np.inf, dtype=np.float64)
-
-    def add_db(self, freqs, db_vals):
-        valid = np.isfinite(db_vals) & (freqs >= self.edges[0]) & (freqs <= self.edges[-1])
-        if not np.any(valid):
-            return
-        idx = np.searchsorted(self.edges, freqs[valid], side="right") - 1
-        idx = np.clip(idx, 0, self.bins - 1)
-        np.maximum.at(self.values, idx, db_vals[valid])
-
-    def levels(self):
-        return [round(float(v), 2) if math.isfinite(v) else None for v in self.values]
-
-
-def dbfs(power):
-    return 10 * np.log10(np.maximum(power, 1e-24))
-
-
 def _clean_sweep(endpoint, options):
     pga = iq.validate_pga(options.get("pga", 0))
     lna = iq.validate_lna(options.get("lna", 0))
@@ -186,7 +57,7 @@ def _clean_sweep(endpoint, options):
     if not (wire.FREQ_MIN <= start_hz < stop_hz <= wire.FREQ_MAX):
         raise ValueError("invalid clean sweep frequency range")
     profile = options.get("profile", "auto")
-    if profile not in ("auto", *scan.PROFILE_PASSBAND_HZ):
+    if profile not in ("auto", *SCAN_PROFILES):
         profile = "auto"
     raw_nfft = options.get("fft", 8192)
     nfft = raw_nfft if raw_nfft in (4096, 8192, 16384) else 8192
@@ -196,7 +67,7 @@ def _clean_sweep(endpoint, options):
     if not 0.005 <= dwell_s <= 2.0:
         raise ValueError("invalid dwell_s")
 
-    segments = scan.split_profile_ranges(start_hz, stop_hz, profile)
+    segments = plan_segments(start_hz, stop_hz, profile, nfft)
 
     bins = min(2048, max(64, int((stop_hz - start_hz) // 1_500)))
     preview = Stitch(start_hz, stop_hz, bins)
@@ -205,107 +76,30 @@ def _clean_sweep(endpoint, options):
     seg_results = []
     all_dets = []
     all_rej = []
-    req_id = 0
-    for seg_lo, seg_hi, seg_prof in segments:
+    for segment in segments:
+        seg_lo, seg_hi, seg_prof, fs, pb, centers = segment
         p = iq.PROFILES[seg_prof]
-        fs = float(p.rate)
-        banks = max(
-            math.ceil(nfft / p.bank_samples),
-            math.ceil(dwell_s * fs / p.bank_samples),
-        )
-        pb = scan.PROFILE_PASSBAND_HZ[seg_prof]
-        centers = scan.plan_centers(seg_lo, seg_hi, fs, nfft, pb, profile=seg_prof if profile == "auto" else None)
-        offsets, win, scale = scan.if_scale(nfft, fs, seg_prof)
-        dec = iq.IQDecimator(1)
+        banks = segment.bank_count(nfft, dwell_s)
+        offsets, win, scale = if_scale(nfft, fs, seg_prof, lpf)
         caps = []
-
-        sock, reader = scan._open_receiver(endpoint)
-        try:
-            for hz in centers:
-                req_id += 1
-                for attempt in range(3):
-                    req = dict(
-                        op="sweep",
-                        id=req_id * 10 + attempt,
-                        profile=seg_prof,
-                        pga=pga,
-                        lna=lna,
-                        mixer=mixer,
-                        lpf=lpf,
-                        fast_tune=fast_tune,
-                        banks=banks,
-                        start_hz=int(hz),
-                        stop_hz=int(hz),
-                        step_hz=1_000_000,
-                    )
-                    buf = bytearray()
-                    fmt = p.wire_format
-                    unlocked = False
-                    transient = None
-                    grid = None
-                    try:
-                        sock.sendall(wire.line(req))
-                        for msg in iter(lambda: wire.record(reader), None):
-                            ev = msg["event"]
-                            if ev == "start":
-                                fmt = msg["format"]
-                                actual_fs = wire.sample_rate(msg)
-                                grid = scan.sweep_fft_grid(nfft, seg_prof, fs, actual_fs, scale)
-                                buf.clear()
-                                yield dict(msg, span_hz=actual_fs, clean=True)
-                            elif ev == "data":
-                                if grid is None:
-                                    raise ValueError("received I/Q before start")
-                                buf.extend(dec.complex_float(msg["data"], fmt))
-                            elif ev == "skip":
-                                unlocked = True
-                                yield msg
-                            elif ev == "terminal":
-                                yield msg
-                            elif ev == "end":
-                                break
-                            elif ev == "error":
-                                reason = str(msg.get("reason", msg))
-                                if "overrun" in reason and attempt < 2:
-                                    transient = reason
-                                    break
-                                raise RuntimeError(reason)
-                    except EOFError as exc:
-                        if attempt < 2:
-                            transient = str(exc)
-                        else:
-                            raise
-                    if transient is not None:
-                        reader.close()
-                        sock.close()
-                        time.sleep(0.25)
-                        sock, reader = scan._open_receiver(endpoint)
-                        continue
-                    if not unlocked and buf:
-                        assert grid is not None
-                        actual_scale, grid_bins = grid
-                        z = np.frombuffer(bytes(buf), dtype=np.complex64)
-                        if len(z) >= nfft:
-                            psd, cv = scan.welch_stats(z, nfft, win, actual_scale)
-                            psd, cv = psd[grid_bins], cv[grid_bins]
-                            caps.append(scan.Capture(lo_hz=int(hz), psd=psd, t_cv=cv))
-                            # Incremental preview while sweeping.
-                            preview.add(hz, offsets, psd, fs)
-                            yield dict(
-                                event="spectrum",
-                                lo=(preview.edges[0] + preview.edges[1]) / 2,
-                                df=preview.edges[1] - preview.edges[0],
-                                db=preview.levels(),
-                                hz=hz,
-                                provisional=True,
-                            )
-                    break
-        finally:
-            reader.close()
-            sock.close()
+        steps = dual_lo.iter_centers(endpoint, centers, seg_prof, banks, nfft, win, scale,
+                                     pga, lna, mixer, lpf, fast_tune)
+        with closing(steps):
+            for item in steps:
+                if isinstance(item, dict):
+                    if item["event"] == "start":
+                        yield dict(item, span_hz=wire.sample_rate(item), clean=True)
+                    else:
+                        yield item
+                elif item is not None:
+                    caps.append(item)
+                    preview.add(item.lo_hz, offsets, item.psd, fs)
+                    yield dict(event="spectrum", lo=(preview.edges[0] + preview.edges[1]) / 2,
+                               df=preview.edges[1] - preview.edges[0], db=preview.levels(),
+                               hz=item.lo_hz, provisional=True)
 
         if caps:
-            grid = scan.analyze_grid(
+            grid = dual_lo.analyze_grid(
                 caps,
                 seg_lo,
                 seg_hi,
@@ -321,13 +115,13 @@ def _clean_sweep(endpoint, options):
             all_rej.extend(grid.rejected)
 
     # Cross-segment true RF harmonic check across the full scanned span.
-    all_dets, cross_harm = scan.filter_rf_harmonics(all_dets)
+    all_dets, cross_harm = artifacts.filter_rf_harmonics(all_dets)
     all_rej.extend(cross_harm)
 
     final_grid = PeakBinGrid(start_hz, stop_hz, bins)
     for grid in seg_results:
         cleaned = (
-            scan.suppress_rejected_bins(grid.freqs, grid.clean_dbfs, grid.floor_dbfs, cross_harm)
+            artifacts.suppress_rejected_bins(grid.freqs, grid.clean_dbfs, grid.floor_dbfs, cross_harm)
             if cross_harm
             else grid.clean_dbfs
         )
@@ -364,9 +158,8 @@ def _entropy_sweep(endpoint, options):
     if not (wire.FREQ_MIN <= start_hz < stop_hz <= wire.FREQ_MAX):
         raise ValueError("invalid entropy scan frequency range")
     profile = options.get("profile", "auto")
-    if profile not in ("auto", *scan.PROFILE_PASSBAND_HZ):
+    if profile not in ("auto", *SCAN_PROFILES):
         profile = "auto"
-    eff_profile = "raw14" if profile == "auto" else profile
     raw_nfft = options.get("fft", 8192)
     nfft = raw_nfft if raw_nfft in (4096, 8192, 16384) else 8192
     dwell_s = float(options.get("dwell_s", 3.0))
@@ -377,28 +170,8 @@ def _entropy_sweep(endpoint, options):
         raise ValueError("invalid z_threshold (expected 2.0..50.0)")
     include_single_lo = bool(options.get("include_single_lo", True))
 
-    segments = scan.split_profile_ranges(start_hz, stop_hz, eff_profile)
-
-    planned = []
-    total_steps = 0
-    for seg_lo, seg_hi, seg_prof in segments:
-        p = iq.PROFILES[seg_prof]
-        fs = float(p.rate)
-        pb = scan.PROFILE_PASSBAND_HZ[seg_prof]
-        centers = scan.plan_centers(seg_lo, seg_hi, fs, nfft, pb)
-        planned.append((seg_lo, seg_hi, seg_prof, fs, pb, centers))
-        total_steps += len(centers)
-
-    sock = wire.connect(endpoint)
-    reader = sock.makefile("rb")
-    try:
-        greeting = wire.record(reader)
-        if greeting["event"] != "ready":
-            raise ValueError("invalid receiver greeting")
-    except BaseException:
-        reader.close()
-        sock.close()
-        raise
+    planned = plan_segments(start_hz, stop_hz, profile, nfft, entropy=True)
+    total_steps = sum(len(segment.centers) for segment in planned)
 
     bins = min(2048, max(64, int((stop_hz - start_hz) // 1_500)))
     preview = PeakBinGrid(start_hz, stop_hz, bins)
@@ -409,13 +182,13 @@ def _entropy_sweep(endpoint, options):
     all_rej = []
     used_profiles = []
     done_steps = 0
-    session = scan._ReceiverSession(endpoint, retries=40, sock=sock, reader=reader)
+    session = ReceiverSession(endpoint)
     try:
         for seg_lo, seg_hi, seg_prof, fs, pb, centers in planned:
-            offsets, win, scale = scan.if_scale(nfft, fs, seg_prof)
-            usable = (np.abs(offsets) >= scan.DC_MASK_HZ) & (np.abs(offsets) <= pb)
+            offsets, win, scale = if_scale(nfft, fs, seg_prof, lpf)
+            usable = (np.abs(offsets) >= rf.DC_MASK_HZ) & (np.abs(offsets) <= pb)
             caps = []
-            for ev in scan.iter_entropy_centers(
+            for ev in entropy.iter_entropy_centers(
                 endpoint,
                 centers,
                 seg_prof,
@@ -479,7 +252,7 @@ def _entropy_sweep(endpoint, options):
                     )
             done_steps += len(centers)
             if caps:
-                grid = scan.analyze_entropy_grid(
+                grid = entropy.analyze_entropy_grid(
                     caps,
                     seg_lo,
                     seg_hi,
@@ -499,7 +272,7 @@ def _entropy_sweep(endpoint, options):
 
     sysclk_hzs = tuple(sorted({float(iq.PROFILES[p].sysclk) for p in used_profiles}))
     pll1_hz = 193_000_000.0 if "raw14" in used_profiles else 0.0
-    all_dets, post_rej = scan.filter_entropy_artifacts(
+    all_dets, post_rej = artifacts.filter_entropy_artifacts(
         all_dets,
         sysclk_hzs=sysclk_hzs,
         pll1_hz=pll1_hz,
@@ -509,7 +282,7 @@ def _entropy_sweep(endpoint, options):
     final_grid = PeakBinGrid(start_hz, stop_hz, bins)
     for grid in seg_grids:
         cleaned_zt = (
-            scan.suppress_entropy_rejected_bins(grid.freqs, grid.clean_zt, post_rej)
+            artifacts.suppress_entropy_rejected_bins(grid.freqs, grid.clean_zt, post_rej)
             if post_rej
             else grid.clean_zt
         )
@@ -540,140 +313,9 @@ def _entropy_sweep(endpoint, options):
     yield dict(event="end", clean=True, entropy=True)
 
 
-# 3*LO = m*SYSclk (180 MHz) collision bands on sel=8 profiles where stock FreqDevSYS (k*90 MHz)
-# does not shift PLL2, causing both 3rd-harmonic clock spurs and tune-time AGC desensitization.
-_SEL8_HARMONIC_COLLISIONS = ((58_200_000, 61_800_000), (117_800_000, 122_200_000))
-_BQR1_EDGES = (84_000_000, 150_000_000, 313_000_000, iq.BAND3_START)
-
-
-def _bqr1_zone(hz):
-    for i, edge in enumerate(_BQR1_EDGES):
-        if hz < edge:
-            return i
-    return len(_BQR1_EDGES)
-
-
-def _integer_n_grid_hz(hz):
-    """True SMS2270 Integer-N (SD=0, 0x85200c[18:14]=0) step for a 12 MHz XTAL."""
-    if hz < 84_000_000:
-        return 750_000  # Band 0: f_ref / 16
-    if hz < iq.BAND3_START:
-        return 1_500_000  # Band 1 & 2: f_ref / 8
-    return 24_000_000  # Band 3: f_ref * 2
-
-
-def _is_integer_n_lo(hz):
-    """Return True when hz lands exactly on the SD=0 Integer-N PLL grid (12 MHz XTAL)."""
-    return hz % _integer_n_grid_hz(hz) == 0
-
-
-def _lo_candidate_grid_hz(hz):
-    """Coarse LO probe grid including clean half-integer (Band 0/1) and 1/8-integer (Band 3) steps."""
-    if hz < 84_000_000:
-        return 375_000  # Band 0: half-steps (odd multiples are SD=-4096)
-    if hz < 150_000_000:
-        return 750_000  # Band 1: half-steps (odd multiples are SD=-4096)
-    if hz < iq.BAND3_START:
-        return 1_500_000  # Band 2: SD=0 steps
-    return 3_000_000  # Band 3: 24 MHz / 8 (SD multiples of 1024)
-
-
-def _sel8_harmonic_collision(hz):
-    return any(lo <= hz <= hi for lo, hi in _SEL8_HARMONIC_COLLISIONS)
-
-
-def _if_gain_db(selector, offset_hz):
-    table = IF_RESPONSE.get(selector)
-    if table is None:
-        return 0.0
-    xs, ys = table
-    return float(np.interp(offset_hz / 1e6, xs, ys))
-
-
-def _probe_lo_candidates(target_hz, initial_lo_hz, profile, span_hz, mode="am", max_candidates=6):
-    """Build up to max_candidates same-band PLL grid LO candidates around target_hz."""
-    cands = [int(initial_lo_hz)]
-    zone = _bqr1_zone(initial_lo_hz)
-    grid = _lo_candidate_grid_hz(initial_lo_hz)
-    uses_tuned_clock = iq.PROFILES[profile].uses_tuned_clock
-    min_off = 350_000 if mode == "wfm" else max(250_000, int(0.05 * span_hz))
-    max_off = int(0.42 * span_hz)
-    if max_off <= min_off:
-        return cands
-    k_lo = math.ceil((target_hz - max_off) / grid)
-    k_hi = math.floor((target_hz + max_off) / grid)
-    below, above = [], []
-    for k in range(k_lo, k_hi + 1):
-        lo = k * grid
-        if lo == initial_lo_hz:
-            continue
-        if not wire.FREQ_MIN <= lo <= wire.FREQ_MAX:
-            continue
-        if _bqr1_zone(lo) != zone or _lo_candidate_grid_hz(lo) != grid:
-            continue
-        d = abs(lo - target_hz)
-        if not min_off <= d <= max_off:
-            continue
-        if uses_tuned_clock and (scan.in_sel8_shift(lo) or _sel8_harmonic_collision(lo)):
-            continue
-        (below if lo < target_hz else above).append(lo)
-    sides = (above, below) if initial_lo_hz < target_hz else (below, above)
-    near = 900_000 if mode == "wfm" else min(0.28 * span_hz, max(1_100_000, 1.5 * grid))
-    for offset in cycle((near, 0.34 * span_hz)):
-        if not any(sides) or len(cands) >= max_candidates:
-            break
-
-        def rank(lo):
-            # Allow one grid step of displacement for an SD=0 LO.
-            fractional = not _is_integer_n_lo(lo)
-            distance = abs(abs(lo - target_hz) - offset)
-            return abs(lo - initial_lo_hz) < grid, distance + fractional * grid, fractional
-
-        for side in sides:
-            if side and len(cands) < max_candidates:
-                lo = min(side, key=rank)
-                side.remove(lo)
-                cands.append(lo)
-    return cands
-
-
-def _score_lo_capture(z, fs, lo_hz, target_hz, selector, mode="am"):
-    """Return (input_referred_interference_db, broadband_rms_db) for a fixed-gain probe capture."""
-    n = len(z)
-    nfft = 1 << min(14, max(8, n.bit_length() - 1))
-    if n < nfft:
-        return 0.0, 0.0
-    win = np.blackman(nfft).astype(np.float32)
-    scale = 1.0 / (fs * float(np.sum(win * win)))
-    step = nfft // 2
-    starts = range(0, n - nfft + 1, step)
-    psd = np.mean(
-        [np.abs(np.fft.fftshift(np.fft.fft(z[s : s + nfft] * win))) ** 2 for s in starts],
-        axis=0,
-    ) * scale
-    db = 10.0 * np.log10(psd + 1e-24)
-    off = np.fft.fftshift(np.fft.fftfreq(nfft, 1.0 / fs))
-    f_off = float(target_hz - lo_hz)
-    df = np.abs(off - f_off)
-    if mode == "wfm":
-        m_guard = (df >= 120_000.0) & (df <= 260_000.0)
-        inband_db = float(np.median(db[m_guard])) if np.any(m_guard) else float(np.median(db))
-    else:
-        # Exclude +-2.2 kHz carrier center (Blackman mainlobe) so strong real carriers are not penalized.
-        m_skirt = (df >= 2_200.0) & (df <= 5_000.0)
-        m_guard = (df >= 5_500.0) & (df <= 18_000.0)
-        skirt_db = float(np.mean(db[m_skirt])) if np.any(m_skirt) else float(np.median(db))
-        guard_db = float(np.median(db[m_guard])) if np.any(m_guard) else skirt_db
-        inband_db = 0.5 * skirt_db + 0.5 * guard_db
-    # Compensate measured analog IF response so edge rolloff is never mistaken for lower noise.
-    input_ref_db = inband_db - _if_gain_db(selector, f_off)
-    rms_db = float(10.0 * np.log10(float(np.mean(np.abs(z) ** 2)) + 1e-24))
-    return input_ref_db, rms_db
-
-
 def _probe_best_lo(sock, reader, base_wire_opts, plan, target_hz, span_hz, mode, hysteresis_db=2.5):
     """Run short fixed-gain BQR1 probes on the open socket and return (best_hz, preempted_msg)."""
-    cands = _probe_lo_candidates(target_hz, plan.start, plan.profile, span_hz, mode=mode)
+    cands = rf._probe_lo_candidates(target_hz, plan.start, plan.profile, span_hz, mode=mode)
     if len(cands) < 2:
         return plan.start, None
     p = iq.PROFILES[plan.profile]
@@ -715,8 +357,8 @@ def _probe_best_lo(sock, reader, base_wire_opts, plan, target_hz, span_hz, mode,
         if not ok or not raw:
             continue
         z = np.frombuffer(iq.IQDecimator(1).complex_float(bytes(raw), fmt_c), np.complex64)
-        inband_db, rms_db = _score_lo_capture(z, fs_c, cand_hz, target_hz, p.selector, mode=mode)
-        coll_pen = 6.0 if (p.uses_tuned_clock and _sel8_harmonic_collision(cand_hz)) else 0.0
+        inband_db, rms_db = rf._score_lo_capture(z, fs_c, cand_hz, target_hz, plan.profile, mode, plan.lpf)
+        coll_pen = 6.0 if (p.uses_tuned_clock and rf._sel8_harmonic_collision(cand_hz)) else 0.0
         results.append((cand_hz, inband_db, rms_db, coll_pen))
     if len(results) < 2:
         return plan.start, None
@@ -742,16 +384,17 @@ def _auto_narrow_lpf(profile, fs, subspan):
     return 0
 
 
-def _resolve_measure_plan(options):
+def _resolve_measure_plan(options: dict):
     """Parse stream/sweep options, switching sel=8 profiles to raw14 in stock k*90 MHz clock-shift bands."""
-    factor = 1
+    ratio = Fraction(1)
     subspan = options.get("subspan", 0)
     if subspan:
-        if subspan not in wire.RATES or options.get("op") != "stream":
+        if type(subspan) is not int or subspan not in rates.RATES or options.get("op") != "stream":
             raise ValueError("invalid live subspan")
-        profile, factor = wire.RATES[subspan]
+        profile, factor = rates.RATES[subspan]
         if factor == 1:
             raise ValueError("choose a native profile for the full span")
+        ratio = Fraction(1, factor)
         options = dict(options, profile=profile)
     plan = wire.Plan.parse(options)
     n = options.get("fft", 4096)
@@ -759,31 +402,30 @@ def _resolve_measure_plan(options):
     if n not in (1024, 2048, 4096, 8192, 16384) or type(avg) is not int or not 1 <= avg <= 64:
         raise ValueError("invalid FFT size or averaging")
 
-    # Stock sel=8 (180 MHz) spur-avoidance silently shifts SYSclk away from 180 MHz around every k*90 MHz
-    # (204 MHz @ 90M, 192 MHz @ 180M, 188 MHz @ 270M, 186 MHz @ 360/450M, 184 MHz @ 540..990M, 182 MHz @ 1080/1170M),
-    # causing raw12 DCCM overruns and frequency scale error. raw14 (sel=11) explicitly locks 222 MHz.
+    # Avoid the stock clock shift without changing an explicitly selected FIR span.
     tuned_lo = wire.corrected(plan.start, plan.ppm)
     tuned_hi = wire.corrected(plan.stop, plan.ppm)
-    hits_shift = iq.PROFILES[plan.profile].uses_tuned_clock and scan.in_sel8_shift(tuned_lo, tuned_hi)
+    hits_shift = iq.PROFILES[plan.profile].uses_tuned_clock and rf.in_sel8_shift(tuned_lo, tuned_hi)
     if hits_shift:
-        raw14 = iq.PROFILES["raw14"]
-        patched: dict = {**options, "profile": "raw14"}
-        if plan.op == "sweep":
-            min_banks = math.ceil(n / raw14.words)
-            patched["banks"] = max(plan.banks, min_banks)
-        elif subspan:
-            factor = min(iq.MAX_FACTOR, max(1, round(float(raw14.rate) / subspan)))
+        if subspan:
+            source = rates.resampling_source(subspan, ("raw14", "full2p4"))
+            if source is None:
+                raise ValueError("cannot produce the selected span in a clock-shift band")
+            profile, ratio = source
         else:
-            factor = 1
-        options = patched
+            profile = "raw14"
+        options = dict(options, profile=profile)
+        if plan.op == "sweep":
+            min_banks = math.ceil(n / iq.PROFILES[profile].bank_samples)
+            options["banks"] = max(plan.banks, min_banks)
         plan = wire.Plan.parse(options)
     if plan.lpf == 0:
-        eff_fs = float(iq.PROFILES[plan.profile].rate) / factor
+        eff_fs = float(iq.PROFILES[plan.profile].rate * ratio)
         auto_lpf = _auto_narrow_lpf(plan.profile, eff_fs, subspan)
         if auto_lpf:
             options = dict(options, lpf=auto_lpf)
             plan = wire.Plan.parse(options)
-    return options, plan, factor, n, avg
+    return options, plan, ratio, n, avg
 
 
 @contextmanager
@@ -831,10 +473,13 @@ def measure(endpoint, options):
         yield from _clean_sweep(endpoint, options)
         return
 
-    options, plan, factor, n, avg = _resolve_measure_plan(options)
+    original = options
+    options, plan, ratio, n, avg = _resolve_measure_plan(original)
+    span = original.get("subspan")
+    requested = rates.RATES[span][0] if span else original.get("profile", "raw12")
     clean_live = bool(options.get("clean", False))
     p = iq.PROFILES[plan.profile]
-    fs = float(p.rate) / factor
+    fs = float(p.rate * ratio)
     sweep = plan.op == "sweep"
     if sweep and (
         plan.start == plan.stop or plan.banks > 512 or plan.banks * p.bank_samples < n
@@ -879,7 +524,7 @@ def measure(endpoint, options):
             buf = bytearray()
             pcm_buf = bytearray()
             last = 0.0
-            converter = iq.IQDecimator(factor)
+            converter = iq.IQDecimator(ratio.denominator, up=ratio.numerator)
             hz, fmt = plan.start, p.wire_format
             demodder = None
             seen_ver = -1
@@ -922,8 +567,8 @@ def measure(endpoint, options):
                             if e == "start":
                                 hz = msg["hz"]
                                 fmt = msg["format"]
-                                fs = wire.sample_rate(msg) / factor
-                                periodogram = Spectrum(n, fs, plan.profile, options.get("if_correction", False) or clean_live)
+                                fs = wire.sample_rate(msg) * float(ratio)
+                                periodogram = Spectrum(n, fs, plan.profile, options.get("if_correction", False) or clean_live, plan.lpf)
                                 powers.clear()
                                 cv_ring.clear()
                                 buf.clear()
@@ -932,7 +577,8 @@ def measure(endpoint, options):
                                 if demod_ctrl is not None:
                                     cfg, seen_ver = demod_ctrl.snapshot()
                                     demodder = demod.Demodulator(fs, hz, cfg)
-                                yield dict(msg, span_hz=fs)
+                                yield dict(msg, span_hz=fs, requested_profile=requested,
+                                           bit_depth=p.bit_depth, up=ratio.numerator, down=ratio.denominator)
                             elif e == "data":
                                 if periodogram is None:
                                     raise ValueError("received I/Q before start")
@@ -955,7 +601,7 @@ def measure(endpoint, options):
                                 # Keep the FIR delay line continuous when decimating or demodulating audio.
                                 samples = (
                                     converter.complex_float(msg["data"], fmt)
-                                    if (factor > 1 or audio_on)
+                                    if (ratio != 1 or audio_on)
                                     else None
                                 )
                                 if audio_on and demodder is not None and samples is not None:
@@ -990,7 +636,7 @@ def measure(endpoint, options):
                                             if len(cv_ring) >= 3
                                             else np.ones(n, dtype=np.float64)
                                         )
-                                        db_out = scan.clean_live_psd(mean_p, t_cv, hz + periodogram.freq)
+                                        db_out = dual_lo.clean_live_psd(mean_p, t_cv, hz + periodogram.freq)
                                     else:
                                         db_out = dbfs(mean_p)
                                     yield dict(
@@ -1050,11 +696,20 @@ def measure(endpoint, options):
 
 def handler(endpoint):
     root = data_path("web")
+    native_options = []
+    clock_options = []
+    for name, p in iq.PROFILES.items():
+        label = f"{name} · {float(p.rate)/1e6:.4g}M · {p.bit_depth}bit"
+        default = " selected" if name == "raw12" else ""
+        option = (f'<option value="{name}" data-rate="{float(p.rate)}"'
+                  f' data-tuned="{int(p.uses_tuned_clock)}" data-scan="{int(bool(p.scan_half_hz))}"'
+                  f' data-narrow="{int(bool(p.decim > 1 or p.pll2_word))}"{default}>{label}</option>')
+        (clock_options if name in ("raw16", "raw19") else native_options).append(option)
     fir_options = []
-    for rate, (profile, factor) in sorted(wire.RATES.items()):
+    for rate, (profile, factor) in sorted(rates.RATES.items()):
         if factor > 1:
             label = f"{rate / 1e6:g} Msps" if rate >= 1_000_000 else f"{rate / 1000:g} ksps"
-            fir_options.append(f'<option value="{rate}" data-profile="{profile}">{label} FIR</option>')
+            fir_options.append(f'<option value="{rate}" data-tuned="{int(iq.PROFILES[profile].uses_tuned_clock)}">{label} FIR</option>')
 
     class Analyzer(BaseHTTPRequestHandler):
         def _read_json(self):
@@ -1079,6 +734,8 @@ def handler(endpoint):
             filename, kind = files[self.path]
             data = (root / filename).read_bytes()
             if filename == "index.html":
+                data = data.replace(b"<!-- native options -->", "".join(native_options).encode())
+                data = data.replace(b"<!-- clock options -->", "".join(clock_options).encode())
                 data = data.replace(b"<!-- FIR options -->", "".join(fir_options).encode())
             self.send_response(200)
             self.send_header("Content-Type", kind + "; charset=utf-8")

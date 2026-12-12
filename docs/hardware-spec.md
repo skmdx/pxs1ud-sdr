@@ -398,5 +398,5 @@ flowchart LR
 ### 10.2 リポジトリ内の関連資料・実装
 
 - I/Q 連続取得限界・クロック / DMA / スロット詳細: [hardware-limits.md](hardware-limits.md)
-- オーバーレイ実装（フック・DMA・RF 制御・プロファイル表）: [overlay/isdbt_iq.S](../overlay/isdbt_iq.S) / [overlay/isdbt_iq.ld](../overlay/isdbt_iq.ld) / [pxs1ud_sdr/iq.py](../pxs1ud_sdr/iq.py)
+- [オーバーレイ](../overlay/isdbt_iq.S) と [リンカスクリプト](../overlay/isdbt_iq.ld) がフック・DMA・RF 制御を実装します。[プロファイル定義](../pxs1ud_sdr/profiles.py) から [ファームウェア生成処理](../pxs1ud_sdr/firmware.py) が ARC 用のレコードとクロック表を作ります。
 - ツール概要・ビルド・利用手順: [README.md](../README.md)

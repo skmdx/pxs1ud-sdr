@@ -6,31 +6,10 @@ import json
 import socket
 
 from . import iq
+from .rates import RATES, RATIONAL_SOURCES, resolve_rate
 
 FREQ_MIN, FREQ_MAX = iq.FREQ_MIN, iq.FREQ_MAX
 MAX_LINE = 4096
-RATIONAL_SOURCES = ("full2p4", "fir4")
-RATES = {
-    round(iq.PROFILES[name].rate / factor): (name, factor)
-    for name, factors in (("full2p4", (1, 2, 3, 4, 5, 6, 8, 10)),
-                          ("full1p05", (1, 2, 3, 4, 5, 6, 7, 8, 10)), ("fir4", (1, 2, 3, 4, 6)),
-                          ("raw12", (1,)), ("raw14", (1,)), ("raw16", (1,)), ("raw19", (1,)), ("raw20", (1,)))
-    for factor in factors
-}
-
-
-def resolve_rate(rate):
-    """Resolve an rtl_tcp rate to (effective Hz, profile, up, down)."""
-    if rate not in RATES:
-        for name in RATIONAL_SOURCES:
-            native = iq.PROFILES[name].rate
-            if 0 < rate <= native:
-                ratio = iq.resampling_ratio(rate * native.denominator, native.numerator)
-                if ratio is not None:
-                    return rate, name, *ratio
-        rate = min(RATES, key=lambda r: abs(r - rate))
-    name, down = RATES[rate]
-    return rate, name, 1, down
 
 
 def line(obj):

@@ -102,9 +102,14 @@ if get_option('isdbc')
     c_args: cpu_args,
     install: false,
   )
+  isdbc_profiles = custom_target(
+    'isdbc-profiles', output: 'isdbc_profiles.inc', input: 'src/isdbc_profiles.py',
+    command: [py, '@INPUT@'], capture: true, depend_files: files('pxs1ud_sdr/profiles.py'),
+    env: {'PYTHONPATH': meson.project_source_root(), 'PYTHONDONTWRITEBYTECODE': '1'},
+  )
   isdbc_exe = executable(
     'pxs1ud-isdbc',
-    ['src/pxs1ud_isdbc.c', 'src/native_wire.c'],
+    ['src/pxs1ud_isdbc.c', 'src/native_wire.c', isdbc_profiles],
     c_args: cpu_args + demod_fp_args,
     link_with: qam_core,
     dependencies: [m_dep, threads_dep, dl_dep],
@@ -127,7 +132,7 @@ overlay_bin = custom_target(
   input: ['overlay/isdbt_iq.S', 'overlay/isdbt_iq.ld'],
   output: 'isdbt_iq.bin',
   command: [py, files('overlay/arc_overlay.py'), '@INPUT0@', '@INPUT1@', '-o', '@OUTPUT@'],
-  depend_files: files('overlay/arc_overlay.py', 'pxs1ud_sdr/iq.py'),
+  depend_files: files('overlay/arc_overlay.py', 'pxs1ud_sdr/firmware.py', 'pxs1ud_sdr/profiles.py'),
   env: {
     'PYTHONPATH': meson.project_source_root(),
     'PYTHONDONTWRITEBYTECODE': '1',
@@ -140,6 +145,9 @@ build_deps += [overlay_bin]
 py_sources = [
   'pxs1ud_sdr/__init__.py',
   'pxs1ud_sdr/iq.py',
+  'pxs1ud_sdr/firmware.py',
+  'pxs1ud_sdr/profiles.py',
+  'pxs1ud_sdr/rates.py',
   'pxs1ud_sdr/probe.py',
   'pxs1ud_sdr/wire.py',
 ]
@@ -147,11 +155,14 @@ if usb_dep.found()
   py_sources += ['pxs1ud_sdr/rtl_tcp.py']
 endif
 if specan_enabled
+  install_subdir('pxs1ud_sdr/scan', install_dir: pkgmoddir, exclude_directories: ['__pycache__'])
   subdir('web')
   build_deps += web_assets
   py_sources += [
     'pxs1ud_sdr/demod.py',
-    'pxs1ud_sdr/scan.py',
+    'pxs1ud_sdr/rf.py',
+    'pxs1ud_sdr/receiver.py',
+    'pxs1ud_sdr/spectrum.py',
     'pxs1ud_sdr/specan.py',
   ]
 endif
@@ -174,7 +185,7 @@ entrypoints = {
 }
 if specan_enabled
   entrypoints += {
-    'pxs1ud-scan': 'scan',
+    'pxs1ud-scan': 'scan.cli',
     'pxs1ud-specan': 'specan',
   }
 endif

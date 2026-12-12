@@ -690,7 +690,7 @@ init_slots:
     mov r19,r18
     mov r21,0
     mov r22,0
-    mov r23,0                /* raw19: complete frames still awaiting submission */
+    mov r23,0                /* dual slot: complete frames still awaiting submission */
     mov r25,0
     ld.di r24,[timer]
     st r24,[r13,84]          /* time of last observed cursor progress */
@@ -701,10 +701,7 @@ init_slots:
     st.di r0,[r15]
     ld r26,[r16,8]
     ld r27,[r16,12]
-    .macro cmp_dual_slot profile
-    cmp \profile,profiles+64*profile_raw19
-    cmp.ne \profile,profiles+64*profile_raw20
-    .endm
+    .include "profiles.inc"
 next_bank:
     cmp_dual_slot r16
     bne service_bank
@@ -723,7 +720,7 @@ end_hold:
     bl end_irq_hold
     b service_bank
 can_hold_irqs:
-    cmp r22,20*profile_raw19_words
+    cmp r22,20*dual_slot_words
     blo service_bank
     bl irq_lock
     st r0,[r13,saved_irq]
@@ -781,24 +778,24 @@ have_first_ready:
     bl end_irq_hold
 start_slot_wait:
     mov r20,r24              /* callee-saved across msg_submit */
-wait_raw19_slot:
+wait_dual_slot:
     bl observe
     sub r0,r20,r24
     ld r1,[r16,24]
     cmp r0,r1
     bhs queue_full
-    cmp r22,64*profile_raw19_words
+    cmp r22,64*dual_slot_words
     bhs queue_full
     ld r2,[r13,72]
     asl r0,r2,5
     add r3,r0,descs
     ld r0,[r3,28]
     breq r0,0,slot_ready
-    breq r23,0,wait_raw19_slot
-    cmp r22,32*profile_raw19_words
-    bhi wait_raw19_slot
+    breq r23,0,wait_dual_slot
+    cmp r22,32*dual_slot_words
+    bhi wait_dual_slot
     bl try_kick_hif
-    b wait_raw19_slot
+    b wait_dual_slot
 slot_ready:
     st r3,[r13,76]
     add2 r1,r16,r2
@@ -825,7 +822,7 @@ append_bank:
     mov r1,r18
     cmp_dual_slot r16
     bne select_packer
-    mov lp_count,profile_raw19_words/4-1
+    mov lp_count,dual_slot_words/4-1
     mov r7,0x0ff00ff0
     b load_quartet
 select_packer:
@@ -1024,19 +1021,19 @@ bank_accounted:
     cmp_dual_slot r16
     bne check_pending_slot
     breq r23,0,check_mid_elapsed
-raw19_kick_window:
+dual_slot_kick_window:
     ld r0,[r13,hold_banks]
-    brne r0,0,raw19_kick_done
-    cmp r22,32*profile_raw19_words
-    bhi raw19_kick_done
+    brne r0,0,dual_slot_kick_done
+    cmp r22,32*dual_slot_words
+    bhi dual_slot_kick_done
     /* At four to eight unread banks only start an idle HIF. */
     mov r5,2
-    cmp r22,12*profile_raw19_words
+    cmp r22,12*dual_slot_words
     mov.hi r5,1
     bl kick_with_limit
     breq r20,0,submit_after_kick
     bl observe
-raw19_kick_done:
+dual_slot_kick_done:
     breq r20,0,submit_after_kick
     b check_mid_elapsed
 check_pending_slot:
@@ -1079,7 +1076,7 @@ submit_frame:
     cmp_dual_slot r16
     bne kick_after_frame
     add r23,r23,1
-    b raw19_kick_window
+    b dual_slot_kick_window
 kick_after_frame:
     asl r0,r17,1
     cmp r22,r0
@@ -1429,11 +1426,7 @@ change_clock:
     mov r1,0x52990
     mov r2,21
     brne r0,12,apply_clock
-    mov r1,raw16_clocks
-    cmp r16,profiles+64*profile_raw19
-    mov.eq r1,raw16_clocks+72
-    cmp r16,profiles+64*profile_raw20
-    mov.eq r1,raw16_clocks+144
+    select_bus_clock raw16_clocks
     mov r2,2
 apply_clock:
     bl set_clock
@@ -1586,7 +1579,7 @@ vhf_lna_codes:
 narrow_lpf_codes:
     .byte 1,5,6,7
     .balign 4
-    .include "profiles.inc"
+    emit_profiles profiles
 retune_limits:
     .long 84000000,150000000,vco_high_start,band3_start,freq_max+1
 raw16_clocks:
