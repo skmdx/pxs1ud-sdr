@@ -167,7 +167,8 @@ def qam_offset(data, rate, lane_bytes=1):
 
 def recording_metadata(directory):
     meta = json.loads((directory / "capture.json").read_text())
-    if (meta["version"] not in ("ISDB-IQ23", "ISDB-IQ24", "ISDB-IQ25", VERSION.decode()) or meta["status"] != "ok" or
+    if (meta["version"] not in ("ISDB-IQ23", "ISDB-IQ24", "ISDB-IQ25", "ISDB-IQ26", VERSION.decode()) or
+            meta["status"] != "ok" or
             meta["banks"] != meta["received"] or meta["overrun"] or
             meta["profile"] not in PROFILES):
         raise ValueError("unsupported or incomplete I/Q recording")

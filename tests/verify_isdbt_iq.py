@@ -394,7 +394,7 @@ def verify_delayed_timer_reply():
 
 
 def verify_host_retune():
-    assert fw.VERSION == b"ISDB-IQ26"
+    assert fw.VERSION == b"ISDB-IQ27"
     p = iq.PROFILES["full2p4"]
     assert p.number == 6 and p.bit_depth == 12 and p.wire_format == iq.XOR24_12BIT
     def shifted_clock(kind, body):
@@ -553,12 +553,13 @@ def verify_archives(work):
                         received=1, overrun=0, wire_format=fmt,
                         effective_sysclk_hz=clock, rate_num=rate.numerator, rate_den=rate.denominator)
             manifest = directory/"capture.json"
-            if name != "raw20":
-                for version in ("ISDB-IQ25", "ISDB-IQ24", "ISDB-IQ23"):
-                    if version == "ISDB-IQ23" and name == "full1p05":
-                        continue
-                    manifest.write_text(json.dumps(dict(meta, version=version)))
-                    assert iq.recording_metadata(directory)["profile"] == name
+            for version in ("ISDB-IQ26", "ISDB-IQ25", "ISDB-IQ24", "ISDB-IQ23"):
+                if name == "raw20" and version != "ISDB-IQ26":
+                    continue
+                if name == "full1p05" and version == "ISDB-IQ23":
+                    continue
+                manifest.write_text(json.dumps(dict(meta, version=version)))
+                assert iq.recording_metadata(directory)["profile"] == name
             manifest.write_text(json.dumps(meta))
             archive = directory/"decoded.npz"
             iq.decode(directory, archive)
@@ -2414,6 +2415,7 @@ def disassemble(fd, image, symbols):
         pc = literal - 2
         assert instructions(pc, 6)[pc].endswith(f"0x{356_000_000:08x}")
     assert instructions(0x426aa,8)[0x426aa] == "MOV r5, 0x00042c04"
+    assert instructions(0x4f0c2, 2)[0x4f0c2] == "B_S 0x0004f0ce"
     assert not any(re.search(r"0x00f8[0-9a-f]{4}",op) for pc,op in tail.items() if pc < symbols["code_end"])
     assert instructions(0x466ea, 8)[0x466ea] == "JL 0x00009260"
     hooks = (("JL", "start"), ("B.", "ts_geometry"), ("MOV_S r0", "tx_done"),
@@ -2658,6 +2660,20 @@ def firmware(language, image, syms):
     assert m.word(policy) == 0
     assert m.word(state + syms["saved_pll2"]) == 0
     assert all(m.word(state + syms[mask]) == 0 for mask in ("gain_mask", "rf40_mask", "rf04_mask"))
+    # Exercise both outcomes of the stock AFC mode comparison before DMA.
+    # Its digital path must still run, even for modes that used to retune RF.
+    for mode in (1, 0, 13):
+        m.enter(0x4f0bc)
+        m.reg("r1", mode)
+        m.reg("r13", 0xf6d038)
+        m.reg("r15", 300_000)
+        m.reg("r16", 0x135)
+        m.word(0xf6d0c0, 0)
+        m.word(0x840118, 0)
+        m.word(0x84011c, 0)
+        assert m.until(0x4f1a0, 0x4f0e4) == 0x4f1a0
+        assert m.word(0xf6d0c0) == 0
+        assert (m.word(0x840118), m.word(0x84011c)) == (0x35, 1)
     for hz, cached, target, keep in (
         (312999999, 0, 0x50d54, 0), (313000000, 1, 0x50d62, 1),
         (335000000, 1, 0x50da0, 1), (355999999, 0, 0x50d54, 1),

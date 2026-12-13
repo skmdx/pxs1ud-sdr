@@ -1,6 +1,6 @@
 # PX-S1UD（Siano SMS2270 RIO）における I/Q キャプチャのハードウェア限界
 
-PLEX PX-S1UD（Siano SMS2270 RIO）で、USB 転送を伴う連続受信の上限と RF 帯域端の感度を実測した記録です。現行の受信経路は、純正ファームウェア `SMS-ISDBT 07.03.09 RIO` にオーバーレイ `ISDB-IQ26` を適用した構成で測定しています。ハードウェアの内部仕様は [hardware-spec.md](hardware-spec.md) を参照してください。
+PLEX PX-S1UD（Siano SMS2270 RIO）で、USB 転送を伴う連続受信の上限と RF 帯域端の感度を実測した記録です。連続受信の上限は、純正ファームウェア `SMS-ISDBT 07.03.09 RIO` にオーバーレイ `ISDB-IQ26` を適用した構成で測定しています。ハードウェアの内部仕様は [hardware-spec.md](hardware-spec.md) を参照してください。
 
 ## 1. ビット幅ごとの連続取得上限とボトルネック
 

@@ -14,7 +14,7 @@ BASE = 0x40260
 TAIL = 0x551a4
 LABEL = 0x52d14
 STOCK = b"SMS-ISDBT 07.03.09 RIO"
-VERSION = b"ISDB-IQ26"
+VERSION = b"ISDB-IQ27"
 BAND3_LITERALS = (0x40e12, 0x41be6, 0x4b8d0, 0x50d20)
 UHF_LNA_LITERALS = (0x4174c, 0x4176e, 0x41c4c, 0x41e62, 0x42034, 0x44506)
 # PX-S1UD wires the RF connector only to SMS2270 Pin A10 (UHF LNA), leaving VHF-L/H pins
@@ -24,7 +24,7 @@ UHF_LNA_LITERALS = (0x4174c, 0x4176e, 0x41c4c, 0x41e62, 0x42034, 0x44506)
 # and internal-clock rejection (+2.4..3.8 dB across 3x/5x/360 MHz without C/N loss).
 # Keep stock 0x852040[14:9]=0x3f at tune time so stock AGC settles against the full VHF
 # signal; --lna 1..4 remains available to attenuate strong coax.
-VHF_UHF_LNA_PATCHES = (
+RF_INSTRUCTION_PATCHES = (
     # Band 0 (< 84 MHz)
     (0x44e10, 0xd801, 0xd800),  # 0x852040 bit 7 (VHF LNA load): 1 -> 0
     (0x44e1c, 0xd901, 0xd900),  # 0x852040 bit 8 (VHF LNA enable): 1 -> 0
@@ -41,6 +41,11 @@ VHF_UHF_LNA_PATCHES = (
     (0x44ff8, 0xd801, 0xd800),
     (0x45004, 0xd901, 0xd900),
     (0x45010, 0xd900, 0xd901),
+    # ISDB-T acquisition can run between tuning and DMA admission. Always
+    # take its digital correction path (BEQ_S -> B_S to 0x4f0ce). Otherwise
+    # a false AFC estimate sets the override at 0xf6d0c0 and 0x4b864 retunes
+    # the RF PLL while the reported frequency and lock flag stay unchanged.
+    (0x4f0c2, 0xf207, 0xf007),
 )
 SEL11_ROWS = ((0x52bac, 0x0003006b), (0x52bd0, 0x0004006b))
 SEL11_SYSCLK_LITERAL = 0x4dc48
@@ -134,10 +139,10 @@ def build(stock):
             if (high << 16 | low) != expected:
                 raise ValueError(f"unexpected stock RF threshold at {address:#x}")
             struct.pack_into("<HH", image, offset, BAND3_START >> 16, BAND3_START & 0xffff)
-    for address, expected, patched in VHF_UHF_LNA_PATCHES:
+    for address, expected, patched in RF_INSTRUCTION_PATCHES:
         offset = 12 + address - BASE
         if struct.unpack_from("<H", stock, offset)[0] != expected:
-            raise ValueError(f"unexpected stock VHF band instruction at {address:#x}")
+            raise ValueError(f"unexpected stock RF instruction at {address:#x}")
         struct.pack_into("<H", image, offset, patched)
     # Keep PLL1 at stock 193 MHz on selector 11 so CDC stays glitch-free at 222 MHz (14.8 Msps).
     sysclk_11 = PROFILES["raw14"].sysclk
