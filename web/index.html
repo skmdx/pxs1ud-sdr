@@ -82,7 +82,7 @@
     <label>復調周波数<span class="unit"><input id="demodHz" type="number" inputmode="decimal" aria-label="復調周波数 (MHz)" min="32.05" max="1255.5" step="any" value="80.2"><span>MHz</span></span></label>
     <div class="slider"><label for="volume">音量</label><input id="volume" type="range" min="0" max="100" step="1" value="70"><output id="volumeVal" for="volume">70%</output></div>
     <div class="slider"><label for="squelch" title="音声を開く信号レベル">スケルチ</label><input id="squelch" type="range" min="-120" max="-20" step="1" value="-120"><output id="squelchVal" for="squelch">OFF</output></div>
-    <div class="audio-level">音声レベル <output id="audioMeter">待機</output></div>
+    <div class="audio-level"><label class="toggle" title="周波数シフト前に補正します。AM 搬送波が受信中心に重なる場合はオフセット選局してください。"><input id="dcRemove" type="checkbox" checked>DC 除去</label><output id="audioMeter" aria-label="音声レベル">待機</output></div>
   </section>
 
   <section id="graphCard" class="panel graph" aria-label="測定結果">

@@ -13,6 +13,7 @@ enum class Output { CS8, CS16, CF32 };
 struct StreamPlan {
     std::string fields;
     unsigned up = 1, down = 1; // Client-side FIR, never sent to the server.
+    bool dcRemove = false;
 };
 
 // Control operations are serialized by Device. Only the reader and readStream
@@ -46,6 +47,7 @@ private:
     std::vector<int16_t> ring;
     size_t head = 0, used = 0, waitTarget = 0;
     bool running = false, stopping = false, overflow = false;
+    bool dcRemove = false;
     int failure = 0;
     double effectiveRate = 0;
 };

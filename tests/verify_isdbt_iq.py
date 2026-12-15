@@ -372,6 +372,7 @@ def host(work, isdbc_exe):
     verify_analyzer_ui()
     verify_spectrum_analyzer(work)
     verify_scanner()
+    verify_dc_removal()
     verify_demodulator()
     verify_qam(work, isdbc_exe)
     print("host: I/Q formats, frame validation, warm reload and synthetic QAM to TS passed")
@@ -1978,6 +1979,54 @@ def verify_scanner():
     assert sa_kept_f == expected_kept, (sa_kept_f, expected_kept)
 
     print("dual-LO scanner planning, spur/ghost/image/harmonic/entropy filtering passed")
+
+
+def verify_dc_removal():
+    for fs in (240_000, 2_400_000):
+        n = int(.15 * fs)
+        t = np.arange(n)/fs
+        tone = (.25 * np.exp(2j*np.pi*800*t)).astype(np.complex64)
+        data = tone + np.complex64(.3-.4j)
+        data.flags.writeable = False
+        expected = iq.DCBlocker(fs).complex_float(data)
+        dc = iq.DCBlocker(fs)
+        chunks = np.split(data, [1, 412, 6663, n//2])
+        assert np.array_equal(expected, np.concatenate([dc.complex_float(x) for x in chunks]))
+        assert np.max(abs(expected[n//2:] - tone[n//2:])) < .003
+        # Sampling time, rather than packet count or sample count, sets the decay.
+        step = np.zeros(n, np.complex64)
+        step[n//2:] = 1-1j
+        result = iq.DCBlocker(fs).complex_float(step)
+        assert abs(result[n//2 + round(65536*fs/2400000)] - (1-1j)/np.e) < .001
+
+    for wide, dtype, limit in [(False, 'i1', 128), (True, '<i2', 2048)]:
+        lanes = np.tile([limit-1, -limit], (100,1)).astype(dtype)
+        lanes[-1] = [-limit, limit-1]
+        dc = iq.DCBlocker(2400000)
+        dc.lib.iq_dc_remove(dc.state, lanes.ctypes.data, len(lanes), wide)
+        assert not lanes[:-1].any() and tuple(lanes[-1]) == (-limit, limit-1)
+    frame = bytes([200,200,30,30] * 32)
+    rtl = iq.IQDecimator(1).cu8_converter(iq.PROFILES["fir4"], dc=iq.DCBlocker(6000000))
+    assert bytes(rtl(frame)) == bytes([128])*len(frame)
+    rtl = iq.IQDecimator(1).cu8_converter(iq.PROFILES["full2p4"], dc=iq.DCBlocker(2400000))
+    # Both signs of a sub-half-LSB variation round to the centre code.
+    small = np.tile([3,-3,-3,3], (128,1)).astype('<i2').reshape(-1,2)
+    assert bytes(rtl(xor24(small))) == bytes([128])*small.size
+
+    # A receiver spur must not capture AFC. Preserve a real, off-centre AM carrier.
+    fs = 240000
+    t = np.arange(fs//4)/fs
+    z = (.6 + .15*np.exp(2j*np.pi*800*t)).astype(np.complex64)
+    params = dict(enabled=True, mode="am", freq_hz=128_600_000)
+    cfg = demod.DemodConfig.parse(params)
+    d = demod.Demodulator(fs, cfg.freq_hz, cfg)
+    for enabled in (True, False, True):
+        d.reconfigure(demod.DemodConfig.parse(dict(params, dc_remove=enabled)))
+        for x in np.array_split(z, 25):
+            d.process(x)
+        assert d._am_sync is not None and d._am_sync._afc_locked
+        assert abs(d._am_sync._afc_hz - (800 if enabled else 0)) < 5
+    print("streaming I/Q DC rejection, saturation and AM carrier tracking passed")
 
 
 def verify_demodulator():

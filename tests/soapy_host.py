@@ -56,7 +56,7 @@ def session(listener, mode, endpoint, output="CF32", fmt=1, profile="auto", rate
         def start(**expected):
             nonlocal previous_id
             request = json.loads(src.readline())
-            assert {"up", "down", "factor"}.isdisjoint(request)
+            assert {"up", "down", "factor", "dc_remove"}.isdisjoint(request)
             plan = wire.Plan.parse(request)
             assert plan.id > previous_id and plan.op == "stream"
             previous_id = plan.id
@@ -131,6 +131,13 @@ def session(listener, mode, endpoint, output="CF32", fmt=1, profile="auto", rate
             for i in range(boundary+1, len(raw), 127):
                 data(raw[i:i+127])
             stop()
+        elif mode == "dc":
+            for level in (1024, -1024, 512):
+                start(profile="full12")
+                raw = pack([level, -level, level+6, -level-6] * 4, 2)
+                data(raw[:13])
+                data(raw[13:])
+                stop()
         elif mode == "controls":
             plan = start(profile="full12")
             updates = [dict(start=80100000), dict(ppm=-17), dict(lna=5), dict(mixer=7), dict(pga=27),
@@ -204,6 +211,8 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as unix
         listed = subprocess.check_output([sys.argv[1], "rates", path, profile, "0"], text=True)
         assert sorted(expected) == list(map(int, listed.split())), (profile, listed)
     session(unix, "tone", path)
+    for output in ("CS16", "CS8"):
+        session(unix, "dc", path, output, 2)
     os.environ["PXS1UD_IQ_ENDPOINT"] = addr
     session(tcp, "controls", "")
     for mode in ("ring", "preempted", "overrun", "error-overrun", "failed-retune"):

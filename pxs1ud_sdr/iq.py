@@ -78,6 +78,12 @@ def native(component):
         lib.unpack_xor24.argtypes = [ptr, ptr, size]
         lib.unpack_paired.argtypes = [ptr, ptr, size, ctypes.c_int]
         lib.unpack_xor24.restype = lib.unpack_paired.restype = None
+        lib.iq_dc_size.argtypes = []
+        lib.iq_dc_size.restype = size
+        lib.iq_dc_init.argtypes = [ptr, ctypes.c_double]
+        lib.iq_dc_remove.argtypes = [ptr, ptr, size, ctypes.c_int]
+        lib.iq_dc_float.argtypes = [ptr, ptr, ptr, size]
+        lib.iq_dc_init.restype = lib.iq_dc_remove.restype = lib.iq_dc_float.restype = None
         lib.iq_decimator_size.argtypes = []
         lib.iq_decimator_size.restype = size
         lib.iq_decimator_init.argtypes = [ptr, ctypes.c_uint]
@@ -88,6 +94,8 @@ def native(component):
         lib.iq_decimator_init_rational.restype = ctypes.c_int
         lib.iq_to_u8_decim.argtypes = [ptr, ptr, ptr, size, ctypes.c_int]
         lib.iq_to_u8_decim.restype = size
+        lib.iq_dc_to_u8_decim.argtypes = [ptr, ptr, ptr, ptr, size, ctypes.c_int]
+        lib.iq_dc_to_u8_decim.restype = size
         lib.iq_to_float_decim.argtypes = [ptr, ptr, ptr, size, ctypes.c_int]
         lib.iq_to_float_decim.restype = size
         lib.qam_offset.argtypes = [ptr, ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int]
@@ -105,6 +113,22 @@ def resampling_ratio(up, down):
     return u.value, d.value
 
 
+class DCBlocker:
+    """Track the receiver offset across frames of one uninterrupted stream."""
+
+    def __init__(self, rate):
+        self.lib = native("qam")
+        self.state = ctypes.create_string_buffer(self.lib.iq_dc_size())
+        self.lib.iq_dc_init(self.state, float(rate))
+
+    def complex_float(self, samples):
+        import numpy as np
+        src = np.ascontiguousarray(samples, dtype=np.complex64)
+        out = np.empty_like(src)
+        self.lib.iq_dc_float(self.state, src.ctypes.data, out.ctypes.data, src.size)
+        return out
+
+
 class IQDecimator:
     """One stream of signed I/Q, with shared FIR history and output phase."""
 
@@ -119,7 +143,7 @@ class IQDecimator:
     def _capacity(self, samples):
         return (samples * self.up + self.factor - 1) // self.factor
 
-    def cu8_converter(self, profile):
+    def cu8_converter(self, profile, *, dc=None):
         """Convert one wire frame. The returned view is valid until the next conversion."""
         fmt = profile.wire_format
         wide = fmt == XOR24_12BIT
@@ -133,7 +157,10 @@ class IQDecimator:
             if samples > capacity:
                 raise ValueError("wire frame exceeds profile slot size")
             _unpack_into(data, fmt, lanes)
-            n = self.lib.iq_to_u8_decim(self.state, lanes, out, samples, wide)
+            if dc is None:
+                n = self.lib.iq_to_u8_decim(self.state, lanes, out, samples, wide)
+            else:
+                n = self.lib.iq_dc_to_u8_decim(self.state, dc.state, lanes, out, samples, wide)
             return view[:n]
 
         return convert

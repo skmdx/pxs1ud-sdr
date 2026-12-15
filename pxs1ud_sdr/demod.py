@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
-"""Pure-NumPy real-time audio demodulator (WFM, NFM, AM, USB, LSB) at 48 kHz mono PCM."""
+"""Real-time audio demodulator (WFM, NFM, AM, USB, LSB) at 48 kHz mono PCM."""
 
 from dataclasses import dataclass
 import math
 
 import numpy as np
 
-from . import wire
+from . import iq, wire
 
 AUDIO_RATE = 48_000
 MODES = ("wfm", "nfm", "am", "usb", "lsb")
@@ -34,6 +34,7 @@ class DemodConfig:
     bw_hz: int = 180_000
     squelch_db: float = -120.0
     deemph_us: float = 50.0
+    dc_remove: bool = True
 
     @classmethod
     def parse(cls, obj):
@@ -65,7 +66,10 @@ class DemodConfig:
         if not isinstance(raw_de, (int, float)) or isinstance(raw_de, bool):
             raise ValueError("invalid deemph_us")
         deemph_us = max(0.0, min(100.0, float(raw_de)))
-        return cls(enabled, mode, freq_hz, bw_hz, squelch_db, deemph_us)
+        dc_remove = obj.get("dc_remove", True)
+        if type(dc_remove) is not bool:
+            raise ValueError("dc_remove must be a boolean")
+        return cls(enabled, mode, freq_hz, bw_hz, squelch_db, deemph_us, dc_remove)
 
 
 def _fir_lowpass(cutoff_hz, fs, taps):
@@ -393,6 +397,7 @@ class Demodulator:
             self._w1 = None
 
         self._iq_rem = np.empty(0, dtype=np.complex64)
+        self._dc = iq.DCBlocker(self.fs) if config.dc_remove else None
         self._prev_blk = np.zeros(self.d1, dtype=np.complex64)
         self._cur_phasor = np.complex64(1.0 + 0j)
         self._prev_fm = np.complex64(1.0 + 0j)
@@ -444,11 +449,15 @@ class Demodulator:
                 self._voice_fir = _FIRState(np.array([1.0], dtype=np.float32), np.float32)
 
     def reconfigure(self, config, lo_hz=None):
+        if (config.dc_remove != self.config.dc_remove or config.enabled != self.config.enabled
+                or (lo_hz is not None and lo_hz != self.lo_hz)):
+            self._dc = iq.DCBlocker(self.fs) if config.dc_remove else None
         need_nco = (config.freq_hz != self.config.freq_hz) or (lo_hz is not None and lo_hz != self.lo_hz)
         need_filt = (
             config.mode != self.config.mode
             or config.bw_hz != self.config.bw_hz
             or config.deemph_us != self.config.deemph_us
+            or config.dc_remove != self.config.dc_remove
         )
         if lo_hz is not None:
             self.lo_hz = int(lo_hz)
@@ -551,6 +560,9 @@ class Demodulator:
             n_au = max(0, int(round(len(iq_samples) * AUDIO_RATE / self.fs)))
             return bytes(n_au * 2), -120.0, False
 
+        # Correct only receiver DC. After mixing, DC can be the wanted AM carrier.
+        if self._dc is not None:
+            iq_samples = self._dc.complex_float(iq_samples)
         y1 = self._stage1(iq_samples)
         if len(y1) == 0:
             return b"", -120.0, self._sq_open

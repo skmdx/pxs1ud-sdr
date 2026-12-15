@@ -180,6 +180,10 @@ int main(int argc, char **argv) try
     check(!Device::enumerate(args).empty(), "explicit discovery");
     int format = std::stoi(argv[4]);
     if (mode == "batches") args["profile"] = "raw12";
+    if (mode == "dc") {
+        args["profile"] = "full12";
+        args["dc_remove"] = "true";
+    }
     if (mode == "samples" || mode == "decimate") {
         check(argc == (mode == "samples" ? 7 : 8), "expected profile and rate, plus factor for decimation");
         args["profile"] = argv[5];
@@ -188,6 +192,7 @@ int main(int argc, char **argv) try
     std::unique_ptr<Device, void(*)(Device*)> dev(Device::make(args), Device::unmake);
     check(dev && dev->getDriverKey() == "pxs1ud", "module load");
     auto &d = *dev;
+    check(d.hasDCOffsetMode(rx, 0) && d.getDCOffsetMode(rx, 0) == (mode == "dc"), "DC mode");
     if (mode == "rates") {
         auto info = d.getSettingInfo();
         auto profile = std::find_if(info.begin(), info.end(), [](const ArgInfo &s){ return s.key == "profile"; });
@@ -220,7 +225,7 @@ int main(int argc, char **argv) try
     auto *s = d.setupStream(rx, output);
     if (mode == "find") { d.closeStream(s); return 0; }
     double scale;
-    bool wide = mode == "samples" || mode == "decimate" || mode == "batches" ? format == 2 : output != "CS8";
+    bool wide = mode == "samples" || mode == "decimate" || mode == "batches" || mode == "dc" ? format == 2 : output != "CS8";
     check(d.getNativeStreamFormat(rx, 0, scale) == (wide ? "CS16" : "CS8") && scale == (wide ? 32768 : 128),
           "native format/scale");
     std::array<float, 2> spare{};
@@ -249,6 +254,15 @@ int main(int argc, char **argv) try
         decimation(d, s, output, format, std::stoi(argv[7]), std::stod(argv[6]));
         d.closeStream(s); // dump1090 closes its active stream directly.
         return 0;
+    } else if (mode == "dc") {
+        check(sample(d, s, output) == IQ{0, 0}, "constant DC");
+        check(sample(d, s, output) == (output == "CS8" ? IQ{0,0} : IQ{48,-48}), "DC output rounding");
+        d.setDCOffsetMode(rx, 0, false);
+        check(d.readSetting("dc_remove") == "false", "DC disabled");
+        check(sample(d, s, output) == IQ{-16384, 16384}, "uncorrected output");
+        d.writeSetting("dc_remove", "true");
+        check(d.getDCOffsetMode(rx, 0), "DC enabled");
+        check(sample(d, s, output) == IQ{0, 0}, "DC reset");
     } else if (mode == "controls") {
         controls(d);
         check(read(1000000) == 1 && spare[0] == 0.5f, "stale samples after retune");

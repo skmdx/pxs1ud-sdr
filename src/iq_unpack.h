@@ -15,6 +15,24 @@ enum wire_format { WIRE_OFFSET_PAIRED, WIRE_SIGNED_ROTATED, WIRE_XOR24_12BIT };
 void unpack_xor24(const uint8_t *input, uint8_t *output, size_t size);
 void unpack_paired(const uint8_t *input, uint8_t *output, size_t size, int format);
 
+/* One estimator per continuous stream, before any frequency translation. */
+struct iq_dc {
+    double i, q, step;
+    unsigned count, warmup;
+};
+size_t iq_dc_size(void);
+void iq_dc_init(struct iq_dc *dc, double rate);
+void iq_dc_remove(struct iq_dc *dc, uint8_t *lanes, size_t samples, int wide);
+void iq_dc_float(struct iq_dc *dc, const float *in, float *out, size_t samples);
+
+/* Keeping only the high byte would reintroduce a negative half-LSB bias. */
+static inline uint8_t iq_cs8(int16_t x, int round_nearest)
+{
+    if (!round_nearest) return (uint16_t)x >> 8;
+    int v = (x + 128 - (x < 0)) >> 8;
+    return (uint8_t)(v > 127 ? 127 : v);
+}
+
 enum { MAX_FACTOR = 10, IQ_MAX_UP = 64, IQ_MAX_DOWN = 128, FIR_HISTORY = 56 * IQ_MAX_DOWN,
        IQ_BLOCK = 1024, FIR_PAD = 15 };
 struct rational_fir {
@@ -41,6 +59,7 @@ int iq_decimator_ratio(unsigned *up, unsigned *down);
 int iq_decimator_init_rational(struct decimator *s, unsigned up, unsigned down);
 /* UC8 and float return bytes (IQDecimator ABI). CS16 returns complex samples. */
 size_t iq_to_u8_decim(struct decimator *s, const uint8_t *in, uint8_t *out, size_t samples, int wide);
+size_t iq_dc_to_u8_decim(struct decimator *s, struct iq_dc *dc, uint8_t *lanes, uint8_t *out, size_t samples, int wide);
 size_t iq_to_float_decim(struct decimator *s, const uint8_t *in, float *out, size_t samples, int wide);
 size_t iq_to_cs16_decim(struct decimator *s, const uint8_t *in, int16_t *out, size_t samples, int wide);
 #ifdef __cplusplus

@@ -97,6 +97,7 @@ pxs1ud-scan 118M 137M --entropy --dwell 3.0   # 時間エントロピーで微�
 
 - **`rtl_tcp`**: `127.0.0.1:1234` に接続します。サンプルレートを `20000000` Hz に設定すると、`raw20` の符号なし 8 bit I/Q を受信できます。
 - **SoapySDR**: デバイス引数に `driver=pxs1ud` を指定します。20 Msps なら `profile=raw20`、12 bit 取得なら `profile=full12` を選べます。
+- **DC 除去**: Web 音声は既定で有効です。SoapySDR はデバイス引数 `dc_remove=true`、`rtl_tcp` はサーバー起動オプション `--rtl-dc-remove` で有効になります。[AM 受信時の注意点と適用範囲](docs/reference.md#dc-removal)も参照してください。
 
 ```sh
 SoapySDRUtil --find="driver=pxs1ud"
@@ -176,14 +177,14 @@ tuners:
 `SOAPYSDR=yes` でビルドした上流 `flightaware/dump1090`（実行ファイル名 `dump1090`）から、`driver=pxs1ud` で直接 **2.4 Msps `CS16`** を受信できます。既定の `profile=auto` では `full2p4`（PLL2 直接分周 2.4 Msps、12 bit 可逆 `XOR24`、約 **7.2 MB/s**、クライアント側 FIR なし）が選ばれるため、ローカル Unix ソケットだけでなく LAN 経由でも低負荷で動作します。
 
 ```sh
-# 既定（full2p4 / 2.4 Msps 12 bit 直接取得、手動ゲイン最大 41.5 dB）
+# DC 除去を有効化（full2p4 / 2.4 Msps 12 bit 直接取得、手動ゲイン最大 41.5 dB）
 dump1090 --device-type soapy \
-  --device "driver=pxs1ud,endpoint=/run/pxs1ud/pxs1ud-iq.sock" \
+  --device "driver=pxs1ud,endpoint=/run/pxs1ud/pxs1ud-iq.sock,dc_remove=true" \
   --bandwidth 5000000 --quiet --stats
 
 # AGC を使う場合
 dump1090 --device-type soapy \
-  --device "driver=pxs1ud,endpoint=/run/pxs1ud/pxs1ud-iq.sock" \
+  --device "driver=pxs1ud,endpoint=/run/pxs1ud/pxs1ud-iq.sock,dc_remove=true" \
   --bandwidth 5000000 --enable-agc --quiet --stats
 ```
 

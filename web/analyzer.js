@@ -354,13 +354,14 @@ function demodPayload() {
     freq_hz: Math.round(num('demodHz') * 1e6),
     bw_hz: Math.round(num('demodBw') * 1e3),
     squelch_db: num('squelch'),
+    dc_remove: el('dcRemove').checked,
   };
 }
 
-async function syncDemod() {
+async function syncDemod({ checkTuning = true } = {}) {
   if (!running || isBandMode() || !sessionId) return;
   const f = num('demodHz') * 1e6;
-  if (trace && audioEnabled) {
+  if (checkTuning && trace && audioEnabled) {
     const span = trace.df * (trace.db.length - 1);
     const loHz = num('hz') * 1e6;
     const narrow = isNarrowLpf();
@@ -1406,6 +1407,7 @@ for (const id of ['hz', 'demodHz']) {
   };
 }
 el('demodBw').onchange = syncDemod;
+el('dcRemove').onchange = () => syncDemod({ checkTuning: false });
 el('squelch').oninput = () => {
   const v = num('squelch');
   el('squelchVal').textContent = v <= -120 ? 'OFF' : v + 'dB';

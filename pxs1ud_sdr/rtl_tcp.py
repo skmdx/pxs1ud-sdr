@@ -39,6 +39,7 @@ class Settings:
     lna: int = 0
     mixer: int = 0
     lpf: int = 0
+    dc_remove: bool = False
 
     @property
     def tuned(self):
@@ -193,7 +194,8 @@ def receive(settings, client, stop, sender=None):
                                 rate, float(native * up / down))
                 else:
                     u, d = ratio.numerator, ratio.denominator
-            self.convert = iq.IQDecimator(d, up=u).cu8_converter(profile)
+            dc = iq.DCBlocker(native) if settings.dc_remove else None
+            self.convert = iq.IQDecimator(d, up=u).cu8_converter(profile, dc=dc)
 
         def write(self, data):
             if not stop.is_set():
@@ -222,8 +224,8 @@ def receive(settings, client, stop, sender=None):
             tx.send_frame(lambda: silence)
 
 
-def session(client, shutdown, capture, lna=0, mixer=0, lpf=0, default_ppm=0):
-    desired = Settings(lna=lna, mixer=mixer, lpf=lpf, ppm=default_ppm)
+def session(client, shutdown, capture, lna=0, mixer=0, lpf=0, default_ppm=0, dc_remove=False):
+    desired = Settings(lna=lna, mixer=mixer, lpf=lpf, ppm=default_ppm, dc_remove=dc_remove)
     partial = bytearray()
     awaiting_command = True
     deadline = time.monotonic() + 0.28
@@ -458,7 +460,7 @@ def native_session(client, shutdown, capture):
 
 
 def serve(listener, shutdown, capture=receive, native_listener=None, native=native_capture, unix_listener=None,
-          rtl_lna=0, rtl_mixer=0, rtl_lpf=0, rtl_ppm=0):
+          rtl_lna=0, rtl_mixer=0, rtl_lpf=0, rtl_ppm=0, rtl_dc_remove=False):
     """Hand the receiver to the latest accepted connection after the old capture drains."""
 
     def handle(client, is_native, stop):
@@ -470,7 +472,7 @@ def serve(listener, shutdown, capture=receive, native_listener=None, native=nati
                         client.sendall(wire.line(dict(event="error", id=last_id, cause="preempted",
                                                       reason="receiver taken over by a newer connection")))
                 else:
-                    session(client, stop, capture, rtl_lna, rtl_mixer, rtl_lpf, rtl_ppm)
+                    session(client, stop, capture, rtl_lna, rtl_mixer, rtl_lpf, rtl_ppm, rtl_dc_remove)
             except (OSError, ValueError) as exc:
                 LOG.info("client closed: %s", exc)
         LOG.info("idle")
@@ -507,6 +509,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--rtl-tcp-port", "--port", type=int, default=1234)
+    parser.add_argument("--rtl-dc-remove", action="store_true", help="remove DC before RTL-TCP resampling")
     parser.add_argument("--rtl-ppm", type=float, default=os.environ.get("PXS1UD_SDR_RTL_PPM", "0"),
                         help="RTL-TCP tuning correction when client ppm is zero or absent "
                              "(default: PXS1UD_SDR_RTL_PPM or 0)")
@@ -540,7 +543,8 @@ def main():
             if current != iq.VERSION:
                 probe.reload_firmware(request, send, iq.build(args.stock.read_bytes()), previous=current)
         serve(listener, shutdown, native_listener=iq_listener, unix_listener=unix_listener,
-              rtl_lna=args.lna, rtl_mixer=args.mixer, rtl_lpf=args.lpf, rtl_ppm=args.rtl_ppm)
+              rtl_lna=args.lna, rtl_mixer=args.mixer, rtl_lpf=args.lpf, rtl_ppm=args.rtl_ppm,
+              rtl_dc_remove=args.rtl_dc_remove)
 
 
 if __name__ == "__main__":

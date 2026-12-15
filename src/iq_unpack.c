@@ -274,6 +274,54 @@ static int16_t lane(const byte *p, int wide)
     return wide ? (int16_t)((unsigned)p[0] | (unsigned)p[1]<<8) : (int8_t)*p;
 }
 
+size_t iq_dc_size(void) { return sizeof(struct iq_dc); }
+
+void iq_dc_init(struct iq_dc *dc, double rate)
+{
+    /* Match the 65536-sample observation time at 2.4 Msps at all input rates. */
+    double n = fmax(1, round(rate * (65536.0 / 2400000.0)));
+    *dc = (struct iq_dc){.step = 1.0/n, .warmup = (unsigned)n};
+}
+
+static inline void track_dc(struct iq_dc *dc, double i, double q)
+{
+    /* Start with a cumulative mean, then track drift without frame-edge steps. */
+    double step = dc->count < dc->warmup ? 1.0 / ++dc->count : dc->step;
+    dc->i += step * (i - dc->i);
+    dc->q += step * (q - dc->q);
+}
+
+void iq_dc_float(struct iq_dc *dc, const float *in, float *out, size_t samples)
+{
+    for (size_t k = 0; k < 2*samples; k += 2) {
+        track_dc(dc, in[k], in[k+1]);
+        out[k] = in[k] - dc->i;
+        out[k+1] = in[k+1] - dc->q;
+    }
+}
+
+static inline int centered(int value, double mean, int limit)
+{
+    int v = value - (int)lrint(mean);
+    return v < -limit ? -limit : v >= limit ? limit-1 : v;
+}
+
+void iq_dc_remove(struct iq_dc *dc, byte *lanes, size_t samples, int wide)
+{
+    for (size_t k = 0; k < samples; ++k, lanes += wide ? 4 : 2) {
+        int i = lane(lanes, wide), q = lane(lanes + (wide ? 2 : 1), wide);
+        track_dc(dc, i, q);
+        if (wide) {
+            uint16_t a = centered(i, dc->i, 2048), b = centered(q, dc->q, 2048);
+            lanes[0] = a; lanes[1] = a >> 8;
+            lanes[2] = b; lanes[3] = b >> 8;
+        } else {
+            lanes[0] = centered(i, dc->i, 128);
+            lanes[1] = centered(q, dc->q, 128);
+        }
+    }
+}
+
 static void split_lanes(const byte *restrict in, int16_t *restrict i, int16_t *restrict q,
                         size_t count, int wide)
 {
@@ -319,7 +367,7 @@ static int16_t rounded_s16(int32_t acc, unsigned shift)
     return v < INT16_MIN ? INT16_MIN : v > INT16_MAX ? INT16_MAX : (int16_t)v;
 }
 
-enum output_format { UC8, CS16, CF32 };
+enum output_format { UC8, UC8_NEAREST, CS16, CF32 };
 
 static inline void filter_outputs(const struct decimator *s, const int16_t *taps,
                                   const int16_t *in_i, const int16_t *in_q, unsigned n, unsigned average_shift,
@@ -341,8 +389,8 @@ static inline void filter_outputs(const struct decimator *s, const int16_t *taps
         } else {
             byte *dst = out;
             int32_t i = ai[j] >> average_shift, q = aq[j] >> average_shift;
-            dst[at] = wide ? (byte)(((unsigned)rounded_s16(i, 11) >> 8) ^ 128u) : rounded_u8(i);
-            dst[at+1] = wide ? (byte)(((unsigned)rounded_s16(q, 11) >> 8) ^ 128u) : rounded_u8(q);
+            dst[at] = wide ? iq_cs8(rounded_s16(i, 11), format == UC8_NEAREST) ^ 128 : rounded_u8(i);
+            dst[at+1] = wide ? iq_cs8(rounded_s16(q, 11), format == UC8_NEAREST) ^ 128 : rounded_u8(q);
         }
     }
 }
@@ -360,8 +408,10 @@ static size_t decimate(struct decimator *s, const byte *restrict in, void *out,
             for (size_t k = 0; k < 2*samples; ++k) f32[k] = (wide ? lane(in+2*k, 1) : (int8_t)in[k])*scale;
         else if (format == CS16)
             for (size_t k = 0; k < 2*samples; ++k) s16[k] = wide ? lane(in+2*k, 1)*16 : (int8_t)in[k]*256;
+        else if (wide)
+            for (size_t k = 0; k < 2*samples; ++k) u8[k] = iq_cs8(lane(in+2*k, 1)*16, format == UC8_NEAREST) ^ 128;
         else
-            for (size_t k = 0; k < 2*samples; ++k) u8[k] = (byte)((wide ? lane(in+2*k, 1) >> 4 : (int8_t)in[k]) ^ 128);
+            for (size_t k = 0; k < 2*samples; ++k) u8[k] = in[k] ^ 128;
         return 2*samples;
     }
     size_t written = 0;
@@ -399,6 +449,12 @@ static size_t decimate(struct decimator *s, const byte *restrict in, void *out,
         in += 2*count*stride;
     }
     return written;
+}
+
+size_t iq_dc_to_u8_decim(struct decimator *s, struct iq_dc *dc, byte *lanes, byte *out, size_t samples, int wide)
+{
+    iq_dc_remove(dc, lanes, samples, wide);
+    return decimate(s, lanes, out, samples, wide, UC8_NEAREST);
 }
 
 size_t iq_to_u8_decim(struct decimator *s, const byte *in, byte *out, size_t samples, int wide)

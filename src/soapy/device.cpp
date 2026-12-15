@@ -43,7 +43,7 @@ RangeList discrete(const std::vector<double> &values)
 
 struct Config {
     int hz = 100000000, ppm = 0, lna = 0, mixer = 0, pga = 6, lpf = 0;
-    bool agc = true, fast = false;
+    bool agc = true, fast = false, dcRemove = false;
     std::string profile = "auto";
     double requestedRate = 12e6;
     Output output = Output::CF32;
@@ -81,7 +81,7 @@ struct Config {
         return {"\"profile\":\"" + std::string(p.name) + "\",\"hz\":" + std::to_string(hz) + ",\"ppm\":" + std::to_string(ppm)
             + ",\"lna\":" + std::to_string(lna) + ",\"mixer\":" + std::to_string(mixer)
             + ",\"pga\":" + std::to_string(agc ? 0 : pga) + ",\"lpf\":" + std::to_string(lpf)
-            + ",\"fast_tune\":" + (fast ? "true" : "false"), p.up, p.down};
+            + ",\"fast_tune\":" + (fast ? "true" : "false"), p.up, p.down, dcRemove};
     }
 };
 
@@ -120,7 +120,8 @@ class Receiver final : public Device {
         auto plan = next.plan();
         if (stream && stream->connected()) {
             auto current = config.plan();
-            if (plan.fields != current.fields || plan.up != current.up || plan.down != current.down)
+            if (plan.fields != current.fields || plan.up != current.up || plan.down != current.down ||
+                plan.dcRemove != current.dcRemove)
                 stream->restart(plan);
         }
         config = std::move(next);
@@ -131,7 +132,7 @@ class Receiver final : public Device {
 public:
     explicit Receiver(const Kwargs &args) : address(endpoint(args))
     {
-        for (auto key : {"profile", "fast_tune"})
+        for (auto key : {"profile", "fast_tune", "dc_remove"})
             if (args.count(key)) writeSetting(key, args.at(key));
     }
     std::string getDriverKey() const override { return "pxs1ud"; }
@@ -271,6 +272,13 @@ public:
     }
     RangeList getSampleRateRange(int d, size_t c) const override { return discrete(listSampleRates(d,c)); }
 
+    bool hasDCOffsetMode(int d, size_t c) const override { rx(d,c); return true; }
+    bool getDCOffsetMode(int d, size_t c) const override { rx(d,c); return snapshot().dcRemove; }
+    void setDCOffsetMode(int d, size_t c, bool automatic) override
+    {
+        rx(d,c);
+        change([&](Config &s){ s.dcRemove = automatic; });
+    }
     bool hasGainMode(int d, size_t c) const override { rx(d,c); return true; }
     bool getGainMode(int d, size_t c) const override { rx(d,c); return snapshot().agc; }
     void setGainMode(int d, size_t c, bool agc) override { rx(d,c); change([&](Config &s){ s.agc = agc; }); }
@@ -338,13 +346,20 @@ public:
         fast.name = "Fast tune";
         fast.type = ArgInfo::BOOL;
         fast.value = "false";
-        return {profile, fast};
+        ArgInfo dc;
+        dc.key = "dc_remove";
+        dc.name = "Remove I/Q DC offset";
+        dc.type = ArgInfo::BOOL;
+        dc.value = "false";
+        return {profile, fast, dc};
     }
     void writeSetting(const std::string &key, const std::string &value) override
     {
         change([&](Config &s){
             if (key == "profile") s.profile = value;
-            else if (key == "fast_tune" && (value == "true" || value == "false")) s.fast = value == "true";
+            else if (value != "true" && value != "false") throw std::invalid_argument("expected true or false");
+            else if (key == "fast_tune") s.fast = value == "true";
+            else if (key == "dc_remove") s.dcRemove = value == "true";
             else throw std::invalid_argument("unknown receiver setting or value");
         });
     }
@@ -353,6 +368,7 @@ public:
         auto s = snapshot();
         if (key == "profile") return s.profile;
         if (key == "fast_tune") return s.fast ? "true" : "false";
+        if (key == "dc_remove") return s.dcRemove ? "true" : "false";
         throw std::invalid_argument("unknown receiver setting");
     }
 };
