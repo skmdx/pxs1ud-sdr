@@ -25,6 +25,18 @@ void iq_dc_init(struct iq_dc *dc, double rate);
 void iq_dc_remove(struct iq_dc *dc, uint8_t *lanes, size_t samples, int wide);
 void iq_dc_float(struct iq_dc *dc, const float *in, float *out, size_t samples);
 
+/* Estimate image leakage from the uncorrected output of the real FIR.
+ * Use one state per uninterrupted stream, before frequency translation. */
+struct iq_balance {
+    unsigned window, count;
+    double i, q, ii, qq, iq;
+    double mean_i, mean_q, real, imag, gain;
+};
+size_t iq_balance_size(void);
+void iq_balance_init(struct iq_balance *s, double rate);
+void iq_balance_float(struct iq_balance *s, const float *in, float *out, size_t samples);
+void iq_balance_cs16(struct iq_balance *s, int16_t *lanes, size_t samples);
+
 /* Keeping only the high byte would reintroduce a negative half-LSB bias. */
 static inline uint8_t iq_cs8(int16_t x, int round_nearest)
 {
@@ -59,7 +71,10 @@ int iq_decimator_ratio(unsigned *up, unsigned *down);
 int iq_decimator_init_rational(struct decimator *s, unsigned up, unsigned down);
 /* UC8 and float return bytes (IQDecimator ABI). CS16 returns complex samples. */
 size_t iq_to_u8_decim(struct decimator *s, const uint8_t *in, uint8_t *out, size_t samples, int wide);
-size_t iq_dc_to_u8_decim(struct decimator *s, struct iq_dc *dc, uint8_t *lanes, uint8_t *out, size_t samples, int wide);
+/* With balance enabled out must hold two aligned int16_t lanes per output
+ * sample. The converter packs the final UC8 bytes into the same buffer. */
+size_t iq_correct_to_u8_decim(struct decimator *s, struct iq_dc *dc, struct iq_balance *balance,
+                              uint8_t *lanes, uint8_t *out, size_t samples, int wide);
 size_t iq_to_float_decim(struct decimator *s, const uint8_t *in, float *out, size_t samples, int wide);
 size_t iq_to_cs16_decim(struct decimator *s, const uint8_t *in, int16_t *out, size_t samples, int wide);
 #ifdef __cplusplus

@@ -43,7 +43,7 @@ RangeList discrete(const std::vector<double> &values)
 
 struct Config {
     int hz = 100000000, ppm = 0, lna = 0, mixer = 0, pga = 6, lpf = 0;
-    bool agc = true, fast = false, dcRemove = false;
+    bool agc = true, fast = false, dcRemove = false, iqBalance = false;
     std::string profile = "auto";
     double requestedRate = 12e6;
     Output output = Output::CF32;
@@ -81,7 +81,7 @@ struct Config {
         return {"\"profile\":\"" + std::string(p.name) + "\",\"hz\":" + std::to_string(hz) + ",\"ppm\":" + std::to_string(ppm)
             + ",\"lna\":" + std::to_string(lna) + ",\"mixer\":" + std::to_string(mixer)
             + ",\"pga\":" + std::to_string(agc ? 0 : pga) + ",\"lpf\":" + std::to_string(lpf)
-            + ",\"fast_tune\":" + (fast ? "true" : "false"), p.up, p.down, dcRemove};
+            + ",\"fast_tune\":" + (fast ? "true" : "false"), p.up, p.down, dcRemove, iqBalance};
     }
 };
 
@@ -121,7 +121,7 @@ class Receiver final : public Device {
         if (stream && stream->connected()) {
             auto current = config.plan();
             if (plan.fields != current.fields || plan.up != current.up || plan.down != current.down ||
-                plan.dcRemove != current.dcRemove)
+                plan.dcRemove != current.dcRemove || plan.iqBalance != current.iqBalance)
                 stream->restart(plan);
         }
         config = std::move(next);
@@ -132,7 +132,7 @@ class Receiver final : public Device {
 public:
     explicit Receiver(const Kwargs &args) : address(endpoint(args))
     {
-        for (auto key : {"profile", "fast_tune", "dc_remove"})
+        for (auto key : {"profile", "fast_tune", "dc_remove", "iq_balance"})
             if (args.count(key)) writeSetting(key, args.at(key));
     }
     std::string getDriverKey() const override { return "pxs1ud"; }
@@ -279,6 +279,13 @@ public:
         rx(d,c);
         change([&](Config &s){ s.dcRemove = automatic; });
     }
+    bool hasIQBalanceMode(int d, size_t c) const override { rx(d,c); return true; }
+    bool getIQBalanceMode(int d, size_t c) const override { rx(d,c); return snapshot().iqBalance; }
+    void setIQBalanceMode(int d, size_t c, bool automatic) override
+    {
+        rx(d,c);
+        change([&](Config &s){ s.iqBalance = automatic; });
+    }
     bool hasGainMode(int d, size_t c) const override { rx(d,c); return true; }
     bool getGainMode(int d, size_t c) const override { rx(d,c); return snapshot().agc; }
     void setGainMode(int d, size_t c, bool agc) override { rx(d,c); change([&](Config &s){ s.agc = agc; }); }
@@ -351,7 +358,12 @@ public:
         dc.name = "Remove I/Q DC offset";
         dc.type = ArgInfo::BOOL;
         dc.value = "false";
-        return {profile, fast, dc};
+        ArgInfo balance;
+        balance.key = "iq_balance";
+        balance.name = "Automatic I/Q balance";
+        balance.type = ArgInfo::BOOL;
+        balance.value = "false";
+        return {profile, fast, dc, balance};
     }
     void writeSetting(const std::string &key, const std::string &value) override
     {
@@ -360,6 +372,7 @@ public:
             else if (value != "true" && value != "false") throw std::invalid_argument("expected true or false");
             else if (key == "fast_tune") s.fast = value == "true";
             else if (key == "dc_remove") s.dcRemove = value == "true";
+            else if (key == "iq_balance") s.iqBalance = value == "true";
             else throw std::invalid_argument("unknown receiver setting or value");
         });
     }
@@ -369,6 +382,7 @@ public:
         if (key == "profile") return s.profile;
         if (key == "fast_tune") return s.fast ? "true" : "false";
         if (key == "dc_remove") return s.dcRemove ? "true" : "false";
+        if (key == "iq_balance") return s.iqBalance ? "true" : "false";
         throw std::invalid_argument("unknown receiver setting");
     }
 };

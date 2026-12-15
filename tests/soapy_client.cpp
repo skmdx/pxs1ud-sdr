@@ -180,6 +180,10 @@ int main(int argc, char **argv) try
     check(!Device::enumerate(args).empty(), "explicit discovery");
     int format = std::stoi(argv[4]);
     if (mode == "batches") args["profile"] = "raw12";
+    if (mode == "balance") {
+        args["profile"] = "full2p4";
+        args["iq_balance"] = "true";
+    }
     if (mode == "dc") {
         args["profile"] = "full12";
         args["dc_remove"] = "true";
@@ -193,6 +197,8 @@ int main(int argc, char **argv) try
     check(dev && dev->getDriverKey() == "pxs1ud", "module load");
     auto &d = *dev;
     check(d.hasDCOffsetMode(rx, 0) && d.getDCOffsetMode(rx, 0) == (mode == "dc"), "DC mode");
+    check(d.hasIQBalanceMode(rx, 0) && d.getIQBalanceMode(rx, 0) == (mode == "balance"), "I/Q balance mode");
+    if (mode == "balance") d.setSampleRate(rx, 0, 2400000);
     if (mode == "rates") {
         auto info = d.getSettingInfo();
         auto profile = std::find_if(info.begin(), info.end(), [](const ArgInfo &s){ return s.key == "profile"; });
@@ -225,7 +231,8 @@ int main(int argc, char **argv) try
     auto *s = d.setupStream(rx, output);
     if (mode == "find") { d.closeStream(s); return 0; }
     double scale;
-    bool wide = mode == "samples" || mode == "decimate" || mode == "batches" || mode == "dc" ? format == 2 : output != "CS8";
+    bool forced = mode == "samples" || mode == "decimate" || mode == "batches" || mode == "dc" || mode == "balance";
+    bool wide = forced ? format == 2 : output != "CS8";
     check(d.getNativeStreamFormat(rx, 0, scale) == (wide ? "CS16" : "CS8") && scale == (wide ? 32768 : 128),
           "native format/scale");
     std::array<float, 2> spare{};
@@ -254,6 +261,16 @@ int main(int argc, char **argv) try
         decimation(d, s, output, format, std::stoi(argv[7]), std::stod(argv[6]));
         d.closeStream(s); // dump1090 closes its active stream directly.
         return 0;
+    } else if (mode == "balance") {
+        for (int i = 0; i < 120000; ++i) sample(d, s, output);
+        check(sample(d, s, output) == IQ{16384, 0}, "corrected I");
+        check(sample(d, s, output) == IQ{0, 16384}, "corrected Q");
+        d.setIQBalanceMode(rx, 0, false);
+        check(d.readSetting("iq_balance") == "false", "balance disabled");
+        check(sample(d, s, output) == IQ{17408, 512}, "original I/Q");
+        d.writeSetting("iq_balance", "true");
+        check(d.getIQBalanceMode(rx, 0), "balance enabled");
+        check(sample(d, s, output) == IQ{17408, 512}, "balance reset");
     } else if (mode == "dc") {
         check(sample(d, s, output) == IQ{0, 0}, "constant DC");
         check(sample(d, s, output) == (output == "CS8" ? IQ{0,0} : IQ{48,-48}), "DC output rounding");

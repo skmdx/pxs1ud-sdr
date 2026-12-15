@@ -98,6 +98,7 @@ pxs1ud-scan 118M 137M --entropy --dwell 3.0   # 時間エントロピーで微�
 - **`rtl_tcp`**: `127.0.0.1:1234` に接続します。サンプルレートを `20000000` Hz に設定すると、`raw20` の符号なし 8 bit I/Q を受信できます。
 - **SoapySDR**: デバイス引数に `driver=pxs1ud` を指定します。20 Msps なら `profile=raw20`、12 bit 取得なら `profile=full12` を選べます。
 - **DC 除去**: Web 音声は既定で有効です。SoapySDR はデバイス引数 `dc_remove=true`、`rtl_tcp` はサーバー起動オプション `--rtl-dc-remove` で有効になります。[AM 受信時の注意点と適用範囲](docs/reference.md#dc-removal)も参照してください。
+- **[I/Q 不平衡補正](docs/reference.md#iq-balance)** は受信中心の反対側に現れる鏡像を抑えます。Web のライブでは「解析」の「I/Q 不平衡補正」、SoapySDR では `iq_balance=true`、`rtl_tcp` では `--rtl-iq-balance` で有効にできます。既定はすべてオフです。
 
 ```sh
 SoapySDRUtil --find="driver=pxs1ud"

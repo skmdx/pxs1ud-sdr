@@ -276,6 +276,81 @@ static int16_t lane(const byte *p, int wide)
 
 size_t iq_dc_size(void) { return sizeof(struct iq_dc); }
 
+size_t iq_balance_size(void) { return sizeof(struct iq_balance); }
+
+void iq_balance_init(struct iq_balance *s, double rate)
+{
+    *s = (struct iq_balance){.window = (unsigned)fmax(1, round(rate * .05)), .gain = 1};
+}
+
+static void update_balance(struct iq_balance *s)
+{
+    double n = s->window;
+    s->mean_i = s->i / n;
+    s->mean_q = s->q / n;
+    double ii = s->ii - s->mean_i * s->i;
+    double qq = s->qq - s->mean_q * s->q;
+    double iq = s->iq - s->mean_i * s->q;
+    s->i = s->q = s->ii = s->qq = s->iq = 0;
+    s->count = 0;
+
+    /* For circular x and z = x + w conj(x), E[z²]/E[|z|²] = 2w/(1+|w|²).
+     * Use centered moments so enabling balance never requires DC removal.
+     * Reject silence and strongly correlated inputs such as zero-IF AM:
+     * circularity above 0.25 would imply an image stronger than -18 dBc. */
+    double power = ii + qq, re = ii - qq, im = 2 * iq;
+    double mag2 = re*re + im*im;
+    if (power <= 0 || mag2 > power*power/16) {
+        s->real = s->imag = 0;
+        s->gain = 1;
+        return;
+    }
+    double denom = power + sqrt(power*power - mag2);
+    s->real = re / denom;
+    s->imag = im / denom;
+    s->gain = 1 / (1 - s->real*s->real - s->imag*s->imag);
+}
+
+static inline void balance_pair(struct iq_balance *s, double i, double q, double *oi, double *oq)
+{
+    /* Invert the previous window's mixing matrix, preserving the input mean. */
+    double a = i - s->mean_i, b = q - s->mean_q;
+    *oi = s->mean_i + s->gain * ((1 - s->real)*a - s->imag*b);
+    *oq = s->mean_q + s->gain * ((1 + s->real)*b - s->imag*a);
+    s->i += i;
+    s->q += q;
+    s->ii += i*i;
+    s->qq += q*q;
+    s->iq += i*q;
+    if (++s->count == s->window) update_balance(s);
+}
+
+void iq_balance_float(struct iq_balance *s, const float *in, float *out, size_t samples)
+{
+    for (size_t k = 0; k < 2*samples; k += 2) {
+        double i, q;
+        balance_pair(s, in[k], in[k+1], &i, &q);
+        out[k] = (float)i;
+        out[k+1] = (float)q;
+    }
+}
+
+static inline int16_t balance_s16(double value)
+{
+    long v = lrint(value);
+    return v < INT16_MIN ? INT16_MIN : v > INT16_MAX ? INT16_MAX : (int16_t)v;
+}
+
+void iq_balance_cs16(struct iq_balance *s, int16_t *lanes, size_t samples)
+{
+    for (size_t k = 0; k < 2*samples; k += 2) {
+        double i, q;
+        balance_pair(s, lanes[k], lanes[k+1], &i, &q);
+        lanes[k] = balance_s16(i);
+        lanes[k+1] = balance_s16(q);
+    }
+}
+
 void iq_dc_init(struct iq_dc *dc, double rate)
 {
     /* Match the 65536-sample observation time at 2.4 Msps at all input rates. */
@@ -451,10 +526,16 @@ static size_t decimate(struct decimator *s, const byte *restrict in, void *out,
     return written;
 }
 
-size_t iq_dc_to_u8_decim(struct decimator *s, struct iq_dc *dc, byte *lanes, byte *out, size_t samples, int wide)
+size_t iq_correct_to_u8_decim(struct decimator *s, struct iq_dc *dc, struct iq_balance *balance,
+                              byte *lanes, byte *out, size_t samples, int wide)
 {
-    iq_dc_remove(dc, lanes, samples, wide);
-    return decimate(s, lanes, out, samples, wide, UC8_NEAREST);
+    if (dc) iq_dc_remove(dc, lanes, samples, wide);
+    if (!balance) return decimate(s, lanes, out, samples, wide, dc ? UC8_NEAREST : UC8);
+    int16_t *tmp = (int16_t *)out;
+    size_t count = iq_to_cs16_decim(s, lanes, tmp, samples, wide);
+    iq_balance_cs16(balance, tmp, count);
+    for (size_t k = 0; k < 2*count; ++k) out[k] = iq_cs8(tmp[k], 1) ^ 128;
+    return 2*count;
 }
 
 size_t iq_to_u8_decim(struct decimator *s, const byte *in, byte *out, size_t samples, int wide)

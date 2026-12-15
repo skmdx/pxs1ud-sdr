@@ -466,6 +466,9 @@ def _live_records(sock, reader):
 
 
 def measure(endpoint, options):
+    iq_balance = options.get("iq_balance", False)
+    if type(iq_balance) is not bool or (iq_balance and options.get("op") != "stream"):
+        raise ValueError("iq_balance must be a boolean enabled only for live streaming")
     if options.get("op") == "entropy":
         yield from _entropy_sweep(endpoint, options)
         return
@@ -525,6 +528,7 @@ def measure(endpoint, options):
             pcm_buf = bytearray()
             last = 0.0
             converter = iq.IQDecimator(ratio.denominator, up=ratio.numerator)
+            balance = None
             hz, fmt = plan.start, p.wire_format
             demodder = None
             seen_ver = -1
@@ -568,6 +572,7 @@ def measure(endpoint, options):
                                 hz = msg["hz"]
                                 fmt = msg["format"]
                                 fs = wire.sample_rate(msg) * float(ratio)
+                                balance = iq.IQBalancer(fs) if iq_balance else None
                                 periodogram = Spectrum(n, fs, plan.profile, options.get("if_correction", False) or clean_live, plan.lpf)
                                 powers.clear()
                                 cv_ring.clear()
@@ -598,16 +603,15 @@ def measure(endpoint, options):
                                         seen_ver = ver
                                         pcm_buf.clear()
                                     audio_on = cfg.enabled
-                                # Keep the FIR delay line continuous when decimating or demodulating audio.
-                                samples = (
-                                    converter.complex_float(msg["data"], fmt)
-                                    if (ratio != 1 or audio_on)
-                                    else None
-                                )
+                                # Adapt on every sample, even between spectrum updates with audio off.
+                                samples = None
+                                if ratio != 1 or audio_on or balance is not None:
+                                    frame = converter.complex_float(msg["data"], fmt)
+                                    samples = np.frombuffer(frame, np.complex64)
+                                    if balance is not None:
+                                        samples = balance.complex_float(samples)
                                 if audio_on and demodder is not None and samples is not None:
-                                    pcm, last_level, last_open = demodder.process(
-                                        np.frombuffer(samples, np.complex64)
-                                    )
+                                    pcm, last_level, last_open = demodder.process(samples)
                                     if pcm:
                                         pcm_buf.extend(pcm)
                                         if len(pcm_buf) >= 4096:
@@ -621,7 +625,7 @@ def measure(endpoint, options):
                                             pcm_buf.clear()
                                 if sweep or time.monotonic() - last >= 0.09:
                                     buf.extend(
-                                        samples
+                                        memoryview(samples).cast("B")
                                         if samples is not None
                                         else converter.complex_float(msg["data"], fmt)
                                     )

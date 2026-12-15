@@ -56,7 +56,7 @@ def session(listener, mode, endpoint, output="CF32", fmt=1, profile="auto", rate
         def start(**expected):
             nonlocal previous_id
             request = json.loads(src.readline())
-            assert {"up", "down", "factor", "dc_remove"}.isdisjoint(request)
+            assert {"up", "down", "factor", "dc_remove", "iq_balance"}.isdisjoint(request)
             plan = wire.Plan.parse(request)
             assert plan.id > previous_id and plan.op == "stream"
             previous_id = plan.id
@@ -131,6 +131,14 @@ def session(listener, mode, endpoint, output="CF32", fmt=1, profile="auto", rate
             for i in range(boundary+1, len(raw), 127):
                 data(raw[i:i+127])
             stop()
+        elif mode == "balance":
+            period = pack([1088, 32, 32, 960, -1088, -32, -32, -960], 2)
+            for frames in (6, 0, 0):
+                start(profile="full2p4")
+                for _ in range(frames):
+                    data(period * 5000)
+                data(period)
+                stop()
         elif mode == "dc":
             for level in (1024, -1024, 512):
                 start(profile="full12")
@@ -211,6 +219,8 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as unix
         listed = subprocess.check_output([sys.argv[1], "rates", path, profile, "0"], text=True)
         assert sorted(expected) == list(map(int, listed.split())), (profile, listed)
     session(unix, "tone", path)
+    for output in ("CS16", "CS8", "CF32"):
+        session(unix, "balance", path, output, 2)
     for output in ("CS16", "CS8"):
         session(unix, "dc", path, output, 2)
     os.environ["PXS1UD_IQ_ENDPOINT"] = addr

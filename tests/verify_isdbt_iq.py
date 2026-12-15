@@ -373,6 +373,7 @@ def host(work, isdbc_exe):
     verify_spectrum_analyzer(work)
     verify_scanner()
     verify_dc_removal()
+    verify_iq_balance()
     verify_demodulator()
     verify_qam(work, isdbc_exe)
     print("host: I/Q formats, frame validation, warm reload and synthetic QAM to TS passed")
@@ -1191,7 +1192,7 @@ def verify_spectrum_analyzer(work):
             assert [e["event"] for e in events] == ["start", "error"], events
             assert events[-1]["reason"] == str(OSError(errno.ETIMEDOUT, "socket stream write failed"))
             assert "cause" not in events[-1]
-            for options in (dict(op="stream", hz=365_000_000, banks=32),
+            for options in (dict(op="stream", hz=365_000_000, banks=32, iq_balance=True),
                             dict(op="sweep", clean=True, start_hz=365_000_000, stop_hz=366_000_000, dwell_s=0.005)):
                 calls.clear()
                 events = list(analyzer.measure(local_path, dict(options, profile="raw12", fft=4096,
@@ -1258,6 +1259,15 @@ def verify_spectrum_analyzer(work):
     plan = wire.Plan.parse(dict(op="stream", profile="raw12", hz=119_100_000))
     assert plan.fast_tune is False
     start_header = plan.header(plan.start)
+    for opts in [dict(op="stream", iq_balance=v) for v in (0, 1, "true", None)] + [
+        dict(op="sweep", iq_balance=True), dict(op="entropy", iq_balance=True)
+    ]:
+        try:
+            next(analyzer.measure("local", opts))
+        except ValueError as exc:
+            assert "iq_balance" in str(exc)
+        else:
+            raise AssertionError(f"accepted invalid I/Q balance setting {opts!r}")
     for bad in (0, 1, "true", None):
         try:
             wire.Plan.parse(dict(op="stream", hz=119_100_000, fast_tune=bad))
@@ -1979,6 +1989,37 @@ def verify_scanner():
     assert sa_kept_f == expected_kept, (sa_kept_f, expected_kept)
 
     print("dual-LO scanner planning, spur/ghost/image/harmonic/entropy filtering passed")
+
+
+def verify_iq_balance():
+    # A known gain and phase error plus a constant offset. The first 50 ms
+    # train the estimator, independently of frame boundaries and input rate.
+    for fs in (240_000, 2_400_000):
+        n = fs // 20
+        tone = np.tile(np.array([1, 1j, -1, -1j], np.complex64), n // 2)
+        bias = np.complex64(.25 - .375j)
+        data = tone + np.complex64(.0625 + .03125j) * tone.conj() + bias
+        data.flags.writeable = False
+        block = iq.IQBalancer(fs)
+        parts = np.split(data, [1, 707, n-1, n+3])
+        result = np.concatenate([block.complex_float(x) for x in parts])
+        assert np.array_equal(result, iq.IQBalancer(fs).complex_float(data))
+        assert np.array_equal(result[:n], data[:n])
+        assert np.array_equal(result[n:], tone[n:] + bias)
+        for unsuitable in (tone.real, np.full(n, bias)):
+            block.complex_float(unsuitable)
+            assert np.array_equal(block.complex_float(data[:n]), data[:n])
+
+    # Same error in XOR24, corrected before conversion to unsigned 8 bit.
+    pattern = [[1088, 32], [32, 960], [-1088, -32], [-32, -960]]
+    frame = xor24(np.tile(pattern, (1500, 1)))
+    convert = iq.IQDecimator(1).cu8_converter(
+        iq.PROFILES["full2p4"], balance=iq.IQBalancer(2_400_000))
+    for _ in range(20):
+        assert bytes(convert(frame)) == bytes([196,130,130,188,60,126,126,68]) * 1500
+    assert bytes(convert(frame)) == bytes([192,128,128,192,64,128,128,64]) * 1500
+    clipped = xor24(np.array([[0, 2047], [0, -2048]] * 2))
+    assert bytes(convert(clipped))[1::2] == bytes([255,0,255,0])
 
 
 def verify_dc_removal():

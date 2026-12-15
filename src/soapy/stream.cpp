@@ -70,6 +70,7 @@ void RxStream::start(const StreamPlan &plan)
     effectiveRate = 0;
     send("{\"op\":\"stream\",\"id\":" + std::to_string(++id) + "," + plan.fields + "}\n");
     dcRemove = plan.dcRemove;
+    iqBalance = plan.iqBalance;
     worker = std::thread(&RxStream::receive, this, plan.up, plan.down);
     running = true;
     if (!changed.wait_for(lock, controlTimeout, [this]{ return effectiveRate || !running; }) || !effectiveRate)
@@ -145,6 +146,7 @@ void RxStream::receive(unsigned up, unsigned down)
         std::array<int16_t, 65536 + 12> filtered;
         decimator fir;
         iq_dc dc;
+        iq_balance balance;
         if (iq_decimator_init_rational(&fir, up, down)) throw std::logic_error("invalid FIR ratio");
         for (;;) {
             Record record(input);
@@ -164,8 +166,10 @@ void RxStream::receive(unsigned up, unsigned down)
                     throw std::runtime_error("invalid native start");
                 format = int(f);
                 if (dcRemove) iq_dc_init(&dc, double(num) / den);
+                double rate = double(num) / den * up / down;
+                if (iqBalance) iq_balance_init(&balance, rate);
                 std::lock_guard lock(mutex);
-                effectiveRate = double(num) / den * up / down;
+                effectiveRate = rate;
                 changed.notify_all();
             } else if (event == "data") {
                 auto n = h.value[LENGTH];
@@ -181,6 +185,7 @@ void RxStream::receive(unsigned up, unsigned down)
                 size_t count = bytes / (wide ? 3 : 2);
                 if (dcRemove) iq_dc_remove(&dc, decoded.data(), count, wide);
                 count = iq_to_cs16_decim(&fir, decoded.data(), filtered.data(), count, wide);
+                if (iqBalance) iq_balance_cs16(&balance, filtered.data(), count);
                 if (count) append(filtered.data(), count);
                 memmove(payload.data(), payload.data() + bytes, carry);
             } else if (event == "terminal") {
@@ -259,7 +264,7 @@ int RxStream::read(void *buffer, size_t count, long timeoutUs)
             memcpy(dst, src, 2 * take * sizeof(int16_t));
         } else if (output == Output::CS8) {
             auto *dst = static_cast<uint8_t *>(buffer) + 2 * copied;
-            for (size_t i = 0; i < 2 * take; ++i) dst[i] = iq_cs8(src[i], dcRemove);
+            for (size_t i = 0; i < 2 * take; ++i) dst[i] = iq_cs8(src[i], dcRemove || iqBalance);
         } else {
             auto *dst = static_cast<float *>(buffer) + 2 * copied;
             for (size_t i = 0; i < 2 * take; ++i) dst[i] = src[i] / 32768.0f;

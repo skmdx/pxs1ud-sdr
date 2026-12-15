@@ -423,6 +423,7 @@ function updateSweepUi() {
   el('cleanWrap').hidden = ent;
   updateWaterfall();
   el('corrWrap').hidden = ent || el('clean').checked;
+  el('iqBalanceWrap').hidden = isBandMode();
   el('avgWrap').hidden = isBandMode();
   el('ref').nextElementSibling.textContent = ent ? 'σ' : 'dBFS/Hz';
   el('range').nextElementSibling.textContent = ent ? 'σ' : 'dB';
@@ -760,6 +761,7 @@ async function start(autoLo = pendingAutoLo) {
     if (!swp) {
       sessionId = 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
       cmd.session = sessionId;
+      cmd.iq_balance = el('iqBalance').checked;
       cmd.demod = demodPayload();
       if (autoLo && !isNarrowLpf()) cmd.auto_lo = true;
       if (num('profile')) cmd.subspan = num('profile');
@@ -1466,7 +1468,7 @@ el('lpf').onchange = () => {
   }
   retune();
 };
-for (const id of ['profile', 'pga', 'lna', 'mixer', 'fft', 'avg', 'corr', 'lo', 'hi', 'step', 'banks', 'dwell', 'zThresh', 'singleLo'])
+for (const id of ['profile', 'pga', 'lna', 'mixer', 'fft', 'avg', 'corr', 'iqBalance', 'lo', 'hi', 'step', 'banks', 'dwell', 'zThresh', 'singleLo'])
   el(id).onchange = () => {
     if (id === 'profile') preferredProfile = el('profile').value;
     if (id === 'lo' || id === 'hi') el('presets').value = '';
