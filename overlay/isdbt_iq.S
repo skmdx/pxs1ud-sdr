@@ -43,6 +43,8 @@
     .equ rf04_mask,124
     .equ saved_rf04,128
     .equ saved_pll2,132
+    .equ clock_generation,136
+    .equ tune_generation,0xf6b25c
     .equ pll2,0x900004
     .equ pll_gate,0x90001c
     .section .entry,"ax"
@@ -69,6 +71,8 @@
     b trim_vco_table
     .section .rf_write,"ax"
     b guard_gain_write
+    .section .shift,"ax"
+    jl tune_pll
 
     .section .probe,"ax"
 start:
@@ -79,6 +83,7 @@ start:
     st r0,[state+rf40_mask]
     st r0,[state+rf04_mask]
     st r0,[state+saved_pll2]
+    st r0,[state+clock_generation]
     st r0,[full_vco_table]
     mov r1,descs+28
     mov_s r2,3
@@ -192,13 +197,40 @@ clock:
     ld.di r0,[timer]
     st_s r0,[r14,12]
     b stock_reply
+/* A repeated frequency can still show the previous RF lock. Request 776
+   increments tune_generation at 0x428b2, even on a same-frequency tune. */
 rfclock:
     brne r13,16,version
-    ldw r0,[0xf6ccb8]
+    ld r1,[tune_generation]
+    ld r2,[state+clock_generation]
+    bl read_pll2_m
+    cmp r1,r2
+    mov.ne r0,-1
     st_s r0,[r14,12]
     b stock_reply
 version:
     b stock_version
+
+/* 0x49438 reloads the default row. When both shifts are unchanged,
+   0x49704 skips the PLL update and the M2 store at 0x49728. Synchronize
+   the row before 0x4a9ec uses it, then publish this tune's generation. */
+tune_pll:
+    push_s blink
+    ld r1,[tune_generation]
+    push_s r1
+    bl stock_pll_shift
+    bl read_pll2_m
+    stw r0,[0xf6ccb8]
+    pop_s r1
+    st r1,[state+clock_generation]
+    pop_s blink
+    j_s [blink]
+    .balign 4
+read_pll2_m:
+    ld.di r0,[pll2]
+    lsr r0,r0,8
+    and r0,r0,0x3ff
+    j_s [blink]
 
 /* Pre-apply or restore the ultra-narrow analog LPF (rf40[30] + rf04[5:3])
    while idle so stock periodic AGC settles against the narrowband signal
@@ -505,8 +537,9 @@ private_clock_ready:
     b report_clocks
 stock_clock_report:
     bl get_clock
+    bl read_pll2_m
+    mov r1,r0
     ld r0,[0xf6cc58]
-    ldw r1,[0xf6ccb8]
     b report_clocks
 configure_pll2:
     ld r0,[0x40240]

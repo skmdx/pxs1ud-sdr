@@ -44,6 +44,7 @@ STREAM, CLOCK, BLOCK = (int.from_bytes(t, "little") for t in (b"BQS4", b"BQT1", 
 RESULT = ("ok", "dma_timeout", "overrun", "busy", "invalid_request", "usb_queue_full", "clock_error", "restore_error")
 DATA = struct.Struct("<IIQIII")
 RF_CLOCK = int.from_bytes(b"BQC1", "little")
+PLL_PENDING = 0xffffffff
 RETUNE = int.from_bytes(b"BQR1", "little")
 FILTER = int.from_bytes(b"BQF1", "little")
 TERMINAL = struct.Struct("<IIQQQQQIIIQIQII")
@@ -522,10 +523,18 @@ def set_narrow_lpf(request, lpf):
 def tuned_rate(request, profile):
     if not profile.uses_tuned_clock:
         return profile.rate
-    tag, multiplier = struct.unpack("<II", request(503, pack(RF_CLOCK, 0)))
-    if tag != RF_CLOCK or not multiplier:
-        raise ClockError("invalid tuner PLL2 readback")
-    return Fraction(2_000_000 * multiplier, 15 * profile.decim)
+    deadline = time.monotonic() + 2
+    while True:
+        tag, multiplier = struct.unpack("<II", request(503, pack(RF_CLOCK, 0)))
+        if tag != RF_CLOCK:
+            raise ClockError("invalid tuner PLL2 reply")
+        if 0 < multiplier <= 0x3ff:
+            return Fraction(2_000_000 * multiplier, 15 * profile.decim)
+        if multiplier != PLL_PENDING:
+            raise ClockError("invalid tuner PLL2 readback")
+        if time.monotonic() >= deadline:
+            raise ClockError("tuner PLL2 update timed out")
+        time.sleep(.01)
 
 
 def acquire(connection, hz, banks, filtering, settle_ms, output, *, streaming=False, stop=None, metadata=None,

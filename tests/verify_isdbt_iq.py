@@ -55,8 +55,8 @@ def verify_source_tree():
         (ROOT / "overlay/isdbt_iq.ld").read_text(),
         fw.assembler_profiles(),
     )
-    assert built == assembled and len(built) == 7354
-    assert sha256(built).hexdigest() == "153f2d58823d441c5a0a895c8a8fc0f289d4d0ba126748b1de16b71c6a6086ff"
+    assert built == assembled and len(built) == 7454
+    assert sha256(built).hexdigest() == "62040130f13d4b8a9dc176c5e1cac2d7f17b448e19452accab5ae701ec6db3f1"
 
 
 def verify_usb_spool(library):
@@ -396,7 +396,9 @@ def verify_delayed_timer_reply():
 
 
 def verify_host_retune():
-    assert fw.VERSION == b"ISDB-IQ27"
+    from unittest.mock import patch
+
+    assert fw.VERSION == b"ISDB-IQ28"
     p = iq.PROFILES["full2p4"]
     assert p.number == 6 and p.bit_depth == 12 and p.wire_format == iq.XOR24_12BIT
     def shifted_clock(kind, body):
@@ -406,6 +408,20 @@ def verify_host_retune():
     p = iq.PROFILES["full1p05"]
     assert p.number == 7 and p.wire_format == iq.XOR24_12BIT and p.pll2_word == 0x20603f02
     assert probe.tuned_rate(shifted_clock, p) == 1_050_000
+    replies = iter((probe.PLL_PENDING, 92))
+    def pending_clock(kind, body):
+        assert (kind, body) == (503, probe.pack(probe.RF_CLOCK, 0))
+        return probe.pack(probe.RF_CLOCK, next(replies))
+    with patch.object(probe.time, "sleep") as sleep:
+        assert probe.tuned_rate(pending_clock, iq.PROFILES["full12"]) == iq.Fraction(36_800_000, 3)
+        sleep.assert_called_once()
+    replies = iter((probe.PLL_PENDING,))
+    with patch.object(probe.time, "monotonic", side_effect=[0, 3]), np.testing.assert_raises(probe.ClockError):
+        probe.tuned_rate(pending_clock, iq.PROFILES["raw12"])
+    for invalid in (0, 1024):
+        replies = iter((invalid,))
+        with np.testing.assert_raises(probe.ClockError):
+            probe.tuned_rate(pending_clock, iq.PROFILES["fir4"])
     for bad_fmt in (-1, 3, 4):
         with np.testing.assert_raises(ValueError):
             iq.unpack_iq(bytes(4), bad_fmt)
@@ -443,7 +459,6 @@ def verify_host_retune():
 
     # Narrowband LPF (8..11): auto gain pre-applies BQF1, retries on busy, and restores BQF1(0)
     # on early stop; manual PGA skips BQF1 pre-apply completely.
-    from unittest.mock import patch
     for lpf_code, pga_code, busy_once in ((11, 0, False), (8, 0, True), (11, 50, False)):
         fcalls = []
         busy_left = 1 if busy_once else 0
@@ -555,8 +570,8 @@ def verify_archives(work):
                         received=1, overrun=0, wire_format=fmt,
                         effective_sysclk_hz=clock, rate_num=rate.numerator, rate_den=rate.denominator)
             manifest = directory/"capture.json"
-            for version in ("ISDB-IQ26", "ISDB-IQ25", "ISDB-IQ24", "ISDB-IQ23"):
-                if name == "raw20" and version != "ISDB-IQ26":
+            for version in ("ISDB-IQ27", "ISDB-IQ26", "ISDB-IQ25", "ISDB-IQ24", "ISDB-IQ23"):
+                if name == "raw20" and version not in ("ISDB-IQ26", "ISDB-IQ27"):
                     continue
                 if name == "full1p05" and version == "ISDB-IQ23":
                     continue
@@ -2511,7 +2526,8 @@ def disassemble(fd, image, symbols):
     hooks = (("JL", "start"), ("B.", "ts_geometry"), ("MOV_S r0", "tx_done"),
              ("JL", "diag_gate"), ("B.", "fixed_ts_size"), ("B.", "demod_guard"),
              ("BEQ.", "select_503"), ("B.", "demod_tick"),
-             ("B.", "select_vco_table"), ("B.", "trim_vco_table"), ("B.", "guard_gain_write"))
+             ("B.", "select_vco_table"), ("B.", "trim_vco_table"), ("B.", "guard_gain_write"),
+             ("JL", "tune_pll"))
     for (pc, size), (name, target) in zip(fw.HOOKS, hooks, strict=True):
         op = instructions(pc, size)[pc]
         assert op.startswith(name) and int(op.split("0x")[-1], 16) == symbols[target], (hex(pc), op)
@@ -2530,7 +2546,7 @@ def disassemble(fd, image, symbols):
             dest = int(target[1], 16)
             if dest not in tail:
                 externals.add(dest)
-    assert externals == {0x445f0, 0x425c8, 0x505e4, 0x509c6, 0xb64, 0xb94, 0x10d0, 0x9260, 0x4f4c0, 0x46068, 0x4c564, 0x4dbf8, 0x47194, 0x4915a, 0x491b6, 0x4367e, 0x50d62, 0x50d54, 0x50da0, 0x440c8, 0x40dac, 0x451d4, 0x451a8, 0x453c8, 0x454ac, 0x454b0}, externals
+    assert externals == {0x445f0, 0x425c8, 0x505e4, 0x509c6, 0xb64, 0xb94, 0x10d0, 0x9260, 0x4f4c0, 0x46068, 0x4c564, 0x4dbf8, 0x47194, 0x4915a, 0x491b6, 0x4367e, 0x50d62, 0x50d54, 0x50da0, 0x440c8, 0x40dac, 0x451d4, 0x451a8, 0x453c8, 0x454ac, 0x454b0, 0x49390}, externals
 
 
 LOOPS = (("pack_full_range", "full_range_last"),
@@ -2740,6 +2756,7 @@ def firmware(language, image, syms):
     m.word(state + syms["rf40_mask"], 0xffffffff)
     m.word(state + syms["rf04_mask"], 0xffffffff)
     m.word(state + syms["saved_pll2"], 0xffffffff)
+    m.word(state + syms["clock_generation"], 0xffffffff)
     policy = syms["full_vco_table"]
     m.word(policy, 1)
     m.write(desc, b"\xaa" * 128)
@@ -2749,6 +2766,7 @@ def firmware(language, image, syms):
     assert m.request(503) == fw.VERSION
     assert m.word(policy) == 0
     assert m.word(state + syms["saved_pll2"]) == 0
+    assert m.word(state + syms["clock_generation"]) == 0
     assert all(m.word(state + syms[mask]) == 0 for mask in ("gain_mask", "rf40_mask", "rf04_mask"))
     # Exercise both outcomes of the stock AFC mode comparison before DMA.
     # Its digital path must still run, even for modes that used to retune RF.
@@ -2878,7 +2896,8 @@ def firmware(language, image, syms):
     timer = syms["timer"]
     m.word(timer, 0x12345678)
     assert m.request(503, pack(probe.CLOCK, 0)) == pack(probe.CLOCK, 0x12345678)
-    m.word(0xf6ccb8, 0x1234005c)
+    m.word(0x900004, 0x200c5c02)
+    m.word(0xf6ccb8, 0x1234005a)
     assert m.request(503, pack(probe.RF_CLOCK, 0)) == pack(probe.RF_CLOCK, 92)
     # Run the actual 0x40dac PLL programming and latch sequence. Supply the
     # hardware lock bit and check the reply through the stock USB dispatcher.
@@ -3005,10 +3024,29 @@ def firmware(language, image, syms):
         assert m.reg("r0") == (0 if size == 1880 else 0xffffffff)
     m.word(0xf68524, 6)
     m.write(0xf6791c, struct.pack("<H", 0x2270))
-    for hz in (758000000, 770000000, 786500000, 803000000):
+    # Run stock 776, including consecutive shifts and an identical frequency.
+    # Model 0x49390 returning with a stale row as on the 0x49704 early exit.
+    tunes = ((758000000, 90), (770000000, 102), (629142857, 92), (539142857, 92),
+             (539142857, 92), (786500000, 90), (803000000, 90))
+    for generation, (hz, active) in enumerate(tunes, 1):
         assert m.request(776, pack(hz, 8, 12000000, 0)) == bytes(4)
         assert m.word(0xf6b258) == hz
-    m.word(0xf6cd1c, hz)  # tune task applied the request
+        assert m.word(0xf6b25c) == generation
+        assert m.request(503, pack(probe.RF_CLOCK, 0)) == pack(probe.RF_CLOCK, probe.PLL_PENDING)
+        m.word(0xf6cd1c, hz)
+        m.enter(0x4da9c)
+        m.reg("r0", hz)
+        m.until(0x49390)
+        assert m.reg("r0") == hz
+        pll = 0x200c0002 | active << 8
+        m.word(0x900004, pll)
+        m.word(0xf6ccb8, 0x1234005a)
+        m.jump(m.reg("blink"))
+        m.until(0x4daa4)
+        assert m.reg("sp") == STACK and m.word(state + syms["clock_generation"]) == generation
+        assert m.word(0xf6ccb8) == 0x12340000 | active
+        assert m.word(0x900004) == pll
+        assert m.request(503, pack(probe.RF_CLOCK, 0)) == pack(probe.RF_CLOCK, active)
     saved = {DMA: 0x116, DMA + 0x14: 0xf68704, DMA + 0x18: 0xf69704,
              DMA + 0x30: 1024, DMA + 0x34: 24, DMA + 0x40: 4, TAP: 17, MUX: 0}
     for addr, value in saved.items():
@@ -3090,6 +3128,8 @@ def firmware(language, image, syms):
         pll2_writes = []
         gate = 0x23 if fault == "gate_off" else 0x33
         stock_m = (original_pll2 >> 8) & 0x3ff
+        if p.uses_tuned_clock:
+            m.word(0x900004, original_pll2)
         if p.pll2_word:
             m.word(0x40240, 16_000_000 if fault == "xtal" else 12_000_000)
             m.word(0x900004, original_pll2)
@@ -3151,6 +3191,8 @@ def firmware(language, image, syms):
                 assert (m.reg("r1"),m.reg("r2")) == (0x52990,21)
             selectors.append(sel)
             reject = (fault=="apply" and sel==11) or (fault=="restore" and sel==8)
+            if not reject and (sel != 12 or name == "raw16"):
+                m.word(0x900004, 0x200c0002 | {8: 90, 11: 111, 12: 122}[sel] << 8)
             m.reg("r0", int(not reject))
             m.jump(m.reg("blink"))
 
@@ -3411,6 +3453,8 @@ def firmware(language, image, syms):
                     assert (clk, multiplier) == (p.sysclk, (p.pll2_word >> 8) & 1023)
         if code==0:
             assert packed==sent==banks and prod==max(banks,seen) and clk==p.sysclk and 0 < first <= ticks
+            if not p.pll2_word:
+                assert multiplier == (stock_m if p.uses_tuned_clock else p.sysclk // 2_000_000)
             if name in ("raw19", "raw20"):
                 assert not expected and (low,high,total)==(0,0,0) and multiplier==p.sysclk//2000000
             elif fault=="submit_backlog":
@@ -3478,8 +3522,11 @@ def firmware(language, image, syms):
     assert burst("raw12", 241,"queue",lna=5) == (5,0)
     assert burst("full12", 1,stock_update=True) == (0,0)
     assert burst("raw14", 1,"readback",lna=2) == (6,8)
+    # Even with a stale target row the DMA report must reflect hardware.
+    m.word(0xf6ccb8, 0x1234005a)
+    assert burst("full12", 1, original_pll2=0x200c5c02) == (0, 0)
     m.word(0xf6ccb8, 0x12340066)
-    assert burst("raw12", 1) == (0, 0)
+    assert burst("raw12", 1, original_pll2=0x200c6602) == (0, 0)
     assert m.word(0xf6ccb8) == 0x12340066
     assert m.request(503, pack(probe.RF_CLOCK, 0)) == pack(probe.RF_CLOCK, 102)
     assert burst("raw14", 1) == (0, 0)

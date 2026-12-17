@@ -14,7 +14,7 @@ BASE = 0x40260
 TAIL = 0x551a4
 LABEL = 0x52d14
 STOCK = b"SMS-ISDBT 07.03.09 RIO"
-VERSION = b"ISDB-IQ27"
+VERSION = b"ISDB-IQ28"
 BAND3_LITERALS = (0x40e12, 0x41be6, 0x4b8d0, 0x50d20)
 UHF_LNA_LITERALS = (0x4174c, 0x4176e, 0x41c4c, 0x41e62, 0x42034, 0x44506)
 # PX-S1UD wires the RF connector only to SMS2270 Pin A10 (UHF LNA), leaving VHF-L/H pins
@@ -52,7 +52,7 @@ SEL11_SYSCLK_LITERAL = 0x4dc48
 STOCK_SHA256 = "054520642d5d09cb7ab7d08dbd6fd9ba9365de56adf2e7d7d06927f9845ff818"
 HOOKS = ((0x40262, 8), (0x425c2, 6), (0x42692, 6), (0x487f2, 8),
          (0x4312c, 4), (0x49156, 4), (0x50250, 4), (0x4367a, 4),
-         (0x50d4e, 6), (0x440c4, 4), (0x454ac, 4))
+         (0x50d4e, 6), (0x440c4, 4), (0x454ac, 4), (0x4da9c, 8))
 
 
 def _transfer_macros():

@@ -24,6 +24,7 @@ stock_lna_table = 0xf6cea8;
 stock_mixer_table = 0x53470;
 stock_masked_write = 0x454ac;
 stock_merge_fields = 0x454b0;
+stock_pll_shift = 0x49390;
 full_vco_table = state + 0xfc;
 irq_lock = 0xb64;
 irq_unlock = 0xb94;
@@ -42,11 +43,13 @@ SECTIONS {
     .rf_tune 0x50d4e : AT(44) { *(.rf_tune) }
     .rf_trim 0x440c4 : AT(50) { *(.rf_trim) }
     .rf_write 0x454ac : AT(54) { *(.rf_write) }
-    .probe 0x551a4 : AT(58) { *(.probe) }
+    .shift 0x4da9c : AT(58) { *(.shift) }
+    .probe 0x551a4 : AT(66) { *(.probe) }
     ASSERT(SIZEOF(.entry)==8 && SIZEOF(.ts)==6 && SIZEOF(.callback)==6
         && SIZEOF(.diag)==8 && SIZEOF(.resize)==4 && SIZEOF(.demod)==4
         && SIZEOF(.version)==4 && SIZEOF(.demod_tick)==4
-        && SIZEOF(.rf_tune)==6 && SIZEOF(.rf_trim)==4 && SIZEOF(.rf_write)==4, "wrong hook width")
+        && SIZEOF(.rf_tune)==6 && SIZEOF(.rf_trim)==4 && SIZEOF(.rf_write)==4
+        && SIZEOF(.shift)==8, "wrong hook width")
     ASSERT(profile_fir4_ring_end <= profile_fir4_slots_start, "low-rate DMA/TX overlap")
     ASSERT(profile_raw12_ring_end <= dccm+8192 && profile_raw14_ring_end <= dccm+8192,
            "wideband DMA outside borrowed pages")
