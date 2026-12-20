@@ -2184,7 +2184,10 @@ def verify_spur_filter():
     tones = carrier(np.arange(300) / float(p.rate), 8000 * np.array(harmonics)[:, None])
     cycle = 20 * tones[0] + 80 * tones[1:].sum(axis=0)
     lanes = np.rint(cycle.view("d").reshape(-1, 2)).astype("<i2")
-    out = apply(p, 425e6, np.tile(lanes, (1600, 1)))
+    stream = np.tile(lanes, (1600, 1))
+    out = apply(p, 425e6, stream)
+    # Split the stream with all four pole groups active, including one-sample chunks.
+    assert np.array_equal(out, apply(p, 425e6, stream, [200001, 200002, 300007, len(stream)-1]))
     amplitudes = abs(tones.conj() @ out[-30000:].reshape(-1, 300).mean(axis=0) / 300)
     assert abs(amplitudes[0] - 20) < 1 and max(amplitudes[1:]) < 8, amplitudes
 

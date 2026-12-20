@@ -184,6 +184,7 @@ class IQDecimator:
                 or self.lib.iq_decimator_init_rational(self.state, up, factor)):
             raise ValueError(f"unsupported resampling ratio {up}/{factor}")
         self.up, self.factor = up, factor
+        self._lanes = self._floats = None
 
     def _capacity(self, samples):
         return (samples * self.up + self.factor - 1) // self.factor
@@ -224,14 +225,18 @@ class IQDecimator:
     def complex_float(self, wire, fmt, *, spur=None) -> bytes:
         samples = _wire_samples(len(wire), fmt)
         wide = fmt == XOR24_12BIT
-        lanes = ctypes.create_string_buffer(samples * (4 if wide or spur else 2))
-        _unpack_into(wire, fmt, lanes)
+        size = samples * (4 if wide or spur else 2)
+        if self._lanes is None or len(self._lanes) < size:
+            self._lanes = ctypes.create_string_buffer(size)
+        capacity = 8 * self._capacity(samples)
+        if self._floats is None or len(self._floats) < capacity:
+            self._floats = ctypes.create_string_buffer(capacity)
+        _unpack_into(wire, fmt, self._lanes)
         if spur:
-            spur.apply(lanes, samples, wide)
+            spur.apply(self._lanes, samples, wide)
             wide = True
-        out = ctypes.create_string_buffer(8 * self._capacity(samples))
-        n = self.lib.iq_to_float_decim(self.state, lanes, out, samples, wide)
-        return memoryview(out).cast("B")[:n].tobytes()
+        n = self.lib.iq_to_float_decim(self.state, self._lanes, self._floats, samples, wide)
+        return memoryview(self._floats).cast("B")[:n].tobytes()
 
 
 def qualification_length(rate):
