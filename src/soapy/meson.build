@@ -14,7 +14,7 @@ profiles = custom_target(
   env: {'PYTHONPATH': meson.project_source_root(), 'PYTHONDONTWRITEBYTECODE': '1'},
 )
 soapy_module = shared_module(
-  'pxs1udSupport', ['device.cpp', 'stream.cpp', '../native_wire.c', '../iq_unpack.c', profiles],
+  'pxs1udSupport', ['device.cpp', 'stream.cpp', '../native_wire.c', '../iq_unpack.c', '../iq_spur.c', profiles],
   include_directories: include_directories('..'), c_args: cpu_args,
   dependencies: [soapy_dep, m_dep, dependency('threads')], override_options: ['cpp_std=c++17'],
   gnu_symbol_visibility: 'hidden', install: true, install_dir: module_dir,

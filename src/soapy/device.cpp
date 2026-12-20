@@ -17,7 +17,15 @@
 namespace {
 using namespace SoapySDR;
 using Names = std::vector<std::string>;
-struct Profile { const char *name; unsigned down; double rate; int bits; unsigned rationalPriority; unsigned up = 1; };
+struct Profile {
+    const char *name;
+    unsigned down;
+    double rate;
+    int bits;
+    unsigned rationalPriority;
+    NativeTiming timing;
+    unsigned up = 1;
+};
 #include "profiles.inc"
 constexpr double bandwidths[] = {0, 1.8e6, 3.4e6, 5e6, 7.2e6, 10e6, 10.8e6, 11.4e6,
                                  282e3, 346e3, 392e3, 486e3};
@@ -43,7 +51,7 @@ RangeList discrete(const std::vector<double> &values)
 
 struct Config {
     int hz = 100000000, ppm = 0, lna = 0, mixer = 0, pga = 6, lpf = 0;
-    bool agc = true, fast = false, dcRemove = false, iqBalance = false;
+    bool agc = true, fast = false, dcRemove = false, iqBalance = false, spurFilter = false;
     std::string profile = "auto";
     double requestedRate = 12e6;
     Output output = Output::CF32;
@@ -62,8 +70,12 @@ struct Config {
             if (!p.rationalPriority || requestedRate > p.rate) continue;
             if (rational.name && p.rationalPriority >= rational.rationalPriority) continue;
             unsigned up = unsigned(std::round(requestedRate)), down = unsigned(p.rate);
-            if (!iq_decimator_ratio(&up, &down))
-                rational = {p.name, down, p.rate * up / down, p.bits, p.rationalPriority, up};
+            if (!iq_decimator_ratio(&up, &down)) {
+                rational = p;
+                rational.down = down;
+                rational.up = up;
+                rational.rate = p.rate * up / down;
+            }
         }
         if (!best) throw std::invalid_argument("unknown I/Q profile: " + profile);
         return rational.name ? rational : *best;
@@ -81,7 +93,7 @@ struct Config {
         return {"\"profile\":\"" + std::string(p.name) + "\",\"hz\":" + std::to_string(hz) + ",\"ppm\":" + std::to_string(ppm)
             + ",\"lna\":" + std::to_string(lna) + ",\"mixer\":" + std::to_string(mixer)
             + ",\"pga\":" + std::to_string(agc ? 0 : pga) + ",\"lpf\":" + std::to_string(lpf)
-            + ",\"fast_tune\":" + (fast ? "true" : "false"), p.up, p.down, dcRemove, iqBalance};
+            + ",\"fast_tune\":" + (fast ? "true" : "false"), p.up, p.down, dcRemove, iqBalance, spurFilter, p.timing};
     }
 };
 
@@ -121,7 +133,8 @@ class Receiver final : public Device {
         if (stream && stream->connected()) {
             auto current = config.plan();
             if (plan.fields != current.fields || plan.up != current.up || plan.down != current.down ||
-                plan.dcRemove != current.dcRemove || plan.iqBalance != current.iqBalance)
+                plan.dcRemove != current.dcRemove || plan.iqBalance != current.iqBalance ||
+                plan.spurFilter != current.spurFilter)
                 stream->restart(plan);
         }
         config = std::move(next);
@@ -132,7 +145,7 @@ class Receiver final : public Device {
 public:
     explicit Receiver(const Kwargs &args) : address(endpoint(args))
     {
-        for (auto key : {"profile", "fast_tune", "dc_remove", "iq_balance"})
+        for (auto key : {"profile", "fast_tune", "dc_remove", "iq_balance", "spur_filter"})
             if (args.count(key)) writeSetting(key, args.at(key));
     }
     std::string getDriverKey() const override { return "pxs1ud"; }
@@ -363,7 +376,12 @@ public:
         balance.name = "Automatic I/Q balance";
         balance.type = ArgInfo::BOOL;
         balance.value = "false";
-        return {profile, fast, dc, balance};
+        ArgInfo spur;
+        spur.key = "spur_filter";
+        spur.name = "Suppress clock and USB spurs";
+        spur.type = ArgInfo::BOOL;
+        spur.value = "false";
+        return {profile, fast, dc, balance, spur};
     }
     void writeSetting(const std::string &key, const std::string &value) override
     {
@@ -373,6 +391,7 @@ public:
             else if (key == "fast_tune") s.fast = value == "true";
             else if (key == "dc_remove") s.dcRemove = value == "true";
             else if (key == "iq_balance") s.iqBalance = value == "true";
+            else if (key == "spur_filter") s.spurFilter = value == "true";
             else throw std::invalid_argument("unknown receiver setting or value");
         });
     }
@@ -383,6 +402,7 @@ public:
         if (key == "fast_tune") return s.fast ? "true" : "false";
         if (key == "dc_remove") return s.dcRemove ? "true" : "false";
         if (key == "iq_balance") return s.iqBalance ? "true" : "false";
+        if (key == "spur_filter") return s.spurFilter ? "true" : "false";
         throw std::invalid_argument("unknown receiver setting");
     }
 };

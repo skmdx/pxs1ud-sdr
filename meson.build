@@ -63,7 +63,7 @@ rel_libdir_from_pkgmoddir = fs.relative_to(pkglibdir, pkgmoddir)
 
 qam_lib = shared_library(
   'pxs1ud_qam',
-  ['src/isdbc_native.c', 'src/iq_unpack.c'],
+  ['src/isdbc_native.c', 'src/iq_unpack.c', 'src/iq_spur.c'],
   c_args: cpu_args,
   dependencies: [m_dep],
   install: true,
@@ -98,7 +98,7 @@ if get_option('isdbc')
   )
   qam_core = static_library(
     'pxs1ud_qam_core',
-    ['src/isdbc_native.c', 'src/iq_unpack.c'],
+    ['src/isdbc_native.c', 'src/iq_unpack.c', 'src/iq_spur.c'],
     c_args: cpu_args,
     install: false,
   )

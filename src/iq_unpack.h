@@ -15,6 +15,15 @@ enum wire_format { WIRE_OFFSET_PAIRED, WIRE_SIGNED_ROTATED, WIRE_XOR24_12BIT };
 void unpack_xor24(const uint8_t *input, uint8_t *output, size_t size);
 void unpack_paired(const uint8_t *input, uint8_t *output, size_t size, int format);
 
+/* One heap-backed state per continuous native stream. Apply in place before
+ * the FIR. Even for signed byte input, reserve four bytes per complex sample.
+ * The result is always a pair of signed 12-bit lanes in little-endian words. */
+struct iq_spur;
+size_t iq_spur_size(void);
+int iq_spur_init(struct iq_spur *s, double rate, double tuned_hz, unsigned bank_samples,
+                 unsigned frame_banks, unsigned decim, double bus_clock_hz);
+void iq_spur_apply(struct iq_spur *s, uint8_t *lanes, size_t samples, int wide);
+
 /* One estimator per continuous stream, before any frequency translation. */
 struct iq_dc {
     double i, q, step;
@@ -74,7 +83,7 @@ size_t iq_to_u8_decim(struct decimator *s, const uint8_t *in, uint8_t *out, size
 /* With balance enabled out must hold two aligned int16_t lanes per output
  * sample. The converter packs the final UC8 bytes into the same buffer. */
 size_t iq_correct_to_u8_decim(struct decimator *s, struct iq_dc *dc, struct iq_balance *balance,
-                              uint8_t *lanes, uint8_t *out, size_t samples, int wide);
+                              struct iq_spur *spur, uint8_t *lanes, uint8_t *out, size_t samples, int wide);
 size_t iq_to_float_decim(struct decimator *s, const uint8_t *in, float *out, size_t samples, int wide);
 size_t iq_to_cs16_decim(struct decimator *s, const uint8_t *in, int16_t *out, size_t samples, int wide);
 #ifdef __cplusplus

@@ -57,12 +57,15 @@ def session(listener, mode, endpoint, output="CF32", fmt=1, profile="auto", rate
             nonlocal previous_id
             request = json.loads(src.readline())
             assert {"up", "down", "factor", "dc_remove", "iq_balance"}.isdisjoint(request)
+            assert "spur_filter" not in request
             plan = wire.Plan.parse(request)
             assert plan.id > previous_id and plan.op == "stream"
             previous_id = plan.id
             for key, value in expected.items():
                 assert getattr(plan, key) == value, (key, value, plan)
             header = plan.header(plan.start)
+            if mode == "spur" and fmt == 1:
+                del header["tuned_hz"]  # Legacy native header.
             if wire.iq.PROFILES[plan.profile].pll2_word:
                 assert (header["format"], header["rate_num"], header["rate_den"]) == (2, wire.iq.PROFILES[plan.profile].rate, 1)
             elif mode in ("samples", "decimate", "batches"):
@@ -131,6 +134,25 @@ def session(listener, mode, endpoint, output="CF32", fmt=1, profile="auto", rate
             for i in range(boundary+1, len(raw), 127):
                 data(raw[i:i+127])
             stop()
+        elif mode == "spur":
+            if fmt == 2:
+                # Only the ppm-corrected LO puts the PLL2 harmonic here.
+                lanes = []
+                for j in range(1792):
+                    angle = 2 * math.pi * 425 * j / 1792
+                    lanes.extend((31 + round(768 * math.cos(angle)), -31 + round(768 * math.sin(angle))))
+                frame = pack(lanes, fmt) * 10
+                start(profile="full1p05", start=424900000, ppm=235)
+                for _ in range(12):
+                    data(frame)
+                stop()
+            else:
+                raw = pack(([40, -9] * 78 + [-32, -9] * 78) * 3, fmt)
+                for _ in range(3):
+                    start(profile="raw14")
+                    data(raw[:7])
+                    data(raw[7:])
+                    stop()
         elif mode == "balance":
             period = pack([1088, 32, 32, 960, -1088, -32, -32, -960], 2)
             for frames in (6, 0, 0):
@@ -221,6 +243,8 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as unix
     session(unix, "tone", path)
     for output in ("CS16", "CS8", "CF32"):
         session(unix, "balance", path, output, 2)
+        for fmt in (1, 2):
+            session(unix, "spur", path, output, fmt)
     for output in ("CS16", "CS8"):
         session(unix, "dc", path, output, 2)
     os.environ["PXS1UD_IQ_ENDPOINT"] = addr

@@ -58,6 +58,10 @@ class Profile:
         return self.words // self.decim
 
     @property
+    def bus_clock_mhz(self):
+        return self.bus_clock.mhz if self.bus_clock else 193
+
+    @property
     def bank_bytes(self):
         return self.bank_samples * self.sample_bytes
 

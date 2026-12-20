@@ -466,9 +466,10 @@ def _live_records(sock, reader):
 
 
 def measure(endpoint, options):
-    iq_balance = options.get("iq_balance", False)
-    if type(iq_balance) is not bool or (iq_balance and options.get("op") != "stream"):
-        raise ValueError("iq_balance must be a boolean enabled only for live streaming")
+    for key in ("iq_balance", "spur_filter"):
+        enabled = options.get(key, False)
+        if type(enabled) is not bool or (enabled and options.get("op") != "stream"):
+            raise ValueError(f"{key} must be a boolean enabled only for live streaming")
     if options.get("op") == "entropy":
         yield from _entropy_sweep(endpoint, options)
         return
@@ -528,7 +529,7 @@ def measure(endpoint, options):
             pcm_buf = bytearray()
             last = 0.0
             converter = iq.IQDecimator(ratio.denominator, up=ratio.numerator)
-            balance = None
+            balance = spur = None
             hz, fmt = plan.start, p.wire_format
             demodder = None
             seen_ver = -1
@@ -571,8 +572,12 @@ def measure(endpoint, options):
                             if e == "start":
                                 hz = msg["hz"]
                                 fmt = msg["format"]
-                                fs = wire.sample_rate(msg) * float(ratio)
-                                balance = iq.IQBalancer(fs) if iq_balance else None
+                                native = wire.sample_rate(msg)
+                                fs = native * float(ratio)
+                                if options.get("spur_filter"):
+                                    spur = iq.SpurFilter(p, native, msg.get("tuned_hz", hz))
+                                if options.get("iq_balance"):
+                                    balance = iq.IQBalancer(fs)
                                 periodogram = Spectrum(n, fs, plan.profile, options.get("if_correction", False) or clean_live, plan.lpf)
                                 powers.clear()
                                 cv_ring.clear()
@@ -605,8 +610,8 @@ def measure(endpoint, options):
                                     audio_on = cfg.enabled
                                 # Adapt on every sample, even between spectrum updates with audio off.
                                 samples = None
-                                if ratio != 1 or audio_on or balance is not None:
-                                    frame = converter.complex_float(msg["data"], fmt)
+                                if ratio != 1 or audio_on or balance is not None or spur is not None:
+                                    frame = converter.complex_float(msg["data"], fmt, spur=spur)
                                     samples = np.frombuffer(frame, np.complex64)
                                     if balance is not None:
                                         samples = balance.complex_float(samples)

@@ -78,6 +78,13 @@ def native(component):
         lib.unpack_xor24.argtypes = [ptr, ptr, size]
         lib.unpack_paired.argtypes = [ptr, ptr, size, ctypes.c_int]
         lib.unpack_xor24.restype = lib.unpack_paired.restype = None
+        lib.iq_spur_size.argtypes = []
+        lib.iq_spur_size.restype = size
+        lib.iq_spur_init.argtypes = [ptr, ctypes.c_double, ctypes.c_double, ctypes.c_uint,
+                                    ctypes.c_uint, ctypes.c_uint, ctypes.c_double]
+        lib.iq_spur_init.restype = ctypes.c_int
+        lib.iq_spur_apply.argtypes = [ptr, ptr, size, ctypes.c_int]
+        lib.iq_spur_apply.restype = None
         lib.iq_dc_size.argtypes = []
         lib.iq_dc_size.restype = size
         lib.iq_dc_init.argtypes = [ptr, ctypes.c_double]
@@ -99,7 +106,7 @@ def native(component):
         lib.iq_decimator_init_rational.restype = ctypes.c_int
         lib.iq_to_u8_decim.argtypes = [ptr, ptr, ptr, size, ctypes.c_int]
         lib.iq_to_u8_decim.restype = size
-        lib.iq_correct_to_u8_decim.argtypes = [ptr, ptr, ptr, ptr, ptr, size, ctypes.c_int]
+        lib.iq_correct_to_u8_decim.argtypes = [ptr, ptr, ptr, ptr, ptr, ptr, size, ctypes.c_int]
         lib.iq_correct_to_u8_decim.restype = size
         lib.iq_to_float_decim.argtypes = [ptr, ptr, ptr, size, ctypes.c_int]
         lib.iq_to_float_decim.restype = size
@@ -116,6 +123,23 @@ def resampling_ratio(up, down):
     if native("qam").iq_decimator_ratio(ctypes.byref(u), ctypes.byref(d)):
         return None
     return u.value, d.value
+
+
+class SpurFilter:
+    """Suppress bank and verified clock tones on one continuous native stream."""
+
+    def __init__(self, profile, rate, tuned_hz):
+        self.lib = native("qam")
+        self.state = ctypes.create_string_buffer(self.lib.iq_spur_size())
+        if self.lib.iq_spur_init(self.state, float(rate), tuned_hz, profile.bank_samples,
+                                 profile.frame_banks(0), profile.decim, profile.bus_clock_mhz * 1e6):
+            raise ValueError("invalid native spur filter parameters")
+
+    def apply(self, lanes, samples, wide):
+        """Filter unpacked lanes in place. Reserve four bytes per sample even for s8."""
+        if ctypes.sizeof(lanes) < samples * 4 or samples < 0:
+            raise ValueError("invalid spur filter buffer size")
+        self.lib.iq_spur_apply(self.state, lanes, samples, wide)
 
 
 class DCBlocker:
@@ -164,16 +188,17 @@ class IQDecimator:
     def _capacity(self, samples):
         return (samples * self.up + self.factor - 1) // self.factor
 
-    def cu8_converter(self, profile, *, dc=None, balance=None):
+    def cu8_converter(self, profile, *, dc=None, balance=None, spur=None):
         """Convert one wire frame. The returned view is valid until the next conversion."""
         fmt = profile.wire_format
         wide = fmt == XOR24_12BIT
         capacity = max(profile.slot_sizes) // profile.sample_bytes
-        lanes = ctypes.create_string_buffer(capacity * (4 if wide else 2))
+        lanes = ctypes.create_string_buffer(capacity * (4 if wide or spur else 2))
         lane = ctypes.c_int16 if balance else ctypes.c_uint8
         out = (lane * (2 * self._capacity(capacity)))()
         dc_state = dc.state if dc else None
         balance_state = balance.state if balance else None
+        spur_state = spur.state if spur else None
         view = memoryview(out).cast("B")
 
         def convert(data):
@@ -182,7 +207,7 @@ class IQDecimator:
                 raise ValueError("wire frame exceeds profile slot size")
             _unpack_into(data, fmt, lanes)
             n = self.lib.iq_correct_to_u8_decim(
-                self.state, dc_state, balance_state, lanes, out, samples, wide)
+                self.state, dc_state, balance_state, spur_state, lanes, out, samples, wide)
             return view[:n]
 
         return convert
@@ -196,12 +221,16 @@ class IQDecimator:
         length = self.lib.iq_to_u8_decim(self.state, lanes, out, samples, int(wide))
         return memoryview(out).cast("B")[:length].tobytes()
 
-    def complex_float(self, wire, fmt) -> bytes:
-        lanes = unpack_iq(wire,fmt)
+    def complex_float(self, wire, fmt, *, spur=None) -> bytes:
+        samples = _wire_samples(len(wire), fmt)
         wide = fmt == XOR24_12BIT
-        samples = len(lanes) // (4 if wide else 2)
+        lanes = ctypes.create_string_buffer(samples * (4 if wide or spur else 2))
+        _unpack_into(wire, fmt, lanes)
+        if spur:
+            spur.apply(lanes, samples, wide)
+            wide = True
         out = ctypes.create_string_buffer(8 * self._capacity(samples))
-        n = self.lib.iq_to_float_decim(self.state,lanes,out,samples,wide)
+        n = self.lib.iq_to_float_decim(self.state, lanes, out, samples, wide)
         return memoryview(out).cast("B")[:n].tobytes()
 
 

@@ -527,10 +527,14 @@ static size_t decimate(struct decimator *s, const byte *restrict in, void *out,
 }
 
 size_t iq_correct_to_u8_decim(struct decimator *s, struct iq_dc *dc, struct iq_balance *balance,
-                              byte *lanes, byte *out, size_t samples, int wide)
+                              struct iq_spur *spur, byte *lanes, byte *out, size_t samples, int wide)
 {
+    if (spur) {
+        iq_spur_apply(spur, lanes, samples, wide);
+        wide = 1;
+    }
     if (dc) iq_dc_remove(dc, lanes, samples, wide);
-    if (!balance) return decimate(s, lanes, out, samples, wide, dc ? UC8_NEAREST : UC8);
+    if (!balance) return decimate(s, lanes, out, samples, wide, dc || spur ? UC8_NEAREST : UC8);
     int16_t *tmp = (int16_t *)out;
     size_t count = iq_to_cs16_decim(s, lanes, tmp, samples, wide);
     iq_balance_cs16(balance, tmp, count);

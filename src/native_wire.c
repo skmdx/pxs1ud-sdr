@@ -150,7 +150,7 @@ static char *wire_string(char **cursor)
 bool parse_header(char *line, wire_header *h)
 {
     static const char *const names[WIRE_FIELDS] = {
-        "id", "hz", "rate_num", "rate_den", "format", "banks",
+        "id", "hz", "tuned_hz", "rate_num", "rate_den", "format", "banks",
         "n", "received", "overrun", "code"
     };
     h->event = h->profile = h->cause = h->reason = NULL;
@@ -196,8 +196,10 @@ bool parse_header(char *line, wire_header *h)
             }
         }
         p = skip_space(p);
-        if (*p == '}')
+        if (*p == '}') {
+            if (h->value[TUNED_HZ] < 0) h->value[TUNED_HZ] = h->value[HZ];
             return h->event && !*skip_space(p + 1);
+        }
         if (*p++ != ',')
             return false;
     }

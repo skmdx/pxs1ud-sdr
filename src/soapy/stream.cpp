@@ -71,7 +71,8 @@ void RxStream::start(const StreamPlan &plan)
     send("{\"op\":\"stream\",\"id\":" + std::to_string(++id) + "," + plan.fields + "}\n");
     dcRemove = plan.dcRemove;
     iqBalance = plan.iqBalance;
-    worker = std::thread(&RxStream::receive, this, plan.up, plan.down);
+    spurFilter = plan.spurFilter;
+    worker = std::thread(&RxStream::receive, this, plan.up, plan.down, plan.timing);
     running = true;
     if (!changed.wait_for(lock, controlTimeout, [this]{ return effectiveRate || !running; }) || !effectiveRate)
         throw std::runtime_error("native stream did not start");
@@ -135,18 +136,20 @@ double RxStream::rate() const
     return effectiveRate;
 }
 
-void RxStream::receive(unsigned up, unsigned down)
+void RxStream::receive(unsigned up, unsigned down, NativeTiming timing)
 {
     int status = SOAPY_SDR_STREAM_ERROR;
     try {
         int format = -1;
         size_t carry = 0;
         std::array<uint8_t, 65536 + 12> payload;
-        std::array<uint8_t, (65536 + 12) * 4 / 3> decoded;
+        std::array<uint8_t, (65536 + 12) * 2> decoded;
         std::array<int16_t, 65536 + 12> filtered;
         decimator fir;
         iq_dc dc;
         iq_balance balance;
+        std::vector<uint8_t> storage(spurFilter ? iq_spur_size() : 0);
+        auto spur = reinterpret_cast<iq_spur *>(storage.data());
         if (iq_decimator_init_rational(&fir, up, down)) throw std::logic_error("invalid FIR ratio");
         for (;;) {
             Record record(input);
@@ -165,8 +168,12 @@ void RxStream::receive(unsigned up, unsigned down)
                 if (format >= 0 || f < WIRE_OFFSET_PAIRED || f > WIRE_XOR24_12BIT || num <= 0 || den <= 0)
                     throw std::runtime_error("invalid native start");
                 format = int(f);
-                if (dcRemove) iq_dc_init(&dc, double(num) / den);
-                double rate = double(num) / den * up / down;
+                double native = double(num) / den;
+                if (spurFilter && iq_spur_init(spur, native, h.value[TUNED_HZ], timing.bankSamples,
+                                               timing.frameBanks, timing.decim, timing.busClockMHz * 1e6))
+                    throw std::runtime_error("invalid native spur filter parameters");
+                if (dcRemove) iq_dc_init(&dc, native);
+                double rate = native * up / down;
                 if (iqBalance) iq_balance_init(&balance, rate);
                 std::lock_guard lock(mutex);
                 effectiveRate = rate;
@@ -183,6 +190,10 @@ void RxStream::receive(unsigned up, unsigned down)
                 if (wide) unpack_xor24(payload.data(), decoded.data(), bytes);
                 else unpack_paired(payload.data(), decoded.data(), bytes, format);
                 size_t count = bytes / (wide ? 3 : 2);
+                if (spurFilter) {
+                    iq_spur_apply(spur, decoded.data(), count, wide);
+                    wide = true;
+                }
                 if (dcRemove) iq_dc_remove(&dc, decoded.data(), count, wide);
                 count = iq_to_cs16_decim(&fir, decoded.data(), filtered.data(), count, wide);
                 if (iqBalance) iq_balance_cs16(&balance, filtered.data(), count);
@@ -264,7 +275,7 @@ int RxStream::read(void *buffer, size_t count, long timeoutUs)
             memcpy(dst, src, 2 * take * sizeof(int16_t));
         } else if (output == Output::CS8) {
             auto *dst = static_cast<uint8_t *>(buffer) + 2 * copied;
-            for (size_t i = 0; i < 2 * take; ++i) dst[i] = iq_cs8(src[i], dcRemove || iqBalance);
+            for (size_t i = 0; i < 2 * take; ++i) dst[i] = iq_cs8(src[i], dcRemove || iqBalance || spurFilter);
         } else {
             auto *dst = static_cast<float *>(buffer) + 2 * copied;
             for (size_t i = 0; i < 2 * take; ++i) dst[i] = src[i] / 32768.0f;

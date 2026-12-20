@@ -10,10 +10,15 @@
 
 enum class Output { CS8, CS16, CF32 };
 
+struct NativeTiming {
+    unsigned bankSamples, frameBanks, decim, busClockMHz;
+};
+
 struct StreamPlan {
     std::string fields;
     unsigned up = 1, down = 1; // Client-side FIR, never sent to the server.
-    bool dcRemove = false, iqBalance = false;
+    bool dcRemove = false, iqBalance = false, spurFilter = false;
+    NativeTiming timing;
 };
 
 // Control operations are serialized by Device. Only the reader and readStream
@@ -35,7 +40,7 @@ public:
 private:
     void send(const std::string &command);
     int stop();
-    void receive(unsigned up, unsigned down);
+    void receive(unsigned up, unsigned down, NativeTiming timing);
     void append(const int16_t *samples, size_t count);
 
     FILE *input = nullptr;
@@ -47,7 +52,7 @@ private:
     std::vector<int16_t> ring;
     size_t head = 0, used = 0, waitTarget = 0;
     bool running = false, stopping = false, overflow = false;
-    bool dcRemove = false, iqBalance = false;
+    bool dcRemove = false, iqBalance = false, spurFilter = false;
     int failure = 0;
     double effectiveRate = 0;
 };

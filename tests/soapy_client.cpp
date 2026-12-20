@@ -180,6 +180,10 @@ int main(int argc, char **argv) try
     check(!Device::enumerate(args).empty(), "explicit discovery");
     int format = std::stoi(argv[4]);
     if (mode == "batches") args["profile"] = "raw12";
+    if (mode == "spur") {
+        args["profile"] = format == 2 ? "full1p05" : "raw14";
+        args["spur_filter"] = "true";
+    }
     if (mode == "balance") {
         args["profile"] = "full2p4";
         args["iq_balance"] = "true";
@@ -198,6 +202,18 @@ int main(int argc, char **argv) try
     auto &d = *dev;
     check(d.hasDCOffsetMode(rx, 0) && d.getDCOffsetMode(rx, 0) == (mode == "dc"), "DC mode");
     check(d.hasIQBalanceMode(rx, 0) && d.getIQBalanceMode(rx, 0) == (mode == "balance"), "I/Q balance mode");
+    check(d.readSetting("spur_filter") == (mode == "spur" ? "true" : "false"), "spur filter setting");
+    if (mode == "spur") {
+        auto info = d.getSettingInfo();
+        check(std::any_of(info.begin(), info.end(), [](const ArgInfo &s) {
+            return s.key == "spur_filter" && s.type == ArgInfo::BOOL && s.value == "false";
+        }), "spur filter setting metadata");
+        d.setSampleRate(rx, 0, format == 2 ? 1050000 : 14800000);
+        if (format == 2) {
+            d.setFrequency(rx, 0, 424900000);
+            d.setFrequencyCorrection(rx, 0, 235);
+        }
+    }
     if (mode == "balance") d.setSampleRate(rx, 0, 2400000);
     if (mode == "rates") {
         auto info = d.getSettingInfo();
@@ -232,7 +248,7 @@ int main(int argc, char **argv) try
     if (mode == "find") { d.closeStream(s); return 0; }
     double scale;
     bool forced = mode == "samples" || mode == "decimate" || mode == "batches" || mode == "dc" || mode == "balance";
-    bool wide = forced ? format == 2 : output != "CS8";
+    bool wide = (forced || mode == "spur") ? format == 2 : output != "CS8";
     check(d.getNativeStreamFormat(rx, 0, scale) == (wide ? "CS16" : "CS8") && scale == (wide ? 32768 : 128),
           "native format/scale");
     std::array<float, 2> spare{};
@@ -261,6 +277,24 @@ int main(int argc, char **argv) try
         decimation(d, s, output, format, std::stoi(argv[7]), std::stod(argv[6]));
         d.closeStream(s); // dump1090 closes its active stream directly.
         return 0;
+    } else if (mode == "spur" && format == 2) {
+        constexpr int count = 1792 * 120;
+        for (int i = 0; i < count - 512; ++i) sample(d, s, output);
+        for (int i = 0; i < 512; ++i) {
+            auto v = sample(d, s, output);
+            if (output == "CS8") check(v == IQ{512, -512}, "spur filter CS8 rounding");
+            else check(std::abs(v[0]-496) < 160 && std::abs(v[1]+496) < 160, "PLL2 suppression and DC");
+        }
+        drained(d, s);
+    } else if (mode == "spur") {
+        for (int run = 0; run < 3; ++run) {
+            if (run) d.writeSetting("spur_filter", run == 1 ? "false" : "true");
+            for (int i = 0; i < 3 * 156; ++i) {
+                float raw = i % 156 < 78 ? 40 : -32;
+                float value = run == 1 || i < 156 ? raw : 4;
+                check(sample(d, s, output) == IQ{value * 256, -9 * 256}, "bank filter restart");
+            }
+        }
     } else if (mode == "balance") {
         for (int i = 0; i < 120000; ++i) sample(d, s, output);
         check(sample(d, s, output) == IQ{16384, 0}, "corrected I");

@@ -41,6 +41,7 @@ class Settings:
     lpf: int = 0
     dc_remove: bool = False
     iq_balance: bool = False
+    spur_filter: bool = False
 
     @property
     def tuned(self):
@@ -197,7 +198,8 @@ def receive(settings, client, stop, sender=None):
                     u, d = ratio.numerator, ratio.denominator
             dc = iq.DCBlocker(native) if settings.dc_remove else None
             balance = iq.IQBalancer(native * u / d) if settings.iq_balance else None
-            self.convert = iq.IQDecimator(d, up=u).cu8_converter(profile, dc=dc, balance=balance)
+            spur = iq.SpurFilter(profile, native, settings.tuned) if settings.spur_filter else None
+            self.convert = iq.IQDecimator(d, up=u).cu8_converter(profile, dc=dc, balance=balance, spur=spur)
 
         def write(self, data):
             if not stop.is_set():
@@ -226,8 +228,10 @@ def receive(settings, client, stop, sender=None):
             tx.send_frame(lambda: silence)
 
 
-def session(client, shutdown, capture, lna=0, mixer=0, lpf=0, default_ppm=0, dc_remove=False, iq_balance=False):
-    desired = Settings(lna=lna, mixer=mixer, lpf=lpf, ppm=default_ppm, dc_remove=dc_remove, iq_balance=iq_balance)
+def session(client, shutdown, capture, lna=0, mixer=0, lpf=0, default_ppm=0,
+            dc_remove=False, iq_balance=False, spur_filter=False):
+    desired = Settings(lna=lna, mixer=mixer, lpf=lpf, ppm=default_ppm,
+                       dc_remove=dc_remove, iq_balance=iq_balance, spur_filter=spur_filter)
     partial = bytearray()
     awaiting_command = True
     deadline = time.monotonic() + 0.28
@@ -462,7 +466,8 @@ def native_session(client, shutdown, capture):
 
 
 def serve(listener, shutdown, capture=receive, native_listener=None, native=native_capture, unix_listener=None,
-          rtl_lna=0, rtl_mixer=0, rtl_lpf=0, rtl_ppm=0, rtl_dc_remove=False, rtl_iq_balance=False):
+          rtl_lna=0, rtl_mixer=0, rtl_lpf=0, rtl_ppm=0, rtl_dc_remove=False, rtl_iq_balance=False,
+          rtl_spur_filter=False):
     """Hand the receiver to the latest accepted connection after the old capture drains."""
 
     def handle(client, is_native, stop):
@@ -474,7 +479,8 @@ def serve(listener, shutdown, capture=receive, native_listener=None, native=nati
                         client.sendall(wire.line(dict(event="error", id=last_id, cause="preempted",
                                                       reason="receiver taken over by a newer connection")))
                 else:
-                    session(client, stop, capture, rtl_lna, rtl_mixer, rtl_lpf, rtl_ppm, rtl_dc_remove, rtl_iq_balance)
+                    session(client, stop, capture, rtl_lna, rtl_mixer, rtl_lpf, rtl_ppm,
+                            rtl_dc_remove, rtl_iq_balance, rtl_spur_filter)
             except (OSError, ValueError) as exc:
                 LOG.info("client closed: %s", exc)
         LOG.info("idle")
@@ -513,6 +519,7 @@ def main():
     parser.add_argument("--rtl-tcp-port", "--port", type=int, default=1234)
     parser.add_argument("--rtl-dc-remove", action="store_true", help="remove DC before RTL-TCP resampling")
     parser.add_argument("--rtl-iq-balance", action="store_true", help="correct I/Q imbalance after RTL-TCP resampling")
+    parser.add_argument("--rtl-spur-filter", action="store_true", help="suppress clock and USB spurs before RTL-TCP resampling")
     parser.add_argument("--rtl-ppm", type=float, default=os.environ.get("PXS1UD_SDR_RTL_PPM", "0"),
                         help="RTL-TCP tuning correction when client ppm is zero or absent "
                              "(default: PXS1UD_SDR_RTL_PPM or 0)")
@@ -547,7 +554,8 @@ def main():
                 probe.reload_firmware(request, send, iq.build(args.stock.read_bytes()), previous=current)
         serve(listener, shutdown, native_listener=iq_listener, unix_listener=unix_listener,
               rtl_lna=args.lna, rtl_mixer=args.mixer, rtl_lpf=args.lpf, rtl_ppm=args.rtl_ppm,
-              rtl_dc_remove=args.rtl_dc_remove, rtl_iq_balance=args.rtl_iq_balance)
+              rtl_dc_remove=args.rtl_dc_remove, rtl_iq_balance=args.rtl_iq_balance,
+              rtl_spur_filter=args.rtl_spur_filter)
 
 
 if __name__ == "__main__":

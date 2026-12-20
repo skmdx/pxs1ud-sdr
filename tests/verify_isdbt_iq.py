@@ -374,6 +374,7 @@ def host(work, isdbc_exe):
     verify_scanner()
     verify_dc_removal()
     verify_iq_balance()
+    verify_spur_filter()
     verify_demodulator()
     verify_qam(work, isdbc_exe)
     print("host: I/Q formats, frame validation, warm reload and synthetic QAM to TS passed")
@@ -759,8 +760,10 @@ def verify_rtl_protocol():
           patch.object(probe, "receiver", return_value=nullcontext((lambda _: fw.VERSION, None, None)))):
         rtl.main()
         assert serve.call_args.kwargs["rtl_ppm"] == 6.66
-        argv.extend(["--rtl-ppm", "-1.5"])
+        assert not serve.call_args.kwargs["rtl_spur_filter"]
+        argv.extend(["--rtl-ppm", "-1.5", "--rtl-spur-filter"])
         rtl.main()
+    assert serve.call_args.kwargs["rtl_spur_filter"]
     assert serve.call_args.kwargs["rtl_ppm"] == -1.5
     assert serve.call_args.kwargs["rtl_lpf"] == 7
 
@@ -798,9 +801,14 @@ def verify_rtl_protocol():
         frame = xor24(np.tile(np.array([1024, -1024], dtype="i2"), (400, 1)))
         output.write(frame[:300])
         output.write(frame[300:])
+        bank = np.tile([512, -256], (340, 1))
+        bank[:170, 0] += 320
+        bank[170:, 0] -= 320
+        output.write(xor24(np.tile(bank, (20, 1))))
 
     def capture(config, client, stop):
         assert (config.lna, config.mixer, config.lpf) == (2, 6, 1)
+        assert config.spur_filter
         assert client.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) == 1
         events.put(("tune", config.tuned, config.rate))
         if config.rate == 1_050_000:
@@ -815,7 +823,8 @@ def verify_rtl_protocol():
     with socket.create_server(("127.0.0.1",0)) as listener:
         address = listener.getsockname()
         thread = threading.Thread(target=rtl.serve, args=(listener,shutdown,capture),
-                                  kwargs={"rtl_lna": 2, "rtl_mixer": 6, "rtl_lpf": 1, "rtl_ppm": 6.66})
+                                  kwargs={"rtl_lna": 2, "rtl_mixer": 6, "rtl_lpf": 1, "rtl_ppm": 6.66,
+                                          "rtl_spur_filter": True})
         thread.start()
         try:
             with socket.create_connection(address,timeout=3) as c:
@@ -835,7 +844,10 @@ def verify_rtl_protocol():
                 assert events.get(timeout=3) == ("tune", 334_999_330, 1_050_000)
                 with c.makefile("rb") as reader:
                     received = reader.read(2*400)
+                    filtered = reader.read(2*340*20)
                 assert received == bytes((192, 64)) * 400
+                assert filtered[:2] == bytes((180, 112))
+                assert abs(np.frombuffer(filtered[-680:], "u1").astype(int).reshape(-1, 2) - [160, 112]).max() <= 3
                 c.sendall(rtl.COMMAND.pack(1,788_000_000)+rtl.COMMAND.pack(2,14_800_000))
                 assert events.get(timeout=3)==("idle",)
                 assert events.get(timeout=3)==("tune",787_998_424,14_800_000)
@@ -1041,6 +1053,7 @@ def verify_analyzer_ui():
             worker.join()
     ids = re.findall(r'\bid="([^"]+)"', html)
     assert len(ids) == len(set(ids))
+    assert {"spurFilter", "spurFilterWrap"} <= set(ids) and "スプリアス除去" in html
     profiles = html.split('<select id="profile">')[1].split("</select>")[0]
     values = re.findall(r'<option value="([^"]+)"', profiles)
     spans = {str(rate) for rate, (_, factor) in wire.RATES.items() if factor > 1}
@@ -1283,6 +1296,33 @@ def verify_spectrum_analyzer(work):
             assert "iq_balance" in str(exc)
         else:
             raise AssertionError(f"accepted invalid I/Q balance setting {opts!r}")
+    for opts in [dict(op="stream", spur_filter=v) for v in (0, 1, "true", None)] + [
+        dict(op="sweep", spur_filter=True), dict(op="entropy", spur_filter=True)
+    ]:
+        try:
+            next(analyzer.measure("local", opts))
+        except ValueError as exc:
+            assert "spur_filter" in str(exc)
+        else:
+            raise AssertionError(f"accepted invalid spur setting {opts!r}")
+
+    # A tone at the raw12 bank rate must disappear in the live spectrum
+    # even with audio off, and at the demodulator input with audio on.
+    phase = np.arange(204) * (2j * np.pi / 204)
+    bank = np.rint(60 * np.exp(phase).view("d")).astype("i1")
+    frame = rotated_pairs(np.tile(bank, 64))
+    script = [dict(event="ready"), start_header, dict(event="data", data=frame), dict(event="end")]
+    peaks = []
+    for enabled in (False, True):
+        opts = dict(op="stream", profile="raw12", hz=plan.start, fft=1024, spur_filter=enabled)
+        evs, _ = run_recovery_case([script], opts)
+        peaks.append(max(next(e["db"] for e in evs if e["event"] == "spectrum")))
+    assert peaks[0] - peaks[1] > 20, peaks
+    audio = dict(enabled=True, mode="am", freq_hz=plan.start)
+    with patch.object(demod.Demodulator, "process", return_value=(b"", 0, False)) as process:
+        run_recovery_case([script], dict(opts, demod=audio))
+        audio_iq = process.call_args.args[0]
+        assert abs(audio_iq[0]) > .4 and not audio_iq[204:].any()
     for bad in (0, 1, "true", None):
         try:
             wire.Plan.parse(dict(op="stream", hz=119_100_000, fast_tune=bad))
@@ -2004,6 +2044,121 @@ def verify_scanner():
     assert sa_kept_f == expected_kept, (sa_kept_f, expected_kept)
 
     print("dual-LO scanner planning, spur/ghost/image/harmonic/entropy filtering passed")
+
+
+def verify_spur_filter():
+    rng = np.random.default_rng(451)
+
+    def carrier(t, f):
+        return np.exp((2j * np.pi * f) * t)
+
+    def apply(p, hz, lanes, cuts=()):
+        spur = iq.SpurFilter(p, p.rate, hz)
+        result = []
+        for part in np.split(lanes, cuts):
+            buf = ctypes.create_string_buffer(part.tobytes(), 4 * len(part))
+            spur.apply(buf, len(part), p.bit_depth == 12)
+            result.append(np.frombuffer(buf, "<i2"))
+        return np.concatenate(result).astype("f").view("F")
+
+    for p in iq.PROFILES.values():
+        period = p.bank_samples
+        dtype = "<i2" if p.bit_depth == 12 else "i1"
+        scale = 1 if p.bit_depth == 12 else 16
+        bank = np.tile(np.array([11, -7], dtype), (period, 1))
+        bank[:period//2, 0] += 40
+        bank[period//2:, 0] -= 40
+        bias = (11-7j) * scale
+        lanes = np.tile(bank, (7, 1))
+        out = apply(p, 425e6, lanes, [1, period-1, period, 2*period+7])
+        assert out[0] == bias + 40*scale and np.all(out[period:] == bias)
+        assert np.array_equal(out, apply(p, 425e6, lanes))
+        if scale == 16:
+            # The third pass subtracts half a byte-LSB learned from two banks.
+            lanes[:] = 0
+            lanes[period:period+period//2, 0] = 1
+            lanes[period+period//2:2*period, 0] = -1
+            assert apply(p, 425e6, lanes)[2*period] == -8
+
+    # Feed the same signed-byte data through a rational FIR with and without
+    # native-rate cancellation. Its explicit wide-lane equivalent is the oracle.
+    p = iq.PROFILES["raw14"]
+    lanes = rng.integers(-70, 70, (156 * 90, 2), dtype="i1")
+    data = rotated_pairs(lanes)
+    filtered = apply(p, 425e6, lanes).view("f").reshape(-1, 2)
+    wire12 = xor24(filtered.astype("<i2"))
+    expected = iq.IQDecimator(16, up=7).complex_float(wire12, iq.XOR24_12BIT)
+    dec = iq.IQDecimator(16, up=7)
+    spur = iq.SpurFilter(p, p.rate, 425e6)
+    assert b"".join(dec.complex_float(data[j:j+500], p.wire_format, spur=spur)
+                    for j in range(0, len(data), 500)) == expected
+    converter = iq.IQDecimator(16, up=7).cu8_converter(p, spur=iq.SpurFilter(p, p.rate, 425e6))
+    assert np.max(abs(np.frombuffer(converter(data), "u1").astype(int)
+                      - (128 + 128 * np.frombuffer(expected, "f")))) < .51
+
+    # Frequencies are independent of the implementation's PLL arithmetic.
+    # Exercise both signs, an asynchronous microframe clock, and all three
+    # frame harmonics plus the two sidebands around the bank rate.
+    for name, hz, clocks in (
+        ("full12", 1_200_300_000, [-298828.125, 298828.125]),
+        ("full1p05", 425_000_000, [249023.4375, -249023.4375]),
+        ("full2p4", 425_300_000, [96000 * 1.0001, -96000 * .9999, 56000 * .9999]),
+        ("raw14", 425_300_000, [96000 * .9999]),
+    ):
+        p = iq.PROFILES[name]
+        fs = float(p.rate)
+        bank = fs / p.bank_samples
+        frame = bank / p.frame_banks(0)
+        freqs = [bank, -2*bank, *clocks]
+        if name == "full12":
+            freqs += [frame, -2*frame, 3*frame, bank + frame, -bank + frame]
+        if name == "full2p4":
+            freqs += [frame]  # Straddles bins 1 and 2 in the presence of DC.
+        t = np.arange(int(.18*fs)) / fs
+        wanted = 123456.7
+        bias = 40 - 64j
+        z = bias + 160 * carrier(t, wanted)
+        for f in freqs:
+            z += 96 * carrier(t, f)
+        z += rng.normal(size=(len(t), 2)).view("D").ravel() * 12
+        scale = 1 if p.bit_depth == 12 else 16
+        lanes = np.rint(z.view("d").reshape(-1, 2) / scale).astype("<i2" if scale == 1 else "i1")
+        out = apply(p, hz, lanes)
+        cuts = np.sort(rng.integers(len(t), size=173))
+        assert np.array_equal(out, apply(p, hz, lanes, cuts)), name
+        tail = slice(int(.14*fs), None)
+        assert abs(out[tail].mean() - bias) < 1
+        for f in [*freqs, wanted]:
+            ref = carrier(t[tail], f).conj()
+            db = 20*np.log10(abs(np.mean(out[tail]*ref) / np.mean(z[tail]*ref)))
+            assert (abs(db) < .5 if f == wanted else db < -20), (name, f, db)
+
+    # A phase-modulated candidate is not a CW line. A different candidate
+    # silent during the fit must pass when it appears, until a fresh fit.
+    p = iq.PROFILES["full2p4"]
+    t = np.arange(2_400_000) / float(p.rate)
+    spread = carrier(t, 96000) * np.repeat(rng.choice([-1, 1], len(t)//120), 120)
+    am = carrier(t, 160000) * (1 + .6 * np.sin(2*np.pi*40*t))
+    late = carrier(t, -96000) * (t > .12)
+    z = 300 * spread + 400 * late + 300 * am
+    lanes = np.rint(z.view("d").reshape(-1, 2)).astype("<i2")
+    out = apply(p, 425e6, lanes, [15, 200_001, 2_000_002])
+    assert np.array_equal(out, apply(p, 425e6, lanes))
+    for ref in (spread, am, late):
+        sel = slice(400000, 1600000)
+        ratio = abs(np.mean(out[sel]*ref[sel].conj()) / np.mean(z[sel]*ref[sel].conj()))
+        assert abs(20*np.log10(ratio)) < .5
+    assert abs(np.mean(out[-120000:]*late[-120000:].conj())) < 40
+
+    # Seventeen verified lines. Exclude 120 kHz, already a bank harmonic.
+    # The weakest (8 kHz) must pass, even though it is first in bin order.
+    harmonics = [k for k in range(1, 19) if k != 15]
+    tones = carrier(np.arange(300) / float(p.rate), 8000 * np.array(harmonics)[:, None])
+    cycle = 20 * tones[0] + 80 * tones[1:].sum(axis=0)
+    lanes = np.rint(cycle.view("d").reshape(-1, 2)).astype("<i2")
+    out = apply(p, 425e6, np.tile(lanes, (1600, 1)))
+    amplitudes = abs(tones.conj() @ out[-30000:].reshape(-1, 300).mean(axis=0) / 300)
+    assert abs(amplitudes[0] - 20) < 1 and max(amplitudes[1:]) < 8, amplitudes
 
 
 def verify_iq_balance():

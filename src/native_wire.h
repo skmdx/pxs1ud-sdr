@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-enum wire_field { ID, HZ, RATE_NUM, RATE_DEN, FORMAT, BANKS, LENGTH,
+enum wire_field { ID, HZ, TUNED_HZ, RATE_NUM, RATE_DEN, FORMAT, BANKS, LENGTH,
                   RECEIVED, OVERRUN, CODE, WIRE_FIELDS };
 typedef struct {
     const char *event, *profile, *cause, *reason;
