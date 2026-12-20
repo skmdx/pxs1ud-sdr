@@ -99,6 +99,7 @@ pxs1ud-scan 118M 137M --entropy --dwell 3.0   # 時間エントロピーで微�
 - **SoapySDR**: デバイス引数に `driver=pxs1ud` を指定します。20 Msps なら `profile=raw20`、12 bit 取得なら `profile=full12` を選べます。
 - **DC 除去**: Web 音声は既定で有効です。SoapySDR はデバイス引数 `dc_remove=true`、`rtl_tcp` はサーバー起動オプション `--rtl-dc-remove` で有効になります。[AM 受信時の注意点と適用範囲](docs/reference.md#dc-removal)も参照してください。
 - **[I/Q 不平衡補正](docs/reference.md#iq-balance)** は受信中心の反対側に現れる鏡像を抑えます。Web のライブでは「解析」の「I/Q 不平衡補正」、SoapySDR では `iq_balance=true`、`rtl_tcp` では `--rtl-iq-balance` で有効にできます。既定はすべてオフです。
+- **[スプリアス除去](docs/reference.md#spur-filter)** は DMA バンク周期、内部クロック高調波、USB 2.0 マイクロフレームに由来する周期成分・狭帯域スプリアスを抑えます。Web のライブでは「解析」の「スプリアス除去」、SoapySDR では `spur_filter=true`、`rtl_tcp` では `--rtl-spur-filter` で有効にできます。既定はすべてオフです。
 
 ```sh
 SoapySDRUtil --find="driver=pxs1ud"
