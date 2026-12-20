@@ -4,7 +4,7 @@
 #include <math.h>
 #include <string.h>
 
-enum { MAX_BANK = 2040, FFT = 32768, BLOCKS = 32, TONES = 16 };
+enum { MAX_BANK = 2040, FFT = 32768, BLOCKS = 32, TONES = 16, CLOCKS = 3 };
 static const double tau = 6.2831853071795864769;
 
 /* Four independent recurrences at a time, so the compiler can vectorize
@@ -15,7 +15,7 @@ struct poles {
 };
 
 struct iq_spur {
-    double rate, bank_hz, frame_hz, clocks[4], lo;
+    double rate, bank_hz, frame_hz, clocks[CLOCKS], lo;
     unsigned period, phase, banks, warmup;
     float step, mean[2], bins[2 * MAX_BANK];
     unsigned active;
@@ -56,8 +56,7 @@ int iq_spur_init(struct iq_spur *s, double rate, double tuned_hz, unsigned bank_
     s->lo = actual_lo_hz(tuned_hz);
     s->clocks[0] = 12e6;
     s->clocks[1] = rate * 15 * decim;
-    s->clocks[2] = bus_clock_hz;
-    s->clocks[3] = bus_clock_hz / 2;
+    s->clocks[2] = bus_clock_hz / 2; /* Even harmonics cover PLL1 itself. */
 
     unsigned n = s->n = rate < 5e6 ? FFT / 2 : FFT;
     s->blocks = (unsigned)fmax(6, fmin(BLOCKS, ceil(.05 * rate / n)));
@@ -111,7 +110,7 @@ static double candidate(const struct iq_spur *s, double measured)
     for (unsigned i = 0; i < sizeof(lines) / sizeof(*lines); ++i)
         if (lines[i] >= 200 && lines[i] < half && fabs(f - lines[i]) < 4)
             return copysign(lines[i], measured);
-    for (unsigned i = 0; i < 4; ++i) {
+    for (unsigned i = 0; i < CLOCKS; ++i) {
         double clock = s->clocks[i];
         for (int sign = -1; sign <= 1; sign += 2) {
             double harmonic = round((s->lo + sign * f) / clock);
@@ -121,7 +120,9 @@ static double candidate(const struct iq_spur *s, double measured)
         }
     }
     double usb = round(f / 8000) * 8000;
-    return usb < half && fabs(f - usb) <= fmin(250, usb * .0002) ? measured : 0;
+    /* Higher multiples overlap common RF channel spacings. */
+    if (usb < 8000 || usb > 256000 || usb >= half) return 0;
+    return fabs(f - usb) <= usb * .0002 ? measured : 0;
 }
 
 static double complex correlation(const struct iq_spur *s, unsigned k, unsigned lag)
@@ -154,13 +155,40 @@ static double verified_line(const struct iq_spur *s, unsigned k, double noise)
     return coherent > .72 * s->power[k] ? hz : 0;
 }
 
-static void lock_tones(struct iq_spur *s, const double *hz, unsigned count)
+struct peak {
+    double hz;
+    float power;
+};
+
+/* Keep poles separated before forming partial fractions.
+ * Stronger peaks come first, so a losing candidate leaves the list intact. */
+static unsigned insert_peak(struct peak *peaks, unsigned count, struct peak peak)
+{
+    const double min_spacing_hz = 30;
+    unsigned pos = 0;
+    while (pos < count && peaks[pos].power >= peak.power) {
+        if (fabs(peaks[pos].hz - peak.hz) < min_spacing_hz) return count;
+        ++pos;
+    }
+    if (pos == TONES) return count;
+
+    /* A stronger peak can displace a weaker neighbour on either side. */
+    unsigned kept = pos;
+    for (unsigned j = pos; j < count; ++j)
+        if (fabs(peaks[j].hz - peak.hz) >= min_spacing_hz) peaks[kept++] = peaks[j];
+    if (kept < TONES) ++kept;
+    for (unsigned j = kept - 1; j > pos; --j) peaks[j] = peaks[j - 1];
+    peaks[pos] = peak;
+    return kept;
+}
+
+static void lock_tones(struct iq_spur *s, const struct peak *peaks, unsigned count)
 {
     double complex center[TONES], pole[TONES];
     s->gain = 1;
     for (unsigned j = 0; j < count; ++j) {
-        center[j] = cexp(I * tau * hz[j] / s->rate);
-        double width = fmin(15, fabs(hz[j]) / 32);
+        center[j] = cexp(I * tau * peaks[j].hz / s->rate);
+        double width = fmin(15, fabs(peaks[j].hz) / 32);
         pole[j] = center[j] * exp(-tau * width / s->rate);
         s->gain *= (1 - pole[j]) / (1 - center[j]); /* unity at DC */
     }
@@ -178,20 +206,19 @@ static void lock_tones(struct iq_spur *s, const double *hz, unsigned count)
         p->fr[a] = creal(feed);
         p->fi[a] = cimag(feed);
         for (unsigned k = 0; k < s->active; ++k) {
-            if (fabs(hz[j] - s->hz[k]) >= 15) continue;
+            if (fabs(peaks[j].hz - s->hz[k]) >= 15) continue;
             p->i[a] = s->poles[k / LANES].i[k % LANES];
             p->q[a] = s->poles[k / LANES].q[k % LANES];
         }
     }
     memcpy(s->poles, next, sizeof(next));
-    memcpy(s->hz, hz, count * sizeof(*hz));
+    for (unsigned j = 0; j < count; ++j) s->hz[j] = peaks[j].hz;
     s->active = count;
 }
 
 static void refresh(struct iq_spur *s)
 {
-    double next[TONES];
-    float strengths[TONES];
+    struct peak next[TONES];
     unsigned count = 0, mask = s->n - 1;
     for (unsigned k = 1; k < s->n; ++k) {
         float peak = s->power[k];
@@ -211,17 +238,7 @@ static void refresh(struct iq_spur *s)
         double noise = (sum - largest) / (neighbours - 1);
         if (peak < 2 * noise) continue;
         double hz = verified_line(s, k, noise);
-        if (!hz) continue;
-        unsigned pos = 0;
-        while (pos < count && strengths[pos] >= peak) ++pos;
-        if (pos == TONES) continue;
-        if (count < TONES) ++count;
-        for (unsigned j = count - 1; j > pos; --j) {
-            next[j] = next[j - 1];
-            strengths[j] = strengths[j - 1];
-        }
-        next[pos] = hz;
-        strengths[pos] = peak;
+        if (hz) count = insert_peak(next, count, (struct peak){hz, peak});
     }
     lock_tones(s, next, count);
 }

@@ -2052,8 +2052,8 @@ def verify_spur_filter():
     def carrier(t, f):
         return np.exp((2j * np.pi * f) * t)
 
-    def apply(p, hz, lanes, cuts=()):
-        spur = iq.SpurFilter(p, p.rate, hz)
+    def apply(p, hz, lanes, cuts=(), *, rate=None):
+        spur = iq.SpurFilter(p, p.rate if rate is None else rate, hz)
         result = []
         for part in np.split(lanes, cuts):
             buf = ctypes.create_string_buffer(part.tobytes(), 4 * len(part))
@@ -2133,9 +2133,37 @@ def verify_spur_filter():
             db = 20*np.log10(abs(np.mean(out[tail]*ref) / np.mean(z[tail]*ref)))
             assert (abs(db) < .5 if f == wanted else db < -20), (name, f, db)
 
+    p = iq.PROFILES["full2p4"]
+    # Only the first of these 8 kHz multiples belongs to the USB grid.
+    # None coincides with an internal clock or bank harmonic at this LO.
+    t = np.arange(480000) / float(p.rate)
+    offsets = (256000, 264000, 400000, 1000000)
+    z = 200 * carrier(t, np.array(offsets)[:, None]).sum(axis=0)
+    out = apply(p, 425300000, np.rint(z.view("d").reshape(-1, 2)).astype("<i2"))
+    for f in offsets:
+        ref = carrier(t[-120000:], -f)
+        db = 20*np.log10(abs(np.mean(out[-120000:]*ref) / np.mean(z[-120000:]*ref)))
+        assert (db < -20 if f == 256000 else abs(db) < .5), (f, db)
+
+    # Resolve the 72 MHz crystal harmonic and 24 kHz USB line separately
+    # with a synthetic rate (3.90625 Hz/bin). The two signs put the stronger
+    # USB peak first and last in FFT order. Only it should get a pole.
+    fs = 64000
+    t = np.arange(131072) / fs
+    clock = 23986.81640625  # 72 MHz minus the quantized Band 0 LO
+    z = 200 * carrier(t, 24000) + 100 * carrier(t, clock)
+    lanes = np.rint((z + z.conj()).view("d").reshape(-1, 2)).astype("<i2")
+    out = apply(p, 71976013, np.pad(lanes, ((0, 12800), (0, 0))), rate=fs)
+    assert np.isfinite(out).all() and abs(out).max() < 1300
+    assert abs(out[-1000:]).max() < 10  # no sustained ringing after the signal stops
+    tail = out[len(t)-20000:len(t)]
+    for sign in (-1, 1):
+        usb = abs(np.mean(tail * carrier(t[-20000:], -sign * 24000)))
+        nearby = abs(np.mean(tail * carrier(t[-20000:], -sign * clock)))
+        assert usb < 20 and 45 < nearby < 85, (sign, usb, nearby)
+
     # A phase-modulated candidate is not a CW line. A different candidate
     # silent during the fit must pass when it appears, until a fresh fit.
-    p = iq.PROFILES["full2p4"]
     t = np.arange(2_400_000) / float(p.rate)
     spread = carrier(t, 96000) * np.repeat(rng.choice([-1, 1], len(t)//120), 120)
     am = carrier(t, 160000) * (1 + .6 * np.sin(2*np.pi*40*t))
