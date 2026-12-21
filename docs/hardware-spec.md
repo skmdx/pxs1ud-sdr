@@ -158,6 +158,7 @@ flowchart LR
 
 | プロファイル | 公称サンプルレート | バス `PLL1` | サンプル側 `SYSclk` | I/Q ペイロード |
 |---|---:|---:|---:|---:|
+| `full13`（可逆 12 bit） | 13.6 Msps | 272 MHz | 204 MHz | 40.80 MB/s |
 | `full12`（可逆 12 bit） | 12 Msps | 193 MHz | 180 MHz | 36.00 MB/s |
 | `raw14`（8 bit） | 14.8 Msps | 193 MHz | 222 MHz | 29.60 MB/s |
 | `raw16`（8 bit） | 16.2667 Msps | 212 MHz | 244 MHz | 32.53 MB/s |

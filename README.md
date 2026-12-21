@@ -1,6 +1,6 @@
 # pxs1ud-sdr
 
-PLEX **PX-S1UD**（Siano SMS2270 RIO）を広帯域 SDR として使うためのツール群です。基本波の選局範囲は **32.05–1,255.5 MHz** で、8 bit I/Q は `raw20` で最大 **20 Msps**、ADC の 12 bit をそのまま保持する `full12` は公称 **12 Msps** で取得できます。
+PLEX **PX-S1UD**（Siano SMS2270 RIO）を広帯域 SDR として使うためのツール群です。基本波の選局範囲は **32.05–1,255.5 MHz** で、8 bit I/Q は `raw20` で最大 **20 Msps**、ADC の 12 bit をそのまま保持する可逆 `XOR24` は `full13` で最大 **13.6 Msps**（標準クロックの `full12` は公称 **12 Msps**）で取得できます。
 
 - **主な機能**: 生 I/Q の記録・変換、`rtl_tcp` / SoapySDR 配信、Web スペクトラムアナライザ、音声復調、偽像を除外した実波スキャン
 - **放送・航空無線**: CATV の ISDB-C（64-QAM / TSMF）を MPEG-2 TS に復調できます。ADS-B（1,090 MHz）受信には SoapySDR 経由で `dump1090-fa` を利用できます。
@@ -96,7 +96,7 @@ pxs1ud-scan 118M 137M --entropy --dwell 3.0   # 時間エントロピーで微�
 ### SDR アプリ（SDR++ / GQRX / SoapySDR）
 
 - **`rtl_tcp`**: `127.0.0.1:1234` に接続します。サンプルレートを `20000000` Hz に設定すると、`raw20` の符号なし 8 bit I/Q を受信できます。
-- **SoapySDR**: デバイス引数に `driver=pxs1ud` を指定します。20 Msps なら `profile=raw20`、12 bit 取得なら `profile=full12` を選べます。
+- **SoapySDR**: デバイス引数に `driver=pxs1ud` を指定します。20 Msps なら `profile=raw20`、12 bit 取得なら `profile=full13`（13.6 Msps）や `profile=full12`（12 Msps）を選べます。
 - **DC 除去**: Web 音声は既定で有効です。SoapySDR はデバイス引数 `dc_remove=true`、`rtl_tcp` はサーバー起動オプション `--rtl-dc-remove` で有効になります。[AM 受信時の注意点と適用範囲](docs/reference.md#dc-removal)も参照してください。
 - **[I/Q 不平衡補正](docs/reference.md#iq-balance)** は受信中心の反対側に現れる鏡像を抑えます。Web のライブでは「解析」の「I/Q 不平衡補正」、SoapySDR では `iq_balance=true`、`rtl_tcp` では `--rtl-iq-balance` で有効にできます。既定はすべてオフです。
 - **[スプリアス除去](docs/reference.md#spur-filter)** は DMA バンク周期、内部クロック高調波、USB 2.0 マイクロフレームに由来する周期成分・狭帯域スプリアスを抑えます。Web のライブでは「解析」の「スプリアス除去」、SoapySDR では `spur_filter=true`、`rtl_tcp` では `--rtl-spur-filter` で有効にできます。既定はすべてオフです。
