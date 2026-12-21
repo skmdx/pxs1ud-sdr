@@ -56,8 +56,8 @@ def verify_source_tree():
         (ROOT / "overlay/isdbt_iq.ld").read_text(),
         fw.assembler_profiles(),
     )
-    assert built == assembled and len(built) == 7454
-    assert sha256(built).hexdigest() == "62040130f13d4b8a9dc176c5e1cac2d7f17b448e19452accab5ae701ec6db3f1"
+    assert built == assembled and len(built) == 7466
+    assert sha256(built).hexdigest() == "d4af480260d2994faf6fd19f165abac2ccf78cecd3857be9bdb49f49c52ce1e9"
 
 
 def verify_usb_spool(library):
@@ -441,7 +441,7 @@ def verify_delayed_timer_reply():
 def verify_host_retune():
     from unittest.mock import patch
 
-    assert fw.VERSION == b"ISDB-IQ28"
+    assert fw.VERSION == b"ISDB-IQ29"
     p = iq.PROFILES["full2p4"]
     assert p.number == 6 and p.bit_depth == 12 and p.wire_format == iq.XOR24_12BIT
     def shifted_clock(kind, body):
@@ -613,8 +613,8 @@ def verify_archives(work):
                         received=1, overrun=0, wire_format=fmt,
                         effective_sysclk_hz=clock, rate_num=rate.numerator, rate_den=rate.denominator)
             manifest = directory/"capture.json"
-            for version in ("ISDB-IQ27", "ISDB-IQ26", "ISDB-IQ25", "ISDB-IQ24", "ISDB-IQ23"):
-                if name == "raw20" and version not in ("ISDB-IQ26", "ISDB-IQ27"):
+            for version in ("ISDB-IQ28", "ISDB-IQ27", "ISDB-IQ26", "ISDB-IQ25", "ISDB-IQ24", "ISDB-IQ23"):
+                if name == "raw20" and version not in ("ISDB-IQ26", "ISDB-IQ27", "ISDB-IQ28"):
                     continue
                 if name == "full1p05" and version == "ISDB-IQ23":
                     continue
@@ -3578,6 +3578,7 @@ def firmware(language, image, syms):
         backlog_pending = 0
         deferred_submit = False
         boundary_held = queued_wait = False
+        irq_release = None
         frame_banks = p.frame_banks(0)
 
         def produce_ahead(count):
@@ -3587,7 +3588,11 @@ def firmware(language, image, syms):
 
         def open_slot():
             nonlocal boundary_held
-            if m.word(PACKET + syms["packed_count"]) == frame_banks:
+            if queued_wait:
+                # Slot wait must run unlocked, then re-evaluate the backlog
+                # before packing into the descriptor that just became free.
+                assert m.reg("r22") == 8 * size and m.locked
+            elif fault == "irq_boundary" and m.word(PACKET + syms["packed_count"]) == frame_banks:
                 assert pending and m.reg("r25") == 0 and m.reg("r22") >= 5 * size
                 assert m.locked and m.word(state + syms["hold_banks"])
                 boundary_held = True
@@ -3627,7 +3632,7 @@ def firmware(language, image, syms):
                 backlog_pending += 11
             if fault == "queued_slot" and seen >= len(p.slots) * frame_banks + 8 and not slot_sequence:
                 return
-            if fault in ("queued_slot", "irq_boundary") and seen >= banks:
+            if fault in ("queued_slot", "irq_boundary", "irq_drain") and seen >= banks:
                 return
             if backlog_pending:
                 backlog_pending -= 1
@@ -3638,8 +3643,26 @@ def firmware(language, image, syms):
             m.word(timer,(m.word(timer)-tick)&0xffffffff)
 
         def after_pack():
-            nonlocal backlog_pending
+            nonlocal backlog_pending, irq_release
             tick = 2
+            if fault == "irq_drain" and pending:
+                # Replay raw20: 12 unread after the first pack, then four
+                # arrivals per five packs. At offset 7, 11 remain and an
+                # IRQ costing seven bank periods would lap the ring.
+                offset = m.reg("r21")
+                if offset == 0:
+                    arrivals = 12
+                elif m.locked:
+                    arrivals = int(offset % 5 != 0)
+                else:
+                    irq_release = (offset, m.reg("r22"))
+                    ptr = next(iter(pending))
+                    m.callback(tx_done, ptr)
+                    pending.pop(ptr)
+                    arrivals = 7
+                produce_ahead(arrivals)
+                backlog_pending += arrivals
+                tick = max(2, arrivals * period)
             if fault=="post":
                 m.word(DMA+0x24,base)
                 tick = near_lap
@@ -3695,7 +3718,7 @@ def firmware(language, image, syms):
             pending[ptr] = (addr,body)
             if fault == "queued_slot":
                 assert queued_wait
-            if fault == "irq_boundary" and len(slot_sequence) == 1:
+            if fault in ("irq_boundary", "irq_drain") and len(slot_sequence) == 1:
                 return
             if fault=="pre":
                 m.word(DMA+0x24,base+(seen%p.ring_banks)*size)
@@ -3753,8 +3776,9 @@ def firmware(language, image, syms):
             m.hooks[syms["poll"]] = lambda: m.word(timer,(m.word(timer)-3)&0xffffffff)
         if fault=="submit_backlog":
             m.hooks[syms["submit_after_kick"]] = on_submit_after_kick
-        if fault == "irq_boundary":
+        if fault in ("irq_boundary", "queued_slot"):
             m.hooks[syms["slot_ready"]] = open_slot
+        if fault == "irq_boundary":
             m.hooks[syms["submit_after_kick"]] = boundary_submit
         denied = fault in ("old_tx", "diagnostic", "locked")
         if p.pll2_word:
@@ -3781,6 +3805,8 @@ def firmware(language, image, syms):
         assert m.read(iq.DCCM-4,8200)==b"left"+original+b"rght"
         if fault == "irq_boundary":
             assert boundary_held
+        if fault == "irq_drain":
+            assert irq_release == (16, 9 * size), (code, stage, packed - submitted, irq_release)
         if fault == "queued_slot":
             assert queued_wait
         if code==0 and p.selector!=8:
@@ -3905,6 +3931,7 @@ def firmware(language, image, syms):
     frame = raw19.frame_banks(0)
     capacity = len(raw19.slots) * frame
     assert burst("raw19", frame + 32, "irq_boundary") == (0,0)
+    assert burst("raw20", frame + 48, "irq_drain") == (0,0)
     assert burst("raw19", capacity + 17, "queued_slot") == (0,0)
     for fault, result in (("queue",(5,0)), ("late_slot",(0,0))):
         assert burst("raw19", capacity + 2,fault)==result

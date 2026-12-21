@@ -37,6 +37,7 @@
     .equ saved_gain,96
     .equ hold_banks,100
     .equ saved_irq,104
+    .equ hold_extension,29
     .equ gain_mask,112
     .equ rf40_mask,116
     .equ saved_rf40,120
@@ -745,6 +746,11 @@ next_bank:
     sub.f r0,r0,1
     bz end_hold
     asl r1,r17,1
+    /* Six packs drain only ~1.3 banks at 20 Msps. Then release as
+       soon as 7.5 banks are free (IRQ plus next pack took up to 7).
+       Cap at 35 packs (~7.7 banks drained) to bound HIF latency. */
+    cmp r0,hold_extension+1
+    mov.lo r1,38*dual_slot_words
     cmp r1,r22
     bhs end_hold
     st r0,[r13,hold_banks]
@@ -753,11 +759,13 @@ end_hold:
     bl end_irq_hold
     b service_bank
 can_hold_irqs:
-    cmp r22,20*dual_slot_words
+    /* Below eight banks there is room for an IRQ and a pack.
+       Avoid delaying HIF completions needed to recycle the next slot. */
+    cmp r22,32*dual_slot_words
     blo service_bank
     bl irq_lock
     st r0,[r13,saved_irq]
-    mov r0,6
+    mov r0,6+hold_extension
     st r0,[r13,hold_banks]
 service_bank:
     mov r10,32768
@@ -796,7 +804,7 @@ bank_ready:
     st r5,[r14,first_ready]
     st r24,[r13,88]
 have_first_ready:
-    ld r2,[r13,72]
+    ld_s r2,[r13,72]
     asl r0,r2,5
     add r3,r0,descs
     ld r0,[r3,28]
@@ -819,11 +827,14 @@ wait_dual_slot:
     bhs queue_full
     cmp r22,64*dual_slot_words
     bhs queue_full
-    ld r2,[r13,72]
+    ld_s r2,[r13,72]
     asl r0,r2,5
     add r3,r0,descs
     ld r0,[r3,28]
-    breq r0,0,slot_ready
+    /* The wait ran with IRQs enabled. Recheck the new DMA backlog
+       before packing the first bank into the released slot. */
+    cmp r0,0
+    beq can_hold_irqs
     breq r23,0,wait_dual_slot
     cmp r22,32*dual_slot_words
     bhi wait_dual_slot
