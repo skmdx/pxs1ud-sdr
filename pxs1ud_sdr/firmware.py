@@ -7,14 +7,14 @@ from pathlib import Path
 import struct
 
 from . import data_path
-from .profiles import BACKUP, BAND3_START, DCCM, FREQ_MAX, FREQ_MIN, LOAN_BACKUP, PROFILES, STATE
+from .profiles import BACKUP, BAND3_START, BUS_272, DCCM, FREQ_MAX, FREQ_MIN, LOAN_BACKUP, PROFILES, STATE
 
 DEFAULT_STOCK = Path("/lib/firmware/isdbt_rio.inp")
 BASE = 0x40260
 TAIL = 0x551a4
 LABEL = 0x52d14
 STOCK = b"SMS-ISDBT 07.03.09 RIO"
-VERSION = b"ISDB-IQ29"
+VERSION = b"ISDB-IQ30"
 BAND3_LITERALS = (0x40e12, 0x41be6, 0x4b8d0, 0x50d20)
 UHF_LNA_LITERALS = (0x4174c, 0x4176e, 0x41c4c, 0x41e62, 0x42034, 0x44506)
 # PX-S1UD wires the RF connector only to SMS2270 Pin A10 (UHF LNA), leaving VHF-L/H pins
@@ -59,13 +59,8 @@ def _transfer_macros():
     """Derive the shared dual-slot fast path and private clock row offsets."""
     dual = [p for p in PROFILES.values() if len(p.slot_sizes) == 2]
     assert dual and all(p.words == dual[0].words and p.ring_base == DCCM and
-                        p.slot_base == BACKUP and p.ring_banks == dual[0].ring_banks and
-                        p.wire_format == dual[0].wire_format for p in dual)
-    yield ".macro cmp_dual_slot profile"
-    for index, p in enumerate(dual):
-        op = "cmp.ne" if index else "cmp"
-        yield f"{op} \\profile,profiles+64*{p.number}"
-    yield ".endm"
+                        p.slot_base == BACKUP and p.ring_banks == 17 and p.decim == 1 for p in dual)
+    assert all(p.bus_clock == BUS_272 for p in dual if p != PROFILES["raw19"])
 
     # Each selector-12 profile contributes a 9-word row for each crystal.
     yield ".macro select_bus_clock base"
@@ -74,6 +69,7 @@ def _transfer_macros():
     for p in PROFILES.values():
         assert (p.selector == 12) == (p.bus_clock is not None)
         if p.bus_clock is not None:
+            assert p.sysclk % 2_000_000 == 0 and not p.pll2_word
             if offset:
                 yield f"cmp r16,profiles+64*{p.number}"
                 yield f"mov.eq r1,\\base+{offset}"
@@ -111,6 +107,9 @@ def assembler_profiles():
     for index, p in enumerate(PROFILES.values()):
         assert p.number == index and p.decim > 0 and p.words % (4 * p.decim) == 0
         lines.append(f".byte {p.wire_format}")
+    lines.append("profile_multipliers:")
+    for p in PROFILES.values():
+        lines.append(f".byte {p.sysclk // 2_000_000 if p.bus_clock else 0}")
     lines.extend([".balign 4", "profile_pll2:"])
     for p in PROFILES.values():
         if p.pll2_word:

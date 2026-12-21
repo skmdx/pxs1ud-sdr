@@ -494,11 +494,14 @@ configure:
     bl change_clock
     cmp r0,1
     bne clock_error
+    /* Slot count is independent of wire format. Clobbers r7. */
+    .macro cmp_dual_slot profile
+    ld r7,[\profile,36]
+    cmp r7,2
+    .endm
 read_clock:
-    cmp r16,profiles+64*profile_raw20
-    beq read_raw20_clock
     cmp r16,profiles+64*profile_raw19
-    bne stock_clock_report
+    bne check_dual_clock
     /* get_clock returns a fixed 244 MHz for selector 12. set_clock records
        the selected PLL2 multiplier and the crystal-derived bus frequency. */
     ld r0,[0xf6ac6c]
@@ -508,14 +511,21 @@ read_clock:
     cmp r1,146
     bne clock_error
     b private_clock_ready
-read_raw20_clock:
+check_dual_clock:
+    cmp_dual_slot r16
+    bne stock_clock_report
     /* Confirm the actual PLL words as well as the ROM clock report. */
+    ld r4,[r14,16]
+    mov r5,profile_multipliers
+    ldb r4,[r5,r4]
     ld r2,[0x40240]
     cmp r2,12000000
     mov.eq r2,0x200ccc03
     mov.ne r2,0x200ccc04
-    mov.eq r3,0x200c9602
-    mov.ne r3,0x20109602
+    mov.eq r3,0x200c0002
+    mov.ne r3,0x20100002
+    asl r5,r4,8
+    or r3,r3,r5
     ld.di r0,[0x900008]
     cmp r0,r2
     bne clock_error
@@ -530,7 +540,7 @@ read_raw20_clock:
     cmp r0,272000000
     bne clock_error
     ld r1,[0xf67890]
-    cmp r1,150
+    cmp r1,r4
     bne clock_error
 private_clock_ready:
     ld r0,[r16,20]
@@ -864,26 +874,23 @@ frame_banks_ready:
 append_bank:
     mov r2,r25
     mov r1,r18
-    cmp_dual_slot r16
-    bne select_packer
-    mov lp_count,dual_slot_words/4-1
-    mov r7,0x0ff00ff0
-    b load_quartet
-select_packer:
+    cmp r16,profiles+64*profile_fir4
+    beq fir_bank
+    /* r23 counts pending frames on the dual path. Only ordinary profiles
+       use it for per-bank timing. r17 is bytes per bank, 16 per quartet. */
+    lsr r10,r17,4
+    sub lp_count,r10,1
     ld r4,[r14,16]
     mov r5,profile_formats
     ldb r4,[r5,r4]
-    cmp r4,2
-    beq xor24_setup
-    cmp r16,profiles+64*profile_fir4
-    beq fir_bank
-    ld r4,[r16]
-    lsr r10,r4,2
-    sub lp_count,r10,1
-    mov r7,0x0ff00ff0
+    cmp_dual_slot r16
+    beq select_packer
     ld.di r23,[timer]
     mov.f r23,r23
-load_quartet:
+select_packer:
+    cmp r4,2
+    beq xor24_setup
+    mov r7,0x0ff00ff0
     ld.ab.di r0,[r1,4]
     ld.ab.di r3,[r1,4]
     ld.ab.di r4,[r1,4]
@@ -1018,10 +1025,7 @@ fir_end:
     st.ab r10,[r2,4]
     .endm
 xor24_setup:
-    mov lp_count,profile_full12_words/4-1
     mov r7,0xf000f000
-    ld.di r23,[timer]
-    mov.f r23,r23
     .irp dst,0,3,4,5
     ld.ab.di r\dst,[r1,4]
     .endr
@@ -1210,7 +1214,8 @@ observe:
     add.mi r5,r5,r1
     /* Allow two tick edges and a DMA burst at the observation boundary. */
     add r4,r4,3
-    cmp_dual_slot r16
+    cmp r16,profiles+64*profile_raw19
+    cmp.ne r16,profiles+64*profile_raw20
     bne ordinary_slope
     /* At the 990 kHz timer floor raw19 allows 79 bytes/tick and raw20 allows 81. */
     add2 r0,r4,r4
@@ -1223,6 +1228,7 @@ raw20_slope:
     add r4,r0,r4
     b check_slope
 ordinary_slope:
+    /* full13 also fits this bound: 4 * 13.6 MHz / 990 kHz < 55. */
     asl r4,r4,6
 check_slope:
     mov r9,5

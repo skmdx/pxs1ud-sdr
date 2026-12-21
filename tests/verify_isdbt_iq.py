@@ -56,8 +56,8 @@ def verify_source_tree():
         (ROOT / "overlay/isdbt_iq.ld").read_text(),
         fw.assembler_profiles(),
     )
-    assert built == assembled and len(built) == 7466
-    assert sha256(built).hexdigest() == "d4af480260d2994faf6fd19f165abac2ccf78cecd3857be9bdb49f49c52ce1e9"
+    assert built == assembled and len(built) == 7482
+    assert sha256(built).hexdigest() == "f2a36fbe20291eb7f86aa4a3b65f53ef4585c708a28abc960e9d20810022b4ee"
 
 
 def verify_usb_spool(library):
@@ -257,6 +257,7 @@ def host(work, isdbc_exe):
             ("fir4", 0, [4,4,1]), ("raw12", 1, [80,80,80,2]), ("raw14", 1, [104,104,5]),
             ("raw16", 1, [104,104,5]), ("raw19", 1, [228,228,5]), ("full12", 2, [32,32,3]),
             ("raw20", 1, [228,228,5]),
+            ("full13", 2, [152,152,5]),
             ("full2p4", 2, [32,32,3]), ("full1p05", 2, [32,32,3])):
         p = iq.PROFILES[name]
         banks = sum(counts)
@@ -441,7 +442,7 @@ def verify_delayed_timer_reply():
 def verify_host_retune():
     from unittest.mock import patch
 
-    assert fw.VERSION == b"ISDB-IQ29"
+    assert fw.VERSION == b"ISDB-IQ30"
     p = iq.PROFILES["full2p4"]
     assert p.number == 6 and p.bit_depth == 12 and p.wire_format == iq.XOR24_12BIT
     def shifted_clock(kind, body):
@@ -613,8 +614,10 @@ def verify_archives(work):
                         received=1, overrun=0, wire_format=fmt,
                         effective_sysclk_hz=clock, rate_num=rate.numerator, rate_den=rate.denominator)
             manifest = directory/"capture.json"
-            for version in ("ISDB-IQ28", "ISDB-IQ27", "ISDB-IQ26", "ISDB-IQ25", "ISDB-IQ24", "ISDB-IQ23"):
-                if name == "raw20" and version not in ("ISDB-IQ26", "ISDB-IQ27", "ISDB-IQ28"):
+            for version in ("ISDB-IQ29", "ISDB-IQ28", "ISDB-IQ27", "ISDB-IQ26", "ISDB-IQ25", "ISDB-IQ24", "ISDB-IQ23"):
+                if name == "full13":
+                    continue
+                if name == "raw20" and version not in ("ISDB-IQ26", "ISDB-IQ27", "ISDB-IQ28", "ISDB-IQ29"):
                     continue
                 if name == "full1p05" and version == "ISDB-IQ23":
                     continue
@@ -1097,6 +1100,8 @@ def verify_analyzer_ui():
     assert len(ids) == len(set(ids))
     assert {"spurFilter", "spurFilterWrap"} <= set(ids) and "スプリアス除去" in html
     profiles = html.split('<select id="profile">')[1].split("</select>")[0]
+    lossless = profiles.split('<optgroup label="12 bit 可逆 (XOR24)">')[1].split("</optgroup>")[0]
+    assert set(re.findall(r'<option value="([^"]+)"', lossless)) == {"full12", "full13", "full1p05", "full2p4"}
     values = re.findall(r'<option value="([^"]+)"', profiles)
     spans = {str(rate) for rate, (_, factor) in wire.RATES.items() if factor > 1}
     assert len(values) == len(set(values)) and set(values) == set(iq.PROFILES) | spans
@@ -1122,6 +1127,8 @@ def verify_spectrum_analyzer(work):
         analyzer.dbfs(corrected.power(tone)[p.argmax()] / p.max()), 1.21, atol=0.02
     )
     offsets = [-5_500_000, 0, 5_500_000]
+    np.testing.assert_allclose(tuning.if_gain_db("full13", offsets, 7), [-5.21, 0, -5.73])
+    np.testing.assert_allclose(tuning.if_gain_db("full13", [-6.8e6, 6.8e6], 7), [-12.23, -11.62])
     for lpf, expected in [(7, [-3.85, 0, -2.97]), (5, [-8.43, 0, -7.43]), (6, [0, 0, 0])]:
         np.testing.assert_allclose(tuning.if_gain_db("raw20", offsets, lpf), expected)
         fixed = analyzer.Spectrum(n, 20e6, "raw20", True, lpf)
@@ -1372,6 +1379,17 @@ def verify_spectrum_analyzer(work):
     expected = demod.Demodulator(20e6, short["hz"], demod.DemodConfig.parse(short["demod"]))
     samples = iq.IQDecimator().complex_float_array(payload, header["format"])
     assert base64.b64decode(events[2]["pcm"]) == expected.process(samples)[0]
+    lossless = dict(short, profile="full13", banks=152, iq_balance=True, spur_filter=True, lpf=7)
+    header = wire.Plan.parse(lossless).header(lossless["hz"])
+    lanes = np.arange(2 * 120 * 152).reshape(-1, 2) % 4096 - 2048
+    payload = xor24(lanes)
+    assert len(payload) == 54_720 and iq.unpack_iq(payload, header["format"]) == lanes.astype("<i2").tobytes()
+    events, _ = run_recovery_case([[dict(event="ready"), header, dict(event="data", data=payload),
+                                    dict(event="terminal"), dict(event="end")]], lossless)
+    assert [e["event"] for e in events] == ["start", "spectrum", "audio", "terminal", "end"]
+    assert (events[0]["span_hz"], events[0]["bit_depth"], events[0]["payload_bytes_per_second"]) == (
+        13_600_000, 12, 40_800_000)
+    assert base64.b64decode(events[2]["pcm"])
     audio = dict(enabled=True, mode="am", freq_hz=plan.start)
     with patch.object(demod.Demodulator, "process", return_value=(b"", 0, False)) as process:
         run_recovery_case([script], dict(opts, demod=audio))
@@ -2155,6 +2173,7 @@ def verify_spur_filter():
     # frame harmonics plus the two sidebands around the bank rate.
     for name, hz, clocks in (
         ("full12", 1_200_300_000, [-298828.125, 298828.125]),
+        ("full13", 425_300_000, [96000 * .9999]),
         ("full1p05", 425_000_000, [249023.4375, -249023.4375]),
         ("full2p4", 425_300_000, [96000 * 1.0001, -96000 * .9999, 56000 * .9999]),
         ("raw14", 425_300_000, [96000 * .9999]),
@@ -2164,7 +2183,7 @@ def verify_spur_filter():
         bank = fs / p.bank_samples
         frame = bank / p.frame_banks(0)
         freqs = [bank, -2*bank, *clocks]
-        if name == "full12":
+        if name in ("full12", "full13"):
             freqs += [frame, -2*frame, 3*frame, bank + frame, -bank + frame]
         if name == "full2p4":
             freqs += [frame]  # Straddles bins 1 and 2 in the presence of DC.
@@ -2673,7 +2692,7 @@ def verify_standalone_samples(exe, work, name, samples, expected, multiplex, car
     banks = len(samples) // profile.words
     samples = samples[:banks * profile.words]
     lanes = np.column_stack((samples.real, samples.imag))
-    if name == "full12":
+    if profile.wire_format == iq.XOR24_12BIT:
         data = xor24(np.rint(lanes * 400).clip(-2048, 2047).astype("<i2"))
     else:
         data = rotated_pairs(np.rint(lanes * 24).clip(-128, 127).astype("i1"))
@@ -2809,7 +2828,7 @@ def transmit_qam(exe, work, multiplex):
     pulse[other] = (np.sin(np.pi*u*(1-alpha)) + 4*alpha*u*np.cos(np.pi*u*(1+alpha))) / (
         np.pi*u*(1-(4*alpha*u)**2))
     pulse[~other] = 1+alpha*(4/np.pi-1)
-    for fs_nom, names in ((12000000, ("raw12", "full12")), (14800000, ("raw14",)),
+    for fs_nom, names in ((12000000, ("raw12", "full12")), (13600000, ("full13",)), (14800000, ("raw14",)),
                           (48800000 / 3, ("raw16",)), (58400000 / 3, ("raw19",)),
                           (20000000, ("raw20",))):
         length = round(len(values)*fs_nom/5274000)
@@ -2824,7 +2843,7 @@ def transmit_qam(exe, work, multiplex):
         # A +40 ppm symbol-clock offset exercises the steady-state timing handoff.
         samples = resample(useful + .45*adjacent, round(length*1.000040))
         for name in names:
-            wide = name == "full12"
+            wide = iq.PROFILES[name].wire_format == iq.XOR24_12BIT
             for wave, present in ((useful + 1.5*adjacent, True), (adjacent, False)):
                 lanes = np.column_stack((np.real(wave), np.imag(wave)))
                 data = np.rint(lanes*(400 if wide else 24)).astype("<i2" if wide else "i1").tobytes()
@@ -3521,6 +3540,7 @@ def firmware(language, image, syms):
                     "raw16": (0, 212, 122, 0x400d4, 212),
                     "raw19": (1, 255, 146, 0x400ff, 255),
                     "raw20": (2, 272, 150, 0x300cc, 255),
+                    "full13": (3, 272, 102, 0x300cc, 255),
                 }[name]
                 assert (m.reg("r1"),m.reg("r2")) == (syms["raw16_clocks"] + 72 * table, 2)
                 for i, xtal in enumerate((1200, 1600)):
@@ -3529,10 +3549,11 @@ def firmware(language, image, syms):
                     assert (row[1], row[2], row[3] & 0xffff, row[4], row[6]) == (
                         pll1, 0x2000000 | aux, multiplier,
                         50 * bus << 16 | 2 * multiplier, 0x1000101 | aux << 16)
-                if name == "raw20":
+                if name in ("raw20", "full13"):
                     crystal12 = m.word(0x40240) == 12000000
                     m.word(0x900008, (0x200ccc03 if crystal12 else 0x200ccc04) ^ int(fault == "bus_pll"))
-                    m.word(0x900004, 0x200c9602 if crystal12 else 0x20109602)
+                    pll2 = (0x200c0002 if crystal12 else 0x20100002) | multiplier << 8
+                    m.word(0x900004, pll2 ^ (0x100 if fault == "sample_pll" else 0))
                     m.word(0x90001c, gate)
                 m.word(0xf67890, multiplier)
                 m.word(0xf6ac6c, bus * 1000000)
@@ -3830,7 +3851,7 @@ def firmware(language, image, syms):
             assert packed==sent==banks and prod==max(banks,seen) and clk==p.sysclk and 0 < first <= ticks
             if not p.pll2_word:
                 assert multiplier == (stock_m if p.uses_tuned_clock else p.sysclk // 2_000_000)
-            if name in ("raw19", "raw20"):
+            if name in ("raw19", "raw20", "full13"):
                 assert not expected and (low,high,total)==(0,0,0) and multiplier==p.sysclk//2000000
             elif fault=="submit_backlog":
                 assert deferred_submit and (low,high)==(2,3*period)
@@ -3923,9 +3944,15 @@ def firmware(language, image, syms):
         assert not m.capture_writes
         m.capture_writes = None
     for name, banks in (("fir4",5),("raw12",241),("raw14",106),
-                        ("raw16",106),("raw19",153),("raw20",457),("full12",98)):
+                        ("raw16",106),("raw19",153),("raw20",457),("full12",98),("full13",305)):
         assert burst(name,banks)==(0,0)
     assert burst("raw20", 1, "bus_pll") == (6,8)
+    for fault in ("bus_pll", "sample_pll"):
+        assert burst("full13", 1, fault) == (6,8)
+    frame = iq.PROFILES["full13"].frame_banks(0)
+    assert burst("full13", frame + 32, "irq_boundary", lna=3, mixer=5, pga=31, lpf=7) == (0,0)
+    assert burst("full13", 2 * frame + 2, "late_slot") == (0,0)
+    assert burst("full13", 2 * frame + 2, "queue") == (5,0)
     assert burst("raw19", 1)== (0,0)
     raw19 = iq.PROFILES["raw19"]
     frame = raw19.frame_banks(0)

@@ -66,7 +66,9 @@ def session(listener, mode, endpoint, output="CF32", fmt=1, profile="auto", rate
             header = plan.header(plan.start)
             if mode == "spur" and fmt == 1:
                 del header["tuned_hz"]  # Legacy native header.
-            if wire.iq.PROFILES[plan.profile].pll2_word:
+            if plan.profile == "full13":
+                assert (header["format"], header["rate_num"], header["rate_den"]) == (2, 13_600_000, 1)
+            elif wire.iq.PROFILES[plan.profile].pll2_word:
                 assert (header["format"], header["rate_num"], header["rate_den"]) == (2, wire.iq.PROFILES[plan.profile].rate, 1)
             elif mode in ("samples", "decimate", "batches"):
                 header.update(format=fmt, rate_num=35000000, rate_den=3)
@@ -174,7 +176,8 @@ def session(listener, mode, endpoint, output="CF32", fmt=1, profile="auto", rate
                        dict(pga=0), dict(pga=27), dict(pga=89)]
             updates += [dict(lpf=i) for i in (*range(1, 12), 0)]
             updates += [dict(fast_tune=True), dict(profile="raw14"), dict(profile="raw16"), dict(profile="raw19"),
-                        dict(profile="raw20"), dict(profile="fir4"), dict(profile="full2p4"), dict(profile="full12")]
+                        dict(profile="raw20"), dict(profile="full13"), dict(profile="fir4"),
+                        dict(profile="full2p4"), dict(profile="full12")]
             expected = {k: getattr(plan, k) for k in ("profile", "start", "ppm", "lna", "mixer",
                                                       "pga", "lpf", "fast_tune")}
             for update in updates:
@@ -229,7 +232,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as unix
         for fmt in range(3):
             listener, endpoint = (unix, "auto") if fmt % 2 else (tcp, addr)
             session(listener, "samples", endpoint, output, fmt, "full12" if fmt == 2 else "raw12")
-        for rate in (1_050_000, 2_400_000):
+        for rate in (1_050_000, 2_400_000, 13_600_000):
             for profile in ("auto", wire.RATES[rate][0]):
                 session(unix, "samples", path, output, 2, profile, rate)
         for rate, (name, factor) in wire.RATES.items():

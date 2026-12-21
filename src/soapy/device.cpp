@@ -360,8 +360,12 @@ public:
         profile.type = ArgInfo::STRING;
         profile.value = "auto";
         profile.options = {"auto"};
-        for (auto &p : profiles)
-            if (profile.options.back() != p.name) profile.options.emplace_back(p.name);
+        profile.optionNames = {"auto"};
+        for (const auto &p : profiles) {
+            if (profile.options.back() == p.name) continue;
+            profile.options.emplace_back(p.name);
+            profile.optionNames.push_back(profile.options.back() + " (" + std::to_string(p.bits) + " bit)");
+        }
         fast.key = "fast_tune";
         fast.name = "Fast tune";
         fast.type = ArgInfo::BOOL;

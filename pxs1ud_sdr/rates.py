@@ -8,7 +8,7 @@ from .profiles import PROFILES
 RATIONAL_SOURCES = ("full2p4", "fir4")
 # Tie-breaking order for integer rtl_tcp requests. The two 12 MS/s
 # formats share one rate; rtl_tcp always emits unsigned 8-bit samples.
-RTL_SOURCES = ("full2p4", "full1p05", "fir4", *(
+RTL_SOURCES = ("full2p4", "full1p05", "fir4", "full13", *(
     name for name, p in PROFILES.items() if p.wire_format == iq.SIGNED_ROTATED
 ))
 RATES = {

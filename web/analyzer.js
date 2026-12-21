@@ -681,6 +681,7 @@ function message(m) {
         (m.requested_profile && m.requested_profile !== m.profile ? m.requested_profile + ' → ' : '') +
         m.profile +
         (m.bit_depth ? ' · ' + m.bit_depth + ' bit' : '') +
+        (m.payload_bytes_per_second ? ' · ' + (m.payload_bytes_per_second / 1e6).toFixed(2) + ' MB/s' : '') +
         (m.down > 1 ? ' · 入力 ' + (m.rate_num / m.rate_den / 1e6).toFixed(3) + ' Msps → 出力 ' : ' · ') +
         (m.span_hz / 1e6).toFixed(3) +
         (isBandMode() ? ' Msps · ' : ' Msps · LO ') +

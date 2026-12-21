@@ -106,6 +106,11 @@ def sample_rate(header):
     return header["rate_num"] / header["rate_den"]
 
 
+def payload_rate(header):
+    """Packed bytes per second before any client-side conversion."""
+    return sample_rate(header) * iq.PROFILES[header["profile"]].sample_bytes
+
+
 def connect(endpoint):
     if endpoint.startswith("/"):
         sock = socket.socket(socket.AF_UNIX)

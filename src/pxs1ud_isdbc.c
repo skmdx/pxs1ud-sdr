@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
 /* Standalone real-time ISDB-C (J.83 Annex C 64-QAM + TSMF) receiver for pxs1ud-rtl-tcp.
- * Connects to the native wire-I/Q endpoint, demodulates raw12, raw14, raw16, raw19, raw20,
- * or full12 (12 Msps, 12-bit), separates the requested TSMF TSID (JCTEA STD-007, PID 0x002F),
+ * Demodulates a native signed-rotated or lossless XOR24 capture, separates
+ * the requested TSMF TSID (JCTEA STD-007, PID 0x002F),
  * and writes 188B TS packets to stdout.
  */
 #define _POSIX_C_SOURCE 200809L
@@ -1688,7 +1688,7 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
 
     /* Finite banks only if requested AND non-zero, otherwise 0 = indefinite streaming. */
-    bool is_full12 = profile->format == WIRE_XOR24_12BIT;
+    const bool xor24 = profile->format == WIRE_XOR24_12BIT;
     unsigned bank_words = profile->bank_words;
     double fs = (double)profile->rate_num / profile->rate_den;
     uint64_t banks = (uint64_t)ceil(max_seconds * fs / bank_words);
@@ -1733,7 +1733,7 @@ int main(int argc, char **argv)
     size_t cal_have = 0;
     uint8_t rem_bytes[12];
     size_t rem_len = 0;
-    const size_t align = is_full12 ? 12 : 4;
+    const size_t align = xor24 ? 12 : 4;
     double t_start = now_mono();
     double t_cal = 0.0;
     double p4_snr = 0.0;
@@ -1784,7 +1784,7 @@ int main(int argc, char **argv)
                 continue;
 
             size_t ns = 0;
-            if (is_full12) {
+            if (xor24) {
                 ns = use / 3;
                 if (!calibrated) {
                     unpack_xor24(wire, unp_buf, use);
@@ -1837,7 +1837,7 @@ int main(int argc, char **argv)
                     cal_buf = NULL;
                 }
             } else {
-                demod_process(&dem, wire, is_full12 ? XOR24 : ROTATED, ns, &tsmf);
+                demod_process(&dem, wire, xor24 ? XOR24 : ROTATED, ns, &tsmf);
             }
         } else if (!strcmp(h.event, "terminal") && !terminal_seen) {
             if (!banks || h.value[HZ] != (long long)hz || h.value[CODE] != 0 ||

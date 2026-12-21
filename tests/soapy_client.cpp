@@ -157,6 +157,7 @@ void controls(Device &d)
     d.setSampleRate(rx, 0, 16266667);
     d.setSampleRate(rx, 0, 19466667);
     d.setSampleRate(rx, 0, 20000000);
+    d.setSampleRate(rx, 0, 13600000);
     d.setSampleRate(rx, 0, 6000000);
     d.writeSetting("profile", "full2p4");
     d.setSampleRate(rx, 0, 2400000);
@@ -220,6 +221,9 @@ int main(int argc, char **argv) try
         auto profile = std::find_if(info.begin(), info.end(), [](const ArgInfo &s){ return s.key == "profile"; });
         check(profile != info.end() && std::count(profile->options.begin(), profile->options.end(), output) == 1,
               "profile setting option");
+        check(profile->options.size() == profile->optionNames.size() &&
+              std::count(profile->optionNames.begin(), profile->optionNames.end(), "full13 (12 bit)") == 1,
+              "lossless profile label");
         auto rates = d.listSampleRates(rx, 0);
         auto ranges = d.getSampleRateRange(rx, 0);
         check(ranges.size() == rates.size(), "sample rate range count");
@@ -260,7 +264,7 @@ int main(int argc, char **argv) try
     check(d.activateStream(s) == 0, "activation failed");
     if (mode == "samples") {
         double requested = std::stod(argv[6]);
-        double expectedRate = requested <= 2.4e6 ? requested : 35000000.0 / 3;
+        double expectedRate = requested <= 2.4e6 || requested == 13600000 ? requested : 35000000.0 / 3;
         check(d.getSampleRate(rx, 0) == expectedRate, "effective sample rate");
         samples(d, s, output, format);
     } else if (mode == "tone") {

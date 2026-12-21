@@ -104,6 +104,7 @@ OFFSET_PAIRED, SIGNED_ROTATED, XOR24_12BIT = range(3)
 MAX_FACTOR = 10
 RAW_SLOTS = (0x8000,) * 3
 DUAL_SLOTS = (107 * 512,) * 2
+BUS_272 = BusClock(272, 3, 204, 255)
 PROFILES = {
     "fir4": Profile(0, 8, 180_000_000, 4080, 3, BACKUP, (0x4100,) * 3, 2,
                     factors=(1, 2, 3, 4, 6), scan_half_hz=2_000_000),
@@ -122,8 +123,10 @@ PROFILES = {
     "full1p05": Profile(7, 8, 15_750_000, 340, 6, DCCM, RAW_SLOTS, 1, 3,
                         pll2_word=0x20603f02, factors=(1, 2, 3, 4, 5, 6, 7, 8, 10)),
     "raw20": Profile(8, 12, 300_000_000, 120, 17, DCCM, DUAL_SLOTS, 1,
-                     timer_floor=990_000, slot_base=BACKUP, bus_clock=BusClock(272, 3, 204, 255),
+                     timer_floor=990_000, slot_base=BACKUP, bus_clock=BUS_272,
                      scan_half_hz=5_000_000, isdbc=True),
+    "full13": Profile(9, 12, 204_000_000, 120, 17, DCCM, DUAL_SLOTS, 1, 3,
+                      timer_floor=990_000, slot_base=BACKUP, bus_clock=BUS_272, isdbc=True),
 }
 
 SCAN_PROFILES = tuple(name for name, profile in PROFILES.items() if profile.scan_half_hz)

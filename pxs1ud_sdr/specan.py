@@ -604,6 +604,7 @@ def measure(endpoint, options):
                                     cfg, seen_ver = demod_ctrl.snapshot()
                                     demodder = demod.Demodulator(fs, hz, cfg)
                                 yield dict(msg, span_hz=fs, requested_profile=requested,
+                                           payload_bytes_per_second=wire.payload_rate(msg),
                                            bit_depth=p.bit_depth, up=ratio.numerator, down=ratio.denominator)
                             elif e == "data":
                                 if periodogram is None:
@@ -720,6 +721,7 @@ def measure(endpoint, options):
 def handler(endpoint):
     root = data_path("web")
     native_options = []
+    lossless_options = []
     clock_options = []
     for name, p in iq.PROFILES.items():
         label = f"{name} · {float(p.rate)/1e6:.4g}M · {p.bit_depth}bit"
@@ -727,7 +729,10 @@ def handler(endpoint):
         option = (f'<option value="{name}" data-rate="{float(p.rate)}"'
                   f' data-tuned="{int(p.uses_tuned_clock)}" data-scan="{int(bool(p.scan_half_hz))}"'
                   f' data-narrow="{int(bool(p.decim > 1 or p.pll2_word))}"{default}>{label}</option>')
-        (clock_options if name in ("raw16", "raw19") else native_options).append(option)
+        if p.wire_format == iq.XOR24_12BIT:
+            lossless_options.append(option)
+        else:
+            (clock_options if name in ("raw16", "raw19") else native_options).append(option)
     fir_options = []
     for rate, (profile, factor) in sorted(rates.RATES.items()):
         if factor > 1:
@@ -759,6 +764,7 @@ def handler(endpoint):
             data = (root / filename).read_bytes()
             if filename == "index.html":
                 data = data.replace(b"<!-- native options -->", "".join(native_options).encode())
+                data = data.replace(b"<!-- lossless options -->", "".join(lossless_options).encode())
                 data = data.replace(b"<!-- clock options -->", "".join(clock_options).encode())
                 data = data.replace(b"<!-- FIR options -->", "".join(fir_options).encode())
             self.send_response(200)
