@@ -14,6 +14,7 @@
 #include <poll.h>
 #include <sys/uio.h>
 #include <time.h>
+#include <unistd.h>
 enum { DEPTH = 128, MAX_PACKET = 65536, SPOOL_SIZE = 64 * 1024 * 1024, BATCH = 24 };
 int usb_queue_depth(void) { return DEPTH; }
 struct receiver {
@@ -277,19 +278,36 @@ static int forward_packet(struct receiver *r, struct stream_plan *s, int fd, con
     return 0;
 }
 
+/* Before starting a socket capture, fault in writable pages. A zero-filled
+   allocation alone can still be backed by shared zero pages until written. */
+int usb_prepare_spool(struct receiver *r)
+{
+    if (r->spool) return 0;
+    r->spool = malloc(SPOOL_SIZE);
+    if (!r->spool) return LIBUSB_ERROR_NO_MEM;
+    volatile unsigned char *pages = r->spool;
+    size_t stride = sysconf(_SC_PAGESIZE);
+    for (size_t k = 0; k < SPOOL_SIZE; k += stride) pages[k] = 0;
+    pages[SPOOL_SIZE-1] = 0;
+    return 0;
+}
+
 int usb_forward(struct receiver *r, struct stream_plan *s, int fd,
                 const char *full, const char *last, unsigned char *control, int ms)
 {
-    if (!r->spool) {
-        r->spool = malloc(SPOOL_SIZE);
-        if (!r->spool) return LIBUSB_ERROR_NO_MEM;
-    }
+    if (!r->spool) return LIBUSB_ERROR_INVALID_PARAM;
+    if (s->stopping) s->spool_used = s->record_rem;
+    int drain = s->spool_used && !s->write_error;
     size_t full_size = strlen(full) + s->frame_banks * s->bank_bytes;
     int64_t deadline = monotonic_ms() + (ms < 20 ? ms : 20);
     for (int i = 0; i < BATCH; ++i) {
-        int prior_error = s->write_error;
-        drain_spool(r, s, fd, full_size);
-        if (s->write_error != prior_error) return 0;
+        /* Rearm all queued completions first. Retry an existing backlog
+           once before waiting for USB, never after EAGAIN in this batch. */
+        if (drain && r->head == r->tail) {
+            drain_spool(r, s, fd, full_size);
+            if (s->write_error) return 0;
+            drain = 0;
+        }
         int remaining = deadline - monotonic_ms();
         if (remaining <= 0) break;
         struct libusb_transfer *t;

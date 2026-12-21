@@ -4,6 +4,7 @@ import ctypes
 from fractions import Fraction
 from functools import cache
 import json
+import math
 
 from . import lib_path
 from .firmware import BASE, DEFAULT_STOCK, VERSION, assembler_profiles, build, overlay_bytes
@@ -91,6 +92,19 @@ def native(component):
         lib.iq_dc_remove.argtypes = [ptr, ptr, size, ctypes.c_int]
         lib.iq_dc_float.argtypes = [ptr, ptr, ptr, size]
         lib.iq_dc_init.restype = lib.iq_dc_remove.restype = lib.iq_dc_float.restype = None
+        lib.iq_channel_size.argtypes = []
+        lib.iq_channel_size.restype = size
+        lib.iq_channel_init.argtypes = [ptr, ctypes.c_uint]
+        lib.iq_channel_tune.argtypes = [ptr, ctypes.c_double, ctypes.c_double, ctypes.c_int]
+        lib.iq_channel_tune.restype = None
+        lib.iq_channel_process.argtypes = [ptr, ptr, ptr, size]
+        lib.iq_channel_process.restype = size
+        lib.iq_wfm_size.argtypes = []
+        lib.iq_wfm_size.restype = size
+        lib.iq_wfm_init.argtypes = [ptr, ptr, ptr, ptr, size, ctypes.c_double, ctypes.c_uint, ctypes.c_float]
+        lib.iq_wfm_init.restype = None
+        lib.iq_wfm_process.argtypes = [ptr, ptr, ptr, size, ctypes.POINTER(ctypes.c_double)]
+        lib.iq_wfm_process.restype = size
         lib.iq_balance_size.argtypes = []
         lib.iq_balance_size.restype = size
         lib.iq_balance_init.argtypes = [ptr, ctypes.c_double]
@@ -158,6 +172,51 @@ class DCBlocker:
         return out
 
 
+class Channelizer:
+    """Track receiver DC before mixing, and decimate across input boundaries."""
+
+    def __init__(self, rate, factor, offset, dc_remove):
+        self.lib = native("qam")
+        self.state = ctypes.create_string_buffer(self.lib.iq_channel_size())
+        if not 1 <= factor <= ctypes.c_uint(-1).value or self.lib.iq_channel_init(self.state, factor):
+            raise ValueError(f"unsupported channel factor {factor}")
+        self.rate, self.factor = rate, factor
+        self.tune(offset, dc_remove, reset_dc=True)
+
+    def tune(self, offset, dc_remove, *, reset_dc):
+        self.lib.iq_channel_tune(self.state, -math.tau * offset / self.rate,
+                                 self.rate if dc_remove else 0, reset_dc)
+
+    def process(self, samples):
+        import numpy as np
+        src = np.ascontiguousarray(samples, dtype=np.complex64)
+        out = np.empty((src.size + self.factor - 1) // self.factor, np.complex64)
+        n = self.lib.iq_channel_process(self.state, src.ctypes.data, out.ctypes.data, src.size)
+        return out[:n]
+
+
+class WFM:
+    """Mono WFM discriminator and audio filters at the channelizer rate."""
+
+    def __init__(self, channel, audio, deemph, step, decim, scale):
+        import numpy as np
+        self.lib = native("qam")
+        self.state = ctypes.create_string_buffer(self.lib.iq_wfm_size())
+        self.step = decim or step
+        taps = [np.ascontiguousarray(h, dtype=np.float32) for h in (channel, audio, deemph)]
+        if not (taps[0].size == taps[1].size == 49 and 1 <= taps[2].size <= 49 and step > 0):
+            raise ValueError("invalid WFM filters or rate")
+        self.lib.iq_wfm_init(self.state, *(h.ctypes.data for h in taps), taps[2].size, step, decim, scale)
+
+    def process(self, samples):
+        import numpy as np
+        src = np.ascontiguousarray(samples, dtype=np.complex64)
+        out = np.empty(math.ceil(src.size / self.step) + 1, np.float32)
+        power = ctypes.c_double()
+        n = self.lib.iq_wfm_process(self.state, src.ctypes.data, out.ctypes.data, src.size, ctypes.byref(power))
+        return out[:n], power.value
+
+
 class IQBalancer:
     """Adapt the image correction to one stream at its post-FIR sample rate."""
 
@@ -166,10 +225,12 @@ class IQBalancer:
         self.state = ctypes.create_string_buffer(self.lib.iq_balance_size())
         self.lib.iq_balance_init(self.state, float(rate))
 
-    def complex_float(self, samples):
+    def complex_float(self, samples, *, inplace=False):
         import numpy as np
         src = np.ascontiguousarray(samples, dtype=np.complex64)
-        out = np.empty_like(src)
+        if inplace and (src is not samples or not src.flags.writeable):
+            raise ValueError("in-place balance needs a writable contiguous complex64 array")
+        out = src if inplace else np.empty_like(src)
         self.lib.iq_balance_float(self.state, src.ctypes.data, out.ctypes.data, src.size)
         return out
 
@@ -222,7 +283,7 @@ class IQDecimator:
         length = self.lib.iq_to_u8_decim(self.state, lanes, out, samples, int(wide))
         return memoryview(out).cast("B")[:length].tobytes()
 
-    def complex_float(self, wire, fmt, *, spur=None) -> bytes:
+    def _convert_float(self, wire, fmt, spur):
         samples = _wire_samples(len(wire), fmt)
         wide = fmt == XOR24_12BIT
         size = samples * (4 if wide or spur else 2)
@@ -236,7 +297,17 @@ class IQDecimator:
             spur.apply(self._lanes, samples, wide)
             wide = True
         n = self.lib.iq_to_float_decim(self.state, self._lanes, self._floats, samples, wide)
-        return memoryview(self._floats).cast("B")[:n].tobytes()
+        return self._floats, n
+
+    def complex_float_array(self, wire, fmt, *, spur=None):
+        """Writable complex64 view valid until the next conversion on this stream."""
+        import numpy as np
+        buf, n = self._convert_float(wire, fmt, spur)
+        return np.frombuffer(buf, np.complex64, count=n // 8)
+
+    def complex_float(self, wire, fmt, *, spur=None) -> bytes:
+        buf, n = self._convert_float(wire, fmt, spur)
+        return memoryview(buf).cast("B")[:n].tobytes()
 
 
 def qualification_length(rate):

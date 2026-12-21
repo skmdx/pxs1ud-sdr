@@ -1,6 +1,19 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
 /* Drive the production receiver and callback with completed URBs in FIFO
    order. Resubmission immediately invalidates the borrowed DMA buffer. */
+#define _POSIX_C_SOURCE 200809L
+#include <sys/uio.h>
+
+static unsigned writes;
+static ssize_t fixture_writev(int fd, const struct iovec *vec, int count)
+{
+    ++writes;
+    return writev(fd, vec, count);
+}
+
+unsigned fixture_writes(void) { return writes; }
+
+#define writev fixture_writev
 #define libusb_submit_transfer fixture_submit
 #define libusb_handle_events_timeout fixture_events
 #include "../src/isdbc_native.c"

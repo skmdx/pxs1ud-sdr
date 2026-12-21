@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 """Offline tests for the ISDB overlay, its Siano frames and its ARC machine code."""
 import argparse
+import base64
 from hashlib import sha256
 import ctypes
 import errno
@@ -69,11 +70,12 @@ def verify_usb_spool(library):
     plan_ptr = ctypes.POINTER(probe.ForwardPlan)
     lib.fixture_start.restype = ptr
     lib.fixture_complete.argtypes = [ptr, ptr, ctypes.c_int]
-    lib.fixture_posted.argtypes = lib.fixture_finish.argtypes = [ptr]
+    lib.fixture_posted.argtypes = lib.fixture_finish.argtypes = lib.usb_prepare_spool.argtypes = [ptr]
     lib.usb_forward.argtypes = [ptr, plan_ptr, ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ptr, ctypes.c_int]
     lib.usb_flush.argtypes = lib.usb_forward.argtypes[:4]
     receiver = lib.fixture_start()
     assert receiver
+    assert lib.usb_prepare_spool(receiver) == 0
     p = iq.PROFILES["raw19"]
     counts = [p.frame_banks(0)] * 28 + [3]
     banks = sum(counts)
@@ -84,6 +86,37 @@ def verify_usb_spool(library):
         tx.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
         tx.setblocking(False)
         rx.setblocking(False)
+
+        # Start with a full socket. One EAGAIN must not delay resubmission
+        # of the rest of the batch or trigger a write per queued packet.
+        while True:
+            try:
+                tx.send(bytes(8192))
+            except BlockingIOError:
+                break
+        fmt = p.number | p.wire_format << 8
+        count = p.frame_banks(0)
+        plan = probe.ForwardPlan(7, hz, fmt, p.bank_bytes, count, 0)
+        payload = bytes(count * p.bank_bytes)
+        header = wire.line(dict(event="data", id=7, n=len(payload)))
+        for j in range(24):
+            body = probe.DATA.pack(probe.BLOCK, 7, 1+j*count, count, hz, fmt) + payload
+            packet = probe.HEADER.pack(693, 11, 1, len(body)+8, 5) + bytes(504) + body
+            assert lib.fixture_complete(receiver, packet, len(packet)) == 0
+        control = ctypes.create_string_buffer(65536)
+        writes = lib.fixture_writes()
+        assert not lib.usb_forward(receiver, ctypes.byref(plan), tx.fileno(), header, header, control, 100)
+        assert lib.fixture_writes() == writes + 1
+        assert lib.fixture_posted(receiver) == lib.usb_queue_depth() and plan.frames == 24
+        assert plan.spool_used == 24 * (len(header) + len(payload)) and not plan.record_rem
+        plan.stopping = 1
+        assert not lib.usb_flush(receiver, ctypes.byref(plan), tx.fileno(), header)
+        assert not plan.spool_used and not plan.write_error
+        while True:
+            try:
+                assert rx.recv(65536)
+            except BlockingIOError:
+                break
         for token, interrupt in enumerate((True, False), 1):
             observed = bytearray()
             expected = bytearray()
@@ -223,6 +256,7 @@ def host(work, isdbc_exe):
     for name, wire, counts in (
             ("fir4", 0, [4,4,1]), ("raw12", 1, [80,80,80,2]), ("raw14", 1, [104,104,5]),
             ("raw16", 1, [104,104,5]), ("raw19", 1, [228,228,5]), ("full12", 2, [32,32,3]),
+            ("raw20", 1, [228,228,5]),
             ("full2p4", 2, [32,32,3]), ("full1p05", 2, [32,32,3])):
         p = iq.PROFILES[name]
         banks = sum(counts)
@@ -239,10 +273,10 @@ def host(work, isdbc_exe):
             packets.append((693,11,1,5,body))
             seq += count
 
-        def terminal(code=0):
+        def terminal(code=0, *, pending=1):
             ticks = round(banks*p.words*1000000/p.adc_rate)
             return (504,11,0,0,settings + probe.TERMINAL.pack(code,0,banks,banks,len(counts),
-                    len(counts)-1,ticks,17,10,20,12*banks,p.ring_base,banks,p.sysclk,
+                    len(counts)-pending,ticks,17,10,20,12*banks,p.ring_base,banks,p.sysclk,
                     (p.pll2_word >> 8) & 1023 if p.pll2_word else p.sysclk//2_000_000))
 
         def collect(batch, stop=None, canonical=False):
@@ -297,6 +331,12 @@ def host(work, isdbc_exe):
                 raise AssertionError("accepted damaged or failed capture")
         assert collect([terminal(5), *packets], stop=lambda: True)[0]["interrupted"]
         assert collect([refused], stop=lambda: True)[0]["interrupted"]
+        # The device reports all TX completions, but the final data URB
+        # arrives after the overrun terminal. Drain it exactly once.
+        batch = iter([*packets[:-1], terminal(2, pending=0), packets[-1], None])
+        with np.testing.assert_raises_regex(ValueError, "device stopped: overrun"):
+            collect(batch)
+        assert next(batch) is None
     # If the initial stop_reading pause wakes before queue_full, collect pauses again rather than looping forever.
     from unittest.mock import patch
     with patch.object(probe.time, "sleep") as fake_sleep:
@@ -375,6 +415,8 @@ def host(work, isdbc_exe):
     verify_dc_removal()
     verify_iq_balance()
     verify_spur_filter()
+    verify_channelizer()
+    verify_wfm_filters()
     verify_demodulator()
     verify_qam(work, isdbc_exe)
     print("host: I/Q formats, frame validation, warm reload and synthetic QAM to TS passed")
@@ -1318,6 +1360,18 @@ def verify_spectrum_analyzer(work):
         evs, _ = run_recovery_case([script], opts)
         peaks.append(max(next(e["db"] for e in evs if e["event"] == "spectrum")))
     assert peaks[0] - peaks[1] > 20, peaks
+    # A finite live request may finish before the usual 4096-byte PCM
+    # packet. Preserve that audio ahead of the native terminal.
+    short = dict(op="stream", profile="raw20", hz=81_200_000, banks=228,
+                 demod=dict(enabled=True, mode="wfm", freq_hz=80_200_000))
+    header = wire.Plan.parse(short).header(short["hz"])
+    payload = rotated_pairs(np.arange(54720, dtype=np.int32).astype(np.int8))
+    events, _ = run_recovery_case([[dict(event="ready"), header, dict(event="data", data=payload),
+                                    dict(event="terminal"), dict(event="end")]], short)
+    assert [e["event"] for e in events] == ["start", "spectrum", "audio", "terminal", "end"]
+    expected = demod.Demodulator(20e6, short["hz"], demod.DemodConfig.parse(short["demod"]))
+    samples = iq.IQDecimator().complex_float_array(payload, header["format"])
+    assert base64.b64decode(events[2]["pcm"]) == expected.process(samples)[0]
     audio = dict(enabled=True, mode="am", freq_hz=plan.start)
     with patch.object(demod.Demodulator, "process", return_value=(b"", 0, False)) as process:
         run_recovery_case([script], dict(opts, demod=audio))
@@ -2193,6 +2247,35 @@ def verify_spur_filter():
 
 
 def verify_iq_balance():
+    # Non-vector-sized windows and calls, including single samples at both
+    # ends of a window. Every split must produce the same bits in place.
+    rng = np.random.default_rng(7)
+    splits = [0, 1, 4, 98, 100, 101, 103, 104, 203, 512, 1002]
+    lanes = rng.integers(-32768, 32768, (1003, 2), dtype=np.int16)
+    raw = (lanes.astype(np.float32) / 32768).view(np.complex64).ravel()
+    rate = 2020
+    expected = iq.IQBalancer(rate).complex_float(raw)
+    assert not np.array_equal(raw, expected)
+    corrected = raw.copy()
+    bal = iq.IQBalancer(rate)
+    for part in np.split(corrected, splits):
+        assert bal.complex_float(part, inplace=True) is part
+    assert corrected.tobytes() == expected.tobytes()
+    raw.flags.writeable = False
+    with np.testing.assert_raises(ValueError):
+        bal.complex_float(raw, inplace=True)
+
+    def cs16(parts):
+        bal = iq.IQBalancer(rate)
+        func = bal.lib.iq_balance_cs16
+        func.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        func.restype = None
+        out = lanes.copy()
+        for block in np.split(out, parts):
+            func(bal.state, block.ctypes.data, len(block))
+        return out
+    assert np.array_equal(cs16([]), cs16(splits))
+
     # A known gain and phase error plus a constant offset. The first 50 ms
     # train the estimator, independently of frame boundaries and input rate.
     for fs in (240_000, 2_400_000):
@@ -2269,6 +2352,86 @@ def verify_dc_removal():
         assert d._am_sync is not None and d._am_sync._afc_locked
         assert abs(d._am_sync._afc_hz - (800 if enabled else 0)) < 5
     print("streaming I/Q DC rejection, saturation and AM carrier tracking passed")
+
+
+def verify_channelizer():
+    rng = np.random.default_rng(32)
+    for rate, d, offset in ((240000, 1, 42321), (480000, 2, -73000),
+                             (2400000, 10, 0), (20000000, 83, -1000123)):
+        # Span both cumulative and constant-step DC tracking. Include an
+        # incomplete last group and split in both halves of the overlap.
+        n = rate // 25 + 7
+        z = (rng.normal(0, .1, n) + 1j*rng.normal(0, .1, n) + .35-.23j).astype(np.complex64)
+        for dc in (False, True):
+            x = iq.DCBlocker(rate).complex_float(z) if dc else z
+            mixed = x * np.exp((-2j * np.pi * offset / rate) * np.arange(n))
+            if d == 1:
+                reference = mixed
+            else:
+                w = np.hanning(2*d)
+                w /= w.sum()
+                blocks = mixed[:n//d*d].reshape(-1, d)
+                reference = blocks @ w[d:]
+                reference[1:] += blocks[:-1] @ w[:d]
+            whole = iq.Channelizer(rate, d, offset, dc).process(z)
+            np.testing.assert_allclose(whole, reference, rtol=0, atol=5e-7)
+            channel = iq.Channelizer(rate, d, offset, dc)
+            chunks = np.split(z, [0, 1, d, d+1, 2*d, 277, n//2, n-3])
+            split = np.concatenate([channel.process(x) for x in chunks])
+            assert split.tobytes() == whole.tobytes()
+
+    # A biased AM receiver should lose its own DC, retaining the carrier
+    # translated to DC, even after the full DC observation interval.
+    t = np.arange(800000) / 20e6
+    am = (.4-.3j + (.2+.05*np.cos(2*np.pi*1000*t))*np.exp(2j*np.pi*1e6*t)).astype(np.complex64)
+    carrier = iq.Channelizer(20e6, 83, 1e6, True).process(am)
+    assert abs(carrier[-3000:].mean() - .2) < .002
+
+    # A frequency-only retune continues the oscillator at its current phase.
+    channel = iq.Channelizer(240000, 1, 13000, False)
+    channel.process(np.ones(17, np.complex64))
+    channel.tune(-7000, False, reset_dc=False)
+    got = channel.process(np.ones(100, np.complex64))
+    ref = np.exp(-2j*np.pi*(17*13000 - np.arange(100)*7000)/240000)
+    np.testing.assert_allclose(got, ref, rtol=0, atol=1e-7)
+
+    # The view is borrowed. The bytes interface must stay immutable.
+    converter = iq.IQDecimator()
+    payload = rotated_pairs(np.arange(128, dtype=np.int8))
+    saved = converter.complex_float(payload, iq.SIGNED_ROTATED)
+    view = converter.complex_float_array(payload, iq.SIGNED_ROTATED)
+    assert isinstance(saved, bytes) and view.tobytes() == saved
+    assert view.dtype == np.complex64 and view.flags.writeable
+    again = converter.complex_float_array(bytes(len(payload)), iq.SIGNED_ROTATED)
+    assert np.shares_memory(view, again) and not view.any() and any(saved)
+
+
+def verify_wfm_filters():
+    # Compare the transposed FIRs and discriminator with the original causal
+    # convolution, including integer-group and fractional audio timing.
+    for fs, decim in ((240000, 5), (20000000/83, 0)):
+        step = fs / demod.AUDIO_RATE
+        scale = fs / (2*np.pi*100000)
+        t = np.arange(10003) / fs
+        z = (.3*np.exp(1j*(2*np.pi*3000*t + 50*np.sin(2*np.pi*1000*t)))).astype(np.complex64)
+        channel = demod._fir_lowpass(90000, fs, 49)
+        audio = demod._fir_lowpass(15000, fs, 49)
+        deemph = demod._deemph_fir(50)
+        y = np.convolve(z, channel)[:len(z)]
+        phase = np.angle(y*np.conj(np.r_[np.complex64(1), y[:-1]]))
+        low = np.convolve(phase*scale, audio)[:len(z)]
+        if decim:
+            mono = low[:len(low)//decim*decim:decim]
+        else:
+            mono = demod._LinearResampler(fs, demod.AUDIO_RATE, np.float32).process(low)
+        ref = np.convolve(mono, deemph)[:len(mono)]
+        args = channel, audio, deemph, step, decim, scale
+        result, power = iq.WFM(*args).process(z)
+        np.testing.assert_allclose(result, ref, atol=2e-6, rtol=0)
+        np.testing.assert_allclose(power, np.mean(abs(y)**2), rtol=1e-6)
+        block = iq.WFM(*args)
+        chunks = np.split(z, [0, 1, 4, 6, 57, 309, 2461, 10000])
+        assert np.concatenate([block.process(chunk)[0] for chunk in chunks]).tobytes() == result.tobytes()
 
 
 def verify_demodulator():

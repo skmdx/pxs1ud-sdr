@@ -2,6 +2,7 @@
 #include "iq_unpack.h"
 #include "isdbc_xor24.h"
 #include <assert.h>
+#include <complex.h>
 #include <math.h>
 #include <string.h>
 #ifdef __SSE2__
@@ -280,18 +281,26 @@ size_t iq_balance_size(void) { return sizeof(struct iq_balance); }
 
 void iq_balance_init(struct iq_balance *s, double rate)
 {
-    *s = (struct iq_balance){.window = (unsigned)fmax(1, round(rate * .05)), .gain = 1};
+    *s = (struct iq_balance){.window = (unsigned)fmax(1, round(rate * .05)), .scale_i = 1, .scale_q = 1};
 }
 
 static void update_balance(struct iq_balance *s)
 {
     double n = s->window;
-    s->mean_i = s->i / n;
-    s->mean_q = s->q / n;
-    double ii = s->ii - s->mean_i * s->i;
-    double qq = s->qq - s->mean_q * s->q;
-    double iq = s->iq - s->mean_i * s->q;
-    s->i = s->q = s->ii = s->qq = s->iq = 0;
+    double i = 0, q = 0, ii = 0, qq = 0, iq = 0;
+    for (unsigned j = 0; j < IQ_MOMENTS; ++j) {
+        i += s->sums.i[j];
+        q += s->sums.q[j];
+        ii += s->sums.ii[j];
+        qq += s->sums.qq[j];
+        iq += s->sums.iq[j];
+    }
+    s->mean_i = i / n;
+    s->mean_q = q / n;
+    ii -= s->mean_i * i;
+    qq -= s->mean_q * q;
+    iq -= s->mean_i * q;
+    s->sums = (struct iq_moments){0};
     s->count = 0;
 
     /* For circular x and z = x + w conj(x), E[z²]/E[|z|²] = 2w/(1+|w|²).
@@ -301,38 +310,17 @@ static void update_balance(struct iq_balance *s)
     double power = ii + qq, re = ii - qq, im = 2 * iq;
     double mag2 = re*re + im*im;
     if (power <= 0 || mag2 > power*power/16) {
-        s->real = s->imag = 0;
-        s->gain = 1;
+        s->cross = 0;
+        s->scale_i = s->scale_q = 1;
         return;
     }
     double denom = power + sqrt(power*power - mag2);
-    s->real = re / denom;
-    s->imag = im / denom;
-    s->gain = 1 / (1 - s->real*s->real - s->imag*s->imag);
-}
-
-static inline void balance_pair(struct iq_balance *s, double i, double q, double *oi, double *oq)
-{
-    /* Invert the previous window's mixing matrix, preserving the input mean. */
-    double a = i - s->mean_i, b = q - s->mean_q;
-    *oi = s->mean_i + s->gain * ((1 - s->real)*a - s->imag*b);
-    *oq = s->mean_q + s->gain * ((1 + s->real)*b - s->imag*a);
-    s->i += i;
-    s->q += q;
-    s->ii += i*i;
-    s->qq += q*q;
-    s->iq += i*q;
-    if (++s->count == s->window) update_balance(s);
-}
-
-void iq_balance_float(struct iq_balance *s, const float *in, float *out, size_t samples)
-{
-    for (size_t k = 0; k < 2*samples; k += 2) {
-        double i, q;
-        balance_pair(s, in[k], in[k+1], &i, &q);
-        out[k] = (float)i;
-        out[k+1] = (float)q;
-    }
+    re /= denom;
+    im /= denom;
+    double gain = 1 / (1 - re*re - im*im);
+    s->scale_i = (1 - re)*gain;
+    s->scale_q = (1 + re)*gain;
+    s->cross = -im*gain;
 }
 
 static inline int16_t balance_s16(double value)
@@ -341,14 +329,102 @@ static inline int16_t balance_s16(double value)
     return v < INT16_MIN ? INT16_MIN : v > INT16_MAX ? INT16_MAX : (int16_t)v;
 }
 
+static inline void balance_one(struct iq_balance *s, unsigned j, const float *in, float *out,
+                                int16_t *lanes, size_t k)
+{
+    double x = lanes ? lanes[k] : in[k], y = lanes ? lanes[k+1] : in[k+1];
+    struct iq_moments *m = &s->sums;
+    m->i[j] += x;
+    m->q[j] += y;
+    m->ii[j] += x*x;
+    m->qq[j] += y*y;
+    m->iq[j] += x*y;
+
+    /* Invert the previous window's mixing matrix, preserving the input mean. */
+    double a = x - s->mean_i, b = y - s->mean_q;
+    x = s->mean_i + (s->scale_i*a + s->cross*b);
+    y = s->mean_q + (s->scale_q*b + s->cross*a);
+    if (lanes) {
+        lanes[k] = balance_s16(x);
+        lanes[k+1] = balance_s16(y);
+    } else {
+        out[k] = (float)x;
+        out[k+1] = (float)y;
+    }
+}
+
+/* Each window position always contributes to the same SIMD lane, even
+ * when a call ends inside a group. Read moments before correcting in place. */
+static inline void balance(struct iq_balance *s, const float *in, float *out,
+                           int16_t *lanes, size_t samples)
+{
+    for (size_t pos = 0; pos < samples;) {
+        size_t n = s->window - s->count;
+        if (n > samples - pos) n = samples - pos;
+        size_t at = pos;
+#ifdef __AVX2__
+        unsigned lane = s->count % IQ_MOMENTS;
+        for (; lane && at < pos+n; ++at, lane = (lane+1) % IQ_MOMENTS)
+            balance_one(s, lane, in, out, lanes, 2*at);
+        __m256d i = _mm256_loadu_pd(s->sums.i), q = _mm256_loadu_pd(s->sums.q);
+        __m256d ii = _mm256_loadu_pd(s->sums.ii), qq = _mm256_loadu_pd(s->sums.qq);
+        __m256d iq = _mm256_loadu_pd(s->sums.iq);
+        for (; at + 4 <= pos+n; at += 4) {
+            __m256d x, y;
+            if (lanes) {
+                __m128i pairs;
+                memcpy(&pairs, lanes + 2*at, sizeof(pairs));
+                x = _mm256_cvtepi32_pd(_mm_srai_epi32(_mm_slli_epi32(pairs, 16), 16));
+                y = _mm256_cvtepi32_pd(_mm_srai_epi32(pairs, 16));
+            } else {
+                __m128 lo = _mm_loadu_ps(in + 2*at), hi = _mm_loadu_ps(in + 2*at+4);
+                x = _mm256_cvtps_pd(_mm_shuffle_ps(lo, hi, _MM_SHUFFLE(2,0,2,0)));
+                y = _mm256_cvtps_pd(_mm_shuffle_ps(lo, hi, _MM_SHUFFLE(3,1,3,1)));
+            }
+            i = _mm256_add_pd(i, x);
+            q = _mm256_add_pd(q, y);
+            ii = _mm256_add_pd(ii, _mm256_mul_pd(x, x));
+            qq = _mm256_add_pd(qq, _mm256_mul_pd(y, y));
+            iq = _mm256_add_pd(iq, _mm256_mul_pd(x, y));
+            __m256d mi = _mm256_set1_pd(s->mean_i), mq = _mm256_set1_pd(s->mean_q);
+            __m256d a = _mm256_sub_pd(x, mi), b = _mm256_sub_pd(y, mq);
+            __m256d cross = _mm256_set1_pd(s->cross);
+            x = _mm256_add_pd(mi, _mm256_add_pd(_mm256_mul_pd(_mm256_set1_pd(s->scale_i), a),
+                                                _mm256_mul_pd(cross, b)));
+            y = _mm256_add_pd(mq, _mm256_add_pd(_mm256_mul_pd(_mm256_set1_pd(s->scale_q), b),
+                                                _mm256_mul_pd(cross, a)));
+            if (lanes) {
+                __m128i u = _mm256_cvtpd_epi32(x), v = _mm256_cvtpd_epi32(y);
+                __m128i pairs = _mm_packs_epi32(_mm_unpacklo_epi32(u,v), _mm_unpackhi_epi32(u,v));
+                memcpy(lanes + 2*at, &pairs, sizeof(pairs));
+            } else {
+                __m128 u = _mm256_cvtpd_ps(x), v = _mm256_cvtpd_ps(y);
+                _mm_storeu_ps(out + 2*at, _mm_unpacklo_ps(u,v));
+                _mm_storeu_ps(out + 2*at+4, _mm_unpackhi_ps(u,v));
+            }
+        }
+        _mm256_storeu_pd(s->sums.i, i);
+        _mm256_storeu_pd(s->sums.q, q);
+        _mm256_storeu_pd(s->sums.ii, ii);
+        _mm256_storeu_pd(s->sums.qq, qq);
+        _mm256_storeu_pd(s->sums.iq, iq);
+#endif
+        for (; at < pos+n; ++at)
+            balance_one(s, (s->count + at-pos) % IQ_MOMENTS, in, out, lanes, 2*at);
+        pos += n;
+        s->count += n;
+        if (s->count == s->window) update_balance(s);
+    }
+}
+
+void iq_balance_float(struct iq_balance *s, const float *in, float *out, size_t samples)
+{
+    balance(s, in, out, NULL, samples);
+}
+
 void iq_balance_cs16(struct iq_balance *s, int16_t *lanes, size_t samples)
 {
-    for (size_t k = 0; k < 2*samples; k += 2) {
-        double i, q;
-        balance_pair(s, lanes[k], lanes[k+1], &i, &q);
-        lanes[k] = balance_s16(i);
-        lanes[k+1] = balance_s16(q);
-    }
+    balance(s, NULL, NULL, lanes, samples);
 }
 
 void iq_dc_init(struct iq_dc *dc, double rate)
@@ -373,6 +449,217 @@ void iq_dc_float(struct iq_dc *dc, const float *in, float *out, size_t samples)
         out[k] = in[k] - dc->i;
         out[k+1] = in[k+1] - dc->q;
     }
+}
+
+enum { CHANNEL_MAX = 20000000 / 240000, CHANNEL_LANES = (2*CHANNEL_MAX + 7) & ~7 };
+struct iq_channel {
+    unsigned d, used;
+    struct iq_dc dc;
+    double omega;
+    double complex phase, advance, overlap;
+    float pending[2*CHANNEL_MAX];
+    float re[2][CHANNEL_LANES], im[2][CHANNEL_LANES], step[CHANNEL_LANES];
+};
+
+size_t iq_channel_size(void) { return sizeof(struct iq_channel); }
+
+int iq_channel_init(struct iq_channel *s, unsigned factor)
+{
+    if (!factor || factor > CHANNEL_MAX) return -1;
+    *s = (struct iq_channel){.d = factor, .phase = 1};
+    return 0;
+}
+
+/* Rotate once per output, folding the within-block oscillator into both
+ * half windows. After warmup the DC tracker is linear with constant step a.
+ * Relative to the incoming mean, sample k contributes r*x[k] now and
+ * -a*r^j*x[k] at each later k+j (r = 1-a). Fold those terms into the taps
+ * backwards, and retain the weights for the outgoing mean separately. */
+static void channel_taps(struct iq_channel *s)
+{
+    unsigned d = s->d;
+    double a = s->dc.count == s->dc.warmup ? s->dc.step : 0, r = 1-a;
+    double complex tail[2] = {0};
+    double scale = a;
+    for (unsigned k = d; k-- > 0;) {
+        double complex osc = cexp(I * (k*s->omega));
+        for (unsigned h = 0; h < 2; ++h) {
+            double angle = 2 * acos(-1) * (k+h*d) / (2*d-1);
+            double complex w = osc * ((1-cos(angle)) / (2*d-1));
+            double complex t = r * (w - tail[h]);
+            s->re[h][2*k] = s->re[h][2*k+1] = creal(t);
+            s->im[h][2*k] = -cimag(t);
+            s->im[h][2*k+1] = cimag(t);
+            tail[h] = a*w + r*tail[h];
+        }
+        s->step[2*k] = s->step[2*k+1] = scale;
+        scale *= r;
+    }
+}
+
+void iq_channel_tune(struct iq_channel *s, double radians, double dc_rate, int reset_dc)
+{
+    if (reset_dc) {
+        if (dc_rate) iq_dc_init(&s->dc, dc_rate);
+        else s->dc = (struct iq_dc){0};
+    }
+    s->omega = radians;
+    s->advance = cexp(I * (s->d*radians));
+    if (s->d > 1) channel_taps(s);
+}
+
+#ifdef __AVX2__
+static inline void channel_sum(__m256 v, float out[2])
+{
+    __m128 pairs = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    pairs = _mm_add_ps(pairs, _mm_movehl_ps(pairs, pairs));
+    memcpy(out, &pairs, 2*sizeof(float));
+}
+#endif
+
+static inline void channel_block(struct iq_channel *s, const float *in, float *out)
+{
+    double complex y;
+    if (s->d == 1) {
+        if (s->dc.warmup) track_dc(&s->dc, in[0], in[1]);
+        y = s->phase * ((in[0]-s->dc.i) + I*(in[1]-s->dc.q));
+    } else {
+        int warmup = s->dc.count < s->dc.warmup;
+        float mi = s->dc.i, mq = s->dc.q;
+        if (warmup) {
+            iq_dc_float(&s->dc, in, s->pending, s->d);
+            in = s->pending;
+            mi = mq = 0;
+        }
+        float a[2], b[2], delta[2];
+#ifdef __AVX2__
+        __m256 va = _mm256_setzero_ps(), vb = va, vd = va;
+        __m256 mean = _mm256_setr_ps(mi,mq,mi,mq,mi,mq,mi,mq);
+        for (unsigned k = 0; k < 2*s->d; k += 8) {
+            __m256 x;
+            if (k+8 <= 2*s->d) {
+                x = _mm256_loadu_ps(in+k);
+            } else {
+                __m256i mask = _mm256_cmpgt_epi32(_mm256_set1_epi32(2*s->d-k),
+                                                  _mm256_setr_epi32(0,1,2,3,4,5,6,7));
+                x = _mm256_maskload_ps(in+k, mask);
+            }
+            x = _mm256_sub_ps(x, mean);
+            __m256 z = _mm256_permute_ps(x, _MM_SHUFFLE(2,3,0,1));
+            va = _mm256_add_ps(va, _mm256_add_ps(_mm256_mul_ps(x, _mm256_loadu_ps(s->re[0]+k)),
+                                                 _mm256_mul_ps(z, _mm256_loadu_ps(s->im[0]+k))));
+            vb = _mm256_add_ps(vb, _mm256_add_ps(_mm256_mul_ps(x, _mm256_loadu_ps(s->re[1]+k)),
+                                                 _mm256_mul_ps(z, _mm256_loadu_ps(s->im[1]+k))));
+            vd = _mm256_add_ps(vd, _mm256_mul_ps(x, _mm256_loadu_ps(s->step+k)));
+        }
+        channel_sum(va, a);
+        channel_sum(vb, b);
+        channel_sum(vd, delta);
+#else
+        for (unsigned j = 0; j < 2; ++j) {
+            a[j] = b[j] = delta[j] = 0;
+            for (unsigned k = j; k < 2*s->d; k += 2) {
+                float x = in[k] - (j ? mq : mi), z = in[k^1] - (j ? mi : mq);
+                a[j] += x*s->re[0][k] + z*s->im[0][k];
+                b[j] += x*s->re[1][k] + z*s->im[1][k];
+                delta[j] += x*s->step[k];
+            }
+        }
+#endif
+        s->dc.i += delta[0];
+        s->dc.q += delta[1];
+        if (warmup && s->dc.count == s->dc.warmup) channel_taps(s);
+        y = s->overlap + s->phase * (b[0] + I*b[1]);
+        s->overlap = s->phase * (a[0] + I*a[1]);
+    }
+    out[0] = creal(y);
+    out[1] = cimag(y);
+    s->phase *= s->advance;
+}
+
+size_t iq_channel_process(struct iq_channel *s, const float *in, float *out, size_t samples)
+{
+    size_t written = 0;
+    while (samples) {
+        const float *block = in;
+        size_t n = s->d;
+        if (s->used || samples < n) {
+            n -= s->used;
+            if (n > samples) n = samples;
+            memcpy(s->pending + 2*s->used, in, n * 2*sizeof(float));
+            s->used += n;
+            if (s->used < s->d) break;
+            s->used = 0;
+            block = s->pending;
+        }
+        channel_block(s, block, out + 2*written++);
+        samples -= n;
+        in += 2*n;
+    }
+    return written;
+}
+
+enum { WFM_TAPS = 49 };
+struct iq_wfm {
+    float channel[WFM_TAPS], audio[WFM_TAPS], deemph[WFM_TAPS];
+    float i[WFM_TAPS], q[WFM_TAPS], mpx[WFM_TAPS], mono[WFM_TAPS];
+    float prev_i, prev_q, prev_audio, scale;
+    double step, pos;
+    unsigned decim, count;
+};
+
+size_t iq_wfm_size(void) { return sizeof(struct iq_wfm); }
+
+void iq_wfm_init(struct iq_wfm *s, const float *channel, const float *audio,
+                 const float *deemph, size_t n, double step, unsigned decim, float scale)
+{
+    assert(n <= WFM_TAPS && step > 0);
+    *s = (struct iq_wfm){.prev_i = 1, .step = step, .decim = decim, .scale = scale};
+    memcpy(s->channel, channel, sizeof(s->channel));
+    memcpy(s->audio, audio, sizeof(s->audio));
+    memcpy(s->deemph, deemph, n*sizeof(float));
+}
+
+/* Transposed FIR: successive partial sums are independent SIMD lanes. */
+static inline float wfm_fir(float *restrict tail, const float *restrict taps, float x)
+{
+    float y = tail[0] + taps[0]*x;
+    for (unsigned j = 1; j < WFM_TAPS; ++j)
+        tail[j-1] = tail[j] + taps[j]*x;
+    return y;
+}
+
+size_t iq_wfm_process(struct iq_wfm *s, const float *in, float *out, size_t samples, double *power)
+{
+    size_t written = 0;
+    double sum = 0;
+    for (size_t k = 0; k < samples; ++k) {
+        float i = wfm_fir(s->i, s->channel, in[2*k]);
+        float q = wfm_fir(s->q, s->channel, in[2*k+1]);
+        sum += i*i + q*q;
+        float angle = atan2f(q*s->prev_i - i*s->prev_q, i*s->prev_i + q*s->prev_q);
+        s->prev_i = i;
+        s->prev_q = q;
+        float x = wfm_fir(s->mpx, s->audio, angle*s->scale);
+        if (s->decim) {
+            /* Emit the first sample of each complete integer group. */
+            if (!s->count) s->prev_audio = x;
+            if (++s->count == s->decim) {
+                out[written++] = wfm_fir(s->mono, s->deemph, s->prev_audio);
+                s->count = 0;
+            }
+        } else {
+            while (s->pos < 1) {
+                float f = s->pos;
+                out[written++] = wfm_fir(s->mono, s->deemph, (1-f)*s->prev_audio + f*x);
+                s->pos += s->step;
+            }
+            s->pos -= 1;
+            s->prev_audio = x;
+        }
+    }
+    *power = samples ? sum/samples : 0;
+    return written;
 }
 
 static inline int centered(int value, double mean, int limit)

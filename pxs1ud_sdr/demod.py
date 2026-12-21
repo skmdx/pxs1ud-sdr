@@ -384,22 +384,7 @@ class Demodulator:
         self.d1 = max(1, int(self.fs // 240_000))
         self.fs1 = self.fs / self.d1
         self.int_decim2 = round(self.fs1 / AUDIO_RATE) if abs(self.fs1 % AUDIO_RATE) < 1e-3 else 0
-        self.block_max = self.d1 * 512
-
-        # Stage-1 Hann-windowed 2*D1 decimation weights.
-        if self.d1 > 1:
-            w = np.hanning(2 * self.d1).astype(np.float32)
-            w /= w.sum()
-            self._w0 = w[: self.d1]
-            self._w1 = w[self.d1 :]
-        else:
-            self._w0 = None
-            self._w1 = None
-
-        self._iq_rem = np.empty(0, dtype=np.complex64)
-        self._dc = iq.DCBlocker(self.fs) if config.dc_remove else None
-        self._prev_blk = np.zeros(self.d1, dtype=np.complex64)
-        self._cur_phasor = np.complex64(1.0 + 0j)
+        self._channel = iq.Channelizer(self.fs, self.d1, config.freq_hz - self.lo_hz, config.dc_remove)
         self._prev_fm = np.complex64(1.0 + 0j)
         self._ssb_phase = 0.0
         self._am_sync = None
@@ -407,36 +392,30 @@ class Demodulator:
         self._agc_gain = 1.0
         self._sq_open = False
         self._sq_gain = 0.0
-        self._decim2_rem = np.empty(0, dtype=np.float32)
         self._decim2_crem = np.empty(0, dtype=np.complex64)
-        self._build_nco()
         self._build_filters()
 
-    def _build_nco(self):
-        self.f_off = float(self.config.freq_hz - self.lo_hz)
-        self.in_range = abs(self.f_off) <= 0.48 * self.fs
-        self._omega = -2.0 * math.pi * self.f_off / self.fs
-        self._nco_base = np.exp(
-            1j * self._omega * np.arange(self.block_max, dtype=np.float64)
-        ).astype(np.complex64)
+    @property
+    def in_range(self):
+        return abs(self.config.freq_hz - self.lo_hz) <= 0.48 * self.fs
 
     def _build_filters(self):
         mode = self.config.mode
         bw = float(self.config.bw_hz)
         self._am_sync = None
         if mode == "wfm":
-            self._ch_fir = _FIRState(_fir_lowpass(min(0.5 * bw, 0.45 * self.fs1), self.fs1, 49), np.complex64)
-            self._au_fir = _FIRState(_fir_lowpass(15_000.0, self.fs1, 49), np.float32)
-            self._deemph = _FIRState(_deemph_fir(self.config.deemph_us, AUDIO_RATE), np.float32)
-            self._resamp_f = None if self.int_decim2 else _LinearResampler(self.fs1, AUDIO_RATE, np.float32)
-            self._resamp_c = None
+            self._wfm = iq.WFM(
+                _fir_lowpass(min(0.5 * bw, 0.45 * self.fs1), self.fs1, 49),
+                _fir_lowpass(15_000.0, self.fs1, 49),
+                _deemph_fir(self.config.deemph_us, AUDIO_RATE),
+                self.fs1 / AUDIO_RATE, self.int_decim2, self.fs1 / (math.tau * 100_000.0),
+            )
         else:
             pre_pad = 3_000.0 if mode == "am" else 1_500.0
             pre_min = 6_000.0 if mode == "am" else 4_500.0
             pre_cut = min(max(0.5 * bw + pre_pad, pre_min), 20_000.0)
             self._ch_fir = _FIRState(_fir_lowpass(pre_cut, self.fs1, 65), np.complex64)
             self._resamp_c = None if self.int_decim2 else _LinearResampler(self.fs1, AUDIO_RATE, np.complex64)
-            self._resamp_f = None
             if mode == "nfm":
                 self._bb_fir = _FIRState(_fir_lowpass(min(0.5 * bw, 18_000.0), AUDIO_RATE, 65), np.complex64)
                 self._voice_fir = _FIRState(_fir_bandpass(300.0, 3_400.0, AUDIO_RATE, 97), np.float32)
@@ -449,9 +428,8 @@ class Demodulator:
                 self._voice_fir = _FIRState(np.array([1.0], dtype=np.float32), np.float32)
 
     def reconfigure(self, config, lo_hz=None):
-        if (config.dc_remove != self.config.dc_remove or config.enabled != self.config.enabled
-                or (lo_hz is not None and lo_hz != self.lo_hz)):
-            self._dc = iq.DCBlocker(self.fs) if config.dc_remove else None
+        reset_dc = (config.dc_remove != self.config.dc_remove or config.enabled != self.config.enabled
+                    or (lo_hz is not None and lo_hz != self.lo_hz))
         need_nco = (config.freq_hz != self.config.freq_hz) or (lo_hz is not None and lo_hz != self.lo_hz)
         need_filt = (
             config.mode != self.config.mode
@@ -462,53 +440,14 @@ class Demodulator:
         if lo_hz is not None:
             self.lo_hz = int(lo_hz)
         self.config = config
-        if need_nco:
-            self._build_nco()
+        if need_nco or reset_dc:
+            self._channel.tune(config.freq_hz - self.lo_hz, config.dc_remove, reset_dc=reset_dc)
         if need_filt:
             self._prev_fm = np.complex64(1.0 + 0j)
-            self._decim2_rem = np.empty(0, dtype=np.float32)
             self._decim2_crem = np.empty(0, dtype=np.complex64)
             self._build_filters()
         elif need_nco and self._am_sync is not None:
             self._am_sync.reset()
-
-    def _stage1(self, iq_samples):
-        if len(self._iq_rem):
-            iq_samples = np.concatenate((self._iq_rem, iq_samples))
-        n_full = (len(iq_samples) // self.d1) * self.d1
-        self._iq_rem = iq_samples[n_full:].copy()
-        if n_full == 0:
-            return np.empty(0, dtype=np.complex64)
-
-        outs = []
-        pos = 0
-        while pos < n_full:
-            n = min(self.block_max, n_full - pos)
-            seg = iq_samples[pos : pos + n]
-            pos += n
-            mixed = seg * (self._nco_base[:n] * self._cur_phasor)
-            self._cur_phasor = np.complex64(self._cur_phasor * np.exp(1j * self._omega * n))
-            mag = abs(self._cur_phasor)
-            if mag > 0:
-                self._cur_phasor = np.complex64(self._cur_phasor / mag)
-            if self._w0 is None or self._w1 is None:
-                outs.append(mixed)
-            else:
-                blk = mixed.reshape(-1, self.d1)
-                prev = np.vstack((self._prev_blk[None, :], blk[:-1]))
-                self._prev_blk = blk[-1].copy()
-                outs.append((prev * self._w0[None, :]).sum(axis=1) + (blk * self._w1[None, :]).sum(axis=1))
-        return outs[0] if len(outs) == 1 else np.concatenate(outs)
-
-    def _decim2_float(self, x):
-        if self.int_decim2:
-            if len(self._decim2_rem):
-                x = np.concatenate((self._decim2_rem, x))
-            n = (len(x) // self.int_decim2) * self.int_decim2
-            self._decim2_rem = x[n:].copy()
-            return x[:n : self.int_decim2] if n else np.empty(0, dtype=np.float32)
-        assert self._resamp_f is not None
-        return self._resamp_f.process(x)
 
     def _decim2_complex(self, x):
         if self.int_decim2:
@@ -560,29 +499,15 @@ class Demodulator:
             n_au = max(0, int(round(len(iq_samples) * AUDIO_RATE / self.fs)))
             return bytes(n_au * 2), -120.0, False
 
-        # Correct only receiver DC. After mixing, DC can be the wanted AM carrier.
-        if self._dc is not None:
-            iq_samples = self._dc.complex_float(iq_samples)
-        y1 = self._stage1(iq_samples)
+        y1 = self._channel.process(iq_samples)
         if len(y1) == 0:
             return b"", -120.0, self._sq_open
-        y_ch = self._ch_fir.apply(y1)
-        if len(y_ch) == 0:
-            return b"", -120.0, self._sq_open
-
         mode = self.config.mode
         if mode == "wfm":
-            level_db = float(10.0 * np.log10(float(np.mean(np.abs(y_ch) ** 2)) + 1e-24))
-            y_prev = np.concatenate(([self._prev_fm], y_ch[:-1]))
-            self._prev_fm = y_ch[-1]
-            # Normalize +-75 kHz deviation to ~+-0.75 audio amplitude.
-            scale = float(self.fs1 / (2.0 * math.pi * 100_000.0))
-            mpx = (np.angle(y_ch * np.conj(y_prev)) * scale).astype(np.float32)
-            au_hi = self._au_fir.apply(mpx)
-            audio = self._decim2_float(au_hi)
-            audio = self._deemph.apply(audio)
+            audio, power = self._wfm.process(y1)
+            level_db = 10.0 * math.log10(power + 1e-24)
         else:
-            y48 = self._decim2_complex(y_ch)
+            y48 = self._decim2_complex(self._ch_fir.apply(y1))
             if len(y48) == 0:
                 return b"", -120.0, self._sq_open
             if mode == "nfm":

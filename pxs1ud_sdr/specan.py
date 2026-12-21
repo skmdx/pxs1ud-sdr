@@ -431,13 +431,19 @@ def _resolve_measure_plan(options: dict):
 @contextmanager
 def _live_records(sock, reader):
     # 128 full12 frames absorb ~116 ms of DSP or HTTP latency without losing I/Q.
-    records = queue.Queue(maxsize=128)
+    # One producer, one consumer. A slot is returned on each get, so the
+    # fast SimpleQueue path stays bounded even if the HTTP client blocks.
+    slots = queue.SimpleQueue()
+    records = queue.SimpleQueue()
+    for _ in range(128):
+        slots.put(None)
     stopped = threading.Event()
 
     def read():
         try:
             while not stopped.is_set():
                 msg = wire.record(reader)
+                slots.get()
                 records.put(msg)
                 if msg["event"] in ("end", "error"):
                     return
@@ -447,6 +453,7 @@ def _live_records(sock, reader):
     def receive():
         while True:
             item = records.get()
+            slots.put(None)
             if isinstance(item, Exception):
                 raise item
             yield item
@@ -457,12 +464,18 @@ def _live_records(sock, reader):
         yield receive()
     finally:
         stopped.set()
-        # Release the single producer whether it is waiting in read() or put().
+        # Release the producer whether it is waiting for input or a slot.
         with suppress(OSError):
             sock.shutdown(socket.SHUT_RD)
-        with suppress(queue.Empty):
-            records.get_nowait()
+        slots.put(None)
         worker.join()
+
+
+def _audio_event(pcm, level, opened):
+    event = dict(event="audio", rate=demod.AUDIO_RATE, pcm=base64.b64encode(pcm).decode("ascii"),
+                 level_db=level, open=opened)
+    pcm.clear()
+    return event
 
 
 def measure(endpoint, options):
@@ -538,6 +551,7 @@ def measure(endpoint, options):
             stream_started_at = None
             saw_data = False
             retry_reason = None
+            device_stopped = False
 
             try:
                 with wire.connect(endpoint) as sock, sock.makefile("rb") as reader, ExitStack() as stack:
@@ -569,6 +583,8 @@ def measure(endpoint, options):
                             records = stack.enter_context(_live_records(sock, reader))
                         for msg in records:
                             e = msg["event"]
+                            if e == "terminal" and pcm_buf:
+                                yield _audio_event(pcm_buf, last_level, last_open)
                             if e == "start":
                                 hz = msg["hz"]
                                 fmt = msg["format"]
@@ -600,62 +616,56 @@ def measure(endpoint, options):
                                     and time.monotonic() - stream_started_at >= healthy_reset_s
                                 ):
                                     consec_recoveries = 0
-                                audio_on = False
+                                audio_demod = None
                                 if demod_ctrl is not None and demodder is not None:
                                     cfg, ver = demod_ctrl.snapshot()
                                     if ver != seen_ver:
                                         demodder.reconfigure(cfg, lo_hz=hz)
                                         seen_ver = ver
                                         pcm_buf.clear()
-                                    audio_on = cfg.enabled
+                                    if cfg.enabled:
+                                        audio_demod = demodder
                                 # Adapt on every sample, even between spectrum updates with audio off.
-                                samples = None
-                                if ratio != 1 or audio_on or balance is not None or spur is not None:
-                                    frame = converter.complex_float(msg["data"], fmt, spur=spur)
-                                    samples = np.frombuffer(frame, np.complex64)
-                                    if balance is not None:
-                                        samples = balance.complex_float(samples)
-                                if audio_on and demodder is not None and samples is not None:
-                                    pcm, last_level, last_open = demodder.process(samples)
-                                    if pcm:
-                                        pcm_buf.extend(pcm)
-                                        if len(pcm_buf) >= 4096:
-                                            yield dict(
-                                                event="audio",
-                                                rate=demod.AUDIO_RATE,
-                                                pcm=base64.b64encode(bytes(pcm_buf)).decode("ascii"),
-                                                level_db=last_level,
-                                                open=last_open,
-                                            )
-                                            pcm_buf.clear()
-                                if sweep or time.monotonic() - last >= 0.09:
-                                    buf.extend(
-                                        memoryview(samples).cast("B")
-                                        if samples is not None
-                                        else converter.complex_float(msg["data"], fmt)
-                                    )
-                                if not sweep and len(buf) >= n * 8:
+                                spectrum_due = sweep or time.monotonic() - last >= 0.09
+                                if not (spectrum_due or audio_demod or balance or spur or ratio != 1):
+                                    continue
+                                samples = converter.complex_float_array(msg["data"], fmt, spur=spur)
+                                if balance is not None:
+                                    balance.complex_float(samples, inplace=True)
+                                if audio_demod is not None:
+                                    pcm, last_level, last_open = audio_demod.process(samples)
+                                    pcm_buf.extend(pcm)
+                                    if len(pcm_buf) >= 4096:
+                                        yield _audio_event(pcm_buf, last_level, last_open)
+                                if not spectrum_due:
+                                    continue
+                                if sweep or buf or len(samples) < n:
+                                    buf.extend(memoryview(samples).cast("B"))
+                                    if sweep or len(buf) < n * 8:
+                                        continue
                                     pwr = periodogram.power(np.frombuffer(buf, np.complex64))
-                                    powers.append(pwr)
-                                    cv_ring.append(pwr)
-                                    mean_p = np.mean(powers, axis=0)
-                                    if clean_live:
-                                        t_cv = (
-                                            np.std(cv_ring, axis=0) / np.maximum(np.mean(cv_ring, axis=0), 1e-30)
-                                            if len(cv_ring) >= 3
-                                            else np.ones(n, dtype=np.float64)
-                                        )
-                                        db_out = dual_lo.clean_live_psd(mean_p, t_cv, hz + periodogram.freq)
-                                    else:
-                                        db_out = dbfs(mean_p)
-                                    yield dict(
-                                        event="spectrum",
-                                        lo=hz + periodogram.freq[0],
-                                        df=fs / n,
-                                        db=np.round(db_out, 2).tolist(),
-                                    )
                                     buf.clear()
-                                    last = time.monotonic()
+                                else:
+                                    pwr = periodogram.power(samples)
+                                powers.append(pwr)
+                                cv_ring.append(pwr)
+                                mean_p = np.mean(powers, axis=0)
+                                if clean_live:
+                                    t_cv = (
+                                        np.std(cv_ring, axis=0) / np.maximum(np.mean(cv_ring, axis=0), 1e-30)
+                                        if len(cv_ring) >= 3
+                                        else np.ones(n, dtype=np.float64)
+                                    )
+                                    db_out = dual_lo.clean_live_psd(mean_p, t_cv, hz + periodogram.freq)
+                                else:
+                                    db_out = dbfs(mean_p)
+                                yield dict(
+                                    event="spectrum",
+                                    lo=hz + periodogram.freq[0],
+                                    df=fs / n,
+                                    db=np.round(db_out, 2).tolist(),
+                                )
+                                last = time.monotonic()
                             elif e == "terminal" and stitch is not None:
                                 if periodogram is None:
                                     raise ValueError("received terminal before start")
@@ -677,6 +687,7 @@ def measure(endpoint, options):
                                     and consec_recoveries < max_consec_recoveries
                                 ):
                                     retry_reason = reason
+                                    device_stopped = True
                                     break
                                 yield msg
                                 return
@@ -695,7 +706,10 @@ def measure(endpoint, options):
             consec_recoveries += 1
             recoveries += 1
             yield dict(event="recover", reason=retry_reason, count=recoveries)
-            time.sleep(0.25)
+            # The server has already restored the receiver on a device stop.
+            # Back off on connection failures and repeated device stops.
+            if not device_stopped or consec_recoveries > 1:
+                time.sleep(0.25)
     finally:
         if session_id:
             with _SESSIONS_LOCK:

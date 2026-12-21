@@ -37,28 +37,25 @@ def clean_live_psd(psd, t_cv, freqs, *, threshold_db=6.0):
     floor = float(np.median(quiet)) if len(quiet) >= 32 else q02 + 1.4
     snr = db - floor
     half_20k = max(4, int(round(20_000.0 / max(df, 1.0))))
+    # All candidate windows use the same unmodified excess power.
+    excess = np.where(snr >= 3.8, 10.0 ** (snr / 10.0) - 1.0, 0.0)
     for i0, i1 in _merge_runs(np.flatnonzero(snr >= threshold_db), max(1, int(round(8_000.0 / max(df, 1.0))))):
         seg = snr[i0 : i1 + 1]
-        pk = i0 + int(np.argmax(seg))
+        pk = i0 if i0 == i1 else i0 + int(seg.argmax())
         pk_snr = float(snr[pk])
-        cut10 = max(threshold_db, pk_snr - 10.0)
-        hi10 = np.flatnonzero(seg >= cut10)
-        bw_10 = float((hi10[-1] - hi10[0] + 1) * df) if len(hi10) else df
-        if bw_10 > 3.5 * df:
-            continue
+        if len(seg) > 3:
+            hi10 = np.flatnonzero(seg >= max(threshold_db, pk_snr - 10.0))
+            if hi10[-1] - hi10[0] >= 3:
+                continue
         w0, w1 = max(0, pk - half_20k), min(n, pk + half_20k + 1)
-        ws = snr[w0:w1]
-        wex = np.where(ws >= 3.8, np.maximum(10.0 ** (ws / 10.0) - 1.0, 0.0), 0.0)
-        c0, c1 = max(0, pk - 1 - w0), min(len(wex), pk + 2 - w0)
-        conc3 = float(wex[c0:c1].sum() / max(float(wex.sum()), 1e-12))
+        near = excess[max(0, pk-1):pk+2].sum()
+        if near / max(float(excess[w0:w1].sum()), 1e-12) < .70:
+            continue
         rho = 10.0 ** (pk_snr / 10.0)
         cv_cw = math.sqrt(2.0 * rho + 1.0) / (rho + 1.0)
         cv_pk = float(t_cv[pk])
         on_grid = _is_clock_grid(float(freqs[pk]))
-        is_spur = (
-            (on_grid and conc3 >= 0.70 and cv_pk <= max(0.55, 1.85 * cv_cw))
-            or (conc3 >= 0.70 and cv_pk <= max(0.35, 1.45 * cv_cw))
-        )
+        is_spur = cv_pk <= (max(0.55, 1.85 * cv_cw) if on_grid else max(0.35, 1.45 * cv_cw))
         if is_spur:
             s0, s1 = max(0, i0 - 1), min(n, i1 + 2)
             # Bridge cleanly across the suppressed spur using immediate neighbors.

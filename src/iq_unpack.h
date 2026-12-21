@@ -34,12 +34,32 @@ void iq_dc_init(struct iq_dc *dc, double rate);
 void iq_dc_remove(struct iq_dc *dc, uint8_t *lanes, size_t samples, int wide);
 void iq_dc_float(struct iq_dc *dc, const float *in, float *out, size_t samples);
 
+/* One oscillator and overlapping 2*factor Hann window per audio channel.
+ * Output capacity is ceil(samples/factor) complex samples. */
+struct iq_channel;
+size_t iq_channel_size(void);
+int iq_channel_init(struct iq_channel *s, unsigned factor);
+void iq_channel_tune(struct iq_channel *s, double radians, double dc_rate, int reset_dc);
+size_t iq_channel_process(struct iq_channel *s, const float *in, float *out, size_t samples);
+
+/* WFM at the channelizer output rate. Supply 49 channel and audio taps
+ * and up to 49 de-emphasis taps, in causal order. */
+struct iq_wfm;
+size_t iq_wfm_size(void);
+void iq_wfm_init(struct iq_wfm *s, const float *channel, const float *audio,
+                 const float *deemph, size_t n, double step, unsigned decim, float scale);
+size_t iq_wfm_process(struct iq_wfm *s, const float *in, float *out, size_t samples, double *power);
+
 /* Estimate image leakage from the uncorrected output of the real FIR.
  * Use one state per uninterrupted stream, before frequency translation. */
+enum { IQ_MOMENTS = 4 };
+struct iq_moments {
+    double i[IQ_MOMENTS], q[IQ_MOMENTS], ii[IQ_MOMENTS], qq[IQ_MOMENTS], iq[IQ_MOMENTS];
+};
 struct iq_balance {
     unsigned window, count;
-    double i, q, ii, qq, iq;
-    double mean_i, mean_q, real, imag, gain;
+    struct iq_moments sums;
+    double mean_i, mean_q, scale_i, scale_q, cross;
 };
 size_t iq_balance_size(void);
 void iq_balance_init(struct iq_balance *s, double rate);

@@ -97,7 +97,7 @@ def receiver():
     lib = native("usb")
     ptr = ctypes.c_void_p()
     lib.usb_start.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-    lib.usb_finish.argtypes = [ctypes.c_void_p]
+    lib.usb_finish.argtypes = lib.usb_prepare_spool.argtypes = [ctypes.c_void_p]
     lib.usb_read.argtypes = lib.usb_send.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
     rc = lib.usb_start(ctypes.byref(ptr))
     if rc < 0:
@@ -191,7 +191,9 @@ def check_clock(request, minimum=900000):
     sample()  # Drain first-query latency before establishing the timing reference.
     references = [sample()]
     lower, upper = 0.0, float("inf")
-    for delay in (0.5, 2.0):
+    # A low-latency reply can already prove the same bounds at 50 ms.
+    # Retain the 0.5 and 2.5 s observations when USB jitter is larger.
+    for delay in (0.05, 0.45, 2.0):
         time.sleep(delay)
         c, last, d = sample()
         # A delayed initial USB reply can leave its interval too wide even
@@ -363,6 +365,11 @@ def _receive_stream(send, read, output, meta, stop, canonical, end_of_data, forw
         time.sleep((stop_limit + extra) * frame_period + .020)
 
     while terminal_error or not terminal or meta["received"] < meta.get("submitted", banks):
+        # An overrun can leave submitted data behind the terminal. Once
+        # all its completions and payloads agree there is nothing to drain.
+        if (terminal_error and meta["overrun"] and meta["received"] == meta["submitted"]
+                and meta["received_frames"] == meta["submitted_frames"] == meta["done_count"]):
+            raise terminal_error
         if stop and stop() and not stopping:
             # Leave the queued IN requests intact. When they fill, the device
             # takes its bounded queue-full exit and restores the DMA registers.
@@ -551,6 +558,8 @@ def acquire(connection, hz, banks, filtering, settle_ms, output, *, streaming=Fa
                 received=0, status="incomplete")
     if request(503) != VERSION:
         raise ClockError(f"expected {VERSION.decode()}")
+    if socket_output is not None and read.lib.usb_prepare_spool(read.ptr) < 0:
+        raise OSError("cannot allocate USB socket spool")
     narrow_preapplied = False
     try:
         if stop and stop():

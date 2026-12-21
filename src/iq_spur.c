@@ -321,6 +321,16 @@ static inline void advance(struct group *g, __m256d i, __m256d q)
     g->v = _mm256_fmadd_pd(g->pr, g->v, im);
 }
 
+static inline void cancel_output(__m256d y, __m256d z, __m128d gi, __m128d gq, float *i, float *q)
+{
+    __m256d pairs = _mm256_hadd_pd(y, z);
+    __m128d sum = _mm_add_pd(_mm256_castpd256_pd128(pairs), _mm256_extractf128_pd(pairs, 1));
+    __m128d out = _mm_fmadd_pd(gi, _mm_set1_pd(*i), _mm_mul_pd(gq, _mm_set1_pd(*q)));
+    __m128 v = _mm_cvtpd_ps(_mm_add_pd(out, sum));
+    *i = _mm_cvtss_f32(v);
+    *q = _mm_cvtss_f32(_mm_shuffle_ps(v, v, 1));
+}
+
 /* Inlining into the bank and FFT loops makes GCC spill pole coefficients. */
 #ifdef __GNUC__
 __attribute__((noinline))
@@ -328,36 +338,36 @@ __attribute__((noinline))
 static void cancel(struct iq_spur *s, float *restrict xi, float *restrict xq, unsigned count)
 {
     /* Interleave two groups to overlap dependent FMAs and share broadcasts. */
+    __m128d gi = _mm_set_pd(cimag(s->gain), creal(s->gain));
+    __m128d gq = _mm_set_pd(creal(s->gain), -cimag(s->gain));
     __m256d y[CHUNK], z[CHUNK];
     for (unsigned j = 0; j < s->active; j += 2 * LANES) {
         struct poles *p = &s->poles[j / LANES];
         int pair = j + LANES < s->active;
+        int last = j + 2*LANES >= s->active;
         struct group a = load_group(p), b = load_group(p + 1);
         for (unsigned k = 0; k < count; ++k) {
             __m256d u = pair ? _mm256_add_pd(a.u, b.u) : a.u;
             __m256d v = pair ? _mm256_add_pd(a.v, b.v) : a.v;
-            y[k] = j ? _mm256_add_pd(y[k], u) : u;
-            z[k] = j ? _mm256_add_pd(z[k], v) : v;
+            if (j) {
+                u = _mm256_add_pd(y[k], u);
+                v = _mm256_add_pd(z[k], v);
+            }
             __m256d i = _mm256_cvtps_pd(_mm_broadcast_ss(xi + k));
             __m256d q = _mm256_cvtps_pd(_mm_broadcast_ss(xq + k));
             advance(&a, i, q);
             if (pair) advance(&b, i, q);
+            if (last) {
+                cancel_output(u, v, gi, gq, xi+k, xq+k);
+            } else {
+                y[k] = u;
+                z[k] = v;
+            }
         }
         _mm256_storeu_pd(p->i, a.u);
         _mm256_storeu_pd(p->q, a.v);
         _mm256_storeu_pd(p[1].i, b.u);
         _mm256_storeu_pd(p[1].q, b.v);
-    }
-
-    __m128d gi = _mm_set_pd(cimag(s->gain), creal(s->gain));
-    __m128d gq = _mm_set_pd(creal(s->gain), -cimag(s->gain));
-    for (unsigned k = 0; k < count; ++k) {
-        __m256d pairs = _mm256_hadd_pd(y[k], z[k]);
-        __m128d sum = _mm_add_pd(_mm256_castpd256_pd128(pairs), _mm256_extractf128_pd(pairs, 1));
-        __m128d out = _mm_fmadd_pd(gi, _mm_set1_pd(xi[k]), _mm_mul_pd(gq, _mm_set1_pd(xq[k])));
-        __m128 v = _mm_cvtpd_ps(_mm_add_pd(out, sum));
-        xi[k] = _mm_cvtss_f32(v);
-        xq[k] = _mm_cvtss_f32(_mm_shuffle_ps(v, v, 1));
     }
 }
 #else
