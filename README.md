@@ -80,6 +80,10 @@ pxs1ud-iq harmonic 1503400000 iq1503-h3 --order 3 --seconds 2   # 奇数次高�
 # ローカル接続（起動後、ブラウザで http://127.0.0.1:8074/ を開く）
 pxs1ud-specan --receiver /run/pxs1ud/pxs1ud-iq.sock
 
+# SoapySDR 受信機（例: LDT-1S310U / SoapyMiri）を併用または単独で使う
+pxs1ud-specan --receiver /run/pxs1ud/pxs1ud-iq.sock \
+  --soapy "driver=soapyMiri,label=LDT-1S310U,transfer=BULK"
+
 # リモートの pxs1ud-rtl-tcp へ SSH ポートフォワード経由で接続
 ssh -NT -o ExitOnForwardFailure=yes -L 1235:127.0.0.1:1235 "$receiver_host"
 pxs1ud-specan --receiver 127.0.0.1:1235

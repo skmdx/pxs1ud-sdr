@@ -12,7 +12,8 @@
 <body>
 <header class="topbar">
   <div class="bar">
-    <h1><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h3l2-6 3 13 4-16 3 14 2-5h3"/></svg> PX-S1UD <small>SDR</small></h1>
+    <h1><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h3l2-6 3 13 4-16 3 14 2-5h3"/></svg><span id="brandTitle">PX-S1UD</span> <small>SDR</small></h1>
+    <select id="receiver" aria-label="受信機" hidden></select>
     <nav aria-label="測定モード">
       <button type="button" id="liveMode" aria-pressed="true"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h4l3-8 5 16 4-8h4"/></svg>ライブ</button>
       <button type="button" id="sweepMode" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4v16h16M8 16l4-6 3 3 5-8"/></svg>スイープ</button>
@@ -44,7 +45,7 @@
         <optgroup id="airStations" label="航空無線"></optgroup>
         <optgroup id="hamStations" label="アマチュア無線"></optgroup>
       </select>
-      <div class="lo-controls">
+      <div id="loControls" class="lo-controls">
         <label>選局対象<select id="loTarget">
           <option value="hz">中心</option>
           <option value="demodHz" selected>復調</option>
@@ -68,10 +69,11 @@
       <label id="repeatWrap" class="toggle">繰り返し測定<input type="checkbox" id="repeat"></label>
       <label id="singleLoWrap" class="toggle" hidden title="1 つの LO のみに現れた間欠信号も検出">単発信号を含める<input type="checkbox" id="singleLo" checked></label>
     </div>
-    <label class="profile">受信プロファイル<select id="profile"><!-- native options -->
+    <label id="profileWrap" class="profile">受信プロファイル<select id="profile"><!-- native options -->
       <optgroup label="12 bit 可逆 (XOR24)"><!-- lossless options --></optgroup>
       <optgroup label="クロック選択"><!-- clock options --></optgroup>
       <optgroup id="subspans" label="狭帯域 FIR"><!-- FIR options --></optgroup></select></label>
+    <label id="soapyRateWrap" class="profile" hidden>サンプルレート<select id="soapyRate"></select></label>
   </section>
 
   <section id="audioBar" class="panel audio" aria-labelledby="audioTitle">
@@ -150,12 +152,23 @@
   <h2 id="settingsTitle"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h5m4 0h9M3 12h11m4 0h3M3 18h3m4 0h11M8 4v4m8 2v4m-8 2v4"/></svg>詳細設定 <button type="button" id="closeSettings" aria-label="閉じる"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg></button></h2>
   <fieldset>
     <legend>ゲイン・フィルター</legend>
-    <div class="gains">
-      <label title="空欄または0で自動（VHFは高感度既定）。1〜5でRF LNA/VHF結合を固定（強電界時は1〜4で減衰）">RF LNA<input class="short" id="lna" type="number" min="0" max="5" step="1" placeholder="自動"></label>
-      <label title="空欄または0で純正AGC。1〜7でRFミキサ段を固定">Mixer<input class="short" id="mixer" type="number" min="0" max="7" step="1" placeholder="自動"></label>
-      <label title="空欄は自動ゲイン。6〜89でアナログベースバンドのゲインを固定">PGA<input class="short" id="pga" type="number" min="6" max="89" step="1" placeholder="自動"></label>
+    <div id="nativeGainFields" class="stack">
+      <div class="gains">
+        <label title="空欄または0で自動（VHFは高感度既定）。1〜5でRF LNA/VHF結合を固定（強電界時は1〜4で減衰）">RF LNA<input class="short" id="lna" type="number" min="0" max="5" step="1" placeholder="自動"></label>
+        <label title="空欄または0で純正AGC。1〜7でRFミキサ段を固定">Mixer<input class="short" id="mixer" type="number" min="0" max="7" step="1" placeholder="自動"></label>
+        <label title="空欄は自動ゲイン。6〜89でアナログベースバンドのゲインを固定">PGA<input class="short" id="pga" type="number" min="6" max="89" step="1" placeholder="自動"></label>
+      </div>
+      <label>アナログ LPF<select id="lpf"><option value="0">自動</option><option value="1">1.8 MHz</option><option value="2">3.4 MHz</option><option value="3">5.0 MHz</option><option value="4">7.2 MHz</option><option value="5">10.0 MHz</option><option value="6">10.8 MHz</option><option value="7">11.4 MHz</option><optgroup label="単局狭帯域"><option value="8">狭帯域 280 kHz (AM/NFM)</option><option value="9">狭帯域 350 kHz (FM標準)</option><option value="10">狭帯域 390 kHz</option><option value="11">狭帯域 490 kHz (WFM推奨)</option></optgroup></select></label>
     </div>
-    <label>アナログ LPF<select id="lpf"><option value="0">自動</option><option value="1">1.8 MHz</option><option value="2">3.4 MHz</option><option value="3">5.0 MHz</option><option value="4">7.2 MHz</option><option value="5">10.0 MHz</option><option value="6">10.8 MHz</option><option value="7">11.4 MHz</option><optgroup label="単局狭帯域"><option value="8">狭帯域 280 kHz (AM/NFM)</option><option value="9">狭帯域 350 kHz (FM標準)</option><option value="10">狭帯域 390 kHz</option><option value="11">狭帯域 490 kHz (WFM推奨)</option></optgroup></select></label>
+    <div id="soapyGainFields" class="stack" hidden>
+      <label id="soapyAgcWrap" class="toggle" hidden>自動ゲイン (AGC)<input type="checkbox" id="soapyAgc"></label>
+      <div id="soapyGains" class="stack"></div>
+      <div class="pair">
+        <label id="soapyBwWrap">アナログ帯域幅<select id="soapyBw"><option value="0">自動</option></select></label>
+        <label id="soapyPpmWrap">周波数補正<span class="unit"><input id="soapyPpm" type="number" inputmode="decimal" min="-1000" max="1000" step="0.1" value="0"><span>ppm</span></span></label>
+      </div>
+      <div id="soapySettings" class="stack" hidden></div>
+    </div>
   </fieldset>
   <fieldset>
     <legend>解析</legend>

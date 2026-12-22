@@ -151,7 +151,7 @@ def analyze_grid(
     dual = (count >= 2) & (freqs >= start_hz) & (freqs <= stop_hz)
     for b in range(len(HW_BAND_EDGES) + 1):
         lo_e = 0 if b == 0 else HW_BAND_EDGES[b - 1]
-        hi_e = HW_BAND_EDGES[b] if b < len(HW_BAND_EDGES) else wire.FREQ_MAX + 1
+        hi_e = HW_BAND_EDGES[b] if b < len(HW_BAND_EDGES) else math.inf
         m_b = dual & (freqs >= lo_e) & (freqs < hi_e)
         if np.any(m_b):
             vals = snr_min[m_b]
@@ -421,7 +421,7 @@ def analyze_grid(
     floor_dbfs = np.full(n_grid, np.nan, dtype=np.float64)
     for b in range(len(HW_BAND_EDGES) + 1):
         lo_e = 0 if b == 0 else HW_BAND_EDGES[b - 1]
-        hi_e = HW_BAND_EDGES[b] if b < len(HW_BAND_EDGES) else wire.FREQ_MAX + 1
+        hi_e = HW_BAND_EDGES[b] if b < len(HW_BAND_EDGES) else math.inf
         m_b = dual & (freqs >= lo_e) & (freqs < hi_e)
         if np.any(m_b) and b in resolved_ref:
             floor_dbfs[m_b] = resolved_ref[b] + 1.4

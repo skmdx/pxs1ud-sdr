@@ -26,3 +26,10 @@ test('soapy', py, args: [files('../../tests/soapy_host.py'), soapy_client],
   depends: soapy_module, suite: 'host', timeout: 90,
   env: {'SOAPY_SDR_ROOT': meson.current_build_dir(), 'SOAPY_SDR_PLUGIN_PATH': meson.current_build_dir(),
         'PYTHONPATH': meson.project_source_root(), 'PYTHONDONTWRITEBYTECODE': '1'})
+if specan_enabled
+  test('soapy-specan', py, args: [files('../../tests/soapy_specan.py')],
+    depends: [soapy_module, soapy_client_lib, qam_lib, web_assets], suite: 'host', timeout: 90,
+    env: {'SOAPY_SDR_ROOT': meson.current_build_dir(), 'SOAPY_SDR_PLUGIN_PATH': meson.current_build_dir(),
+          'PXS1UD_SDR_LIBDIR': meson.project_build_root(), 'PXS1UD_SDR_DATADIR': meson.project_build_root(),
+          'PYTHONPATH': meson.project_source_root(), 'PYTHONDONTWRITEBYTECODE': '1'})
+endif

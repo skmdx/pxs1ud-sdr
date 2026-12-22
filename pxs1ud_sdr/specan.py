@@ -16,7 +16,7 @@ import threading
 import time
 
 import numpy as np
-from . import data_path, demod, iq, rates, rf, wire
+from . import data_path, demod, iq, rates, rf, soapy_rx, wire
 from .profiles import SCAN_PROFILES
 from .receiver import ReceiverSession
 from .scan import artifacts, entropy, sweep as dual_lo
@@ -521,7 +521,7 @@ def measure(endpoint, options):
 
     if session_id and demod_ctrl is not None:
         with _SESSIONS_LOCK:
-            _SESSIONS[session_id] = demod_ctrl
+            _SESSIONS[session_id] = (demod_ctrl, (wire.FREQ_MIN, wire.FREQ_MAX))
 
     try:
         # Send only the native wire fields so receiver protocol stays strict.
@@ -714,12 +714,22 @@ def measure(endpoint, options):
     finally:
         if session_id:
             with _SESSIONS_LOCK:
-                if _SESSIONS.get(session_id) is demod_ctrl:
+                entry = _SESSIONS.get(session_id)
+                if entry is not None and entry[0] is demod_ctrl:
                     _SESSIONS.pop(session_id, None)
 
 
-def handler(endpoint):
+def handler(endpoint=None, *, soapy_receivers=()):
     root = data_path("web")
+    receivers = {}
+    if endpoint:
+        receivers["native"] = ("native", endpoint)
+    for sr in soapy_receivers:
+        receivers[sr.id] = ("soapy", sr)
+    if not receivers:
+        raise ValueError("at least one receiver must be configured")
+    default_receiver = next(iter(receivers))
+
     native_options = []
     lossless_options = []
     clock_options = []
@@ -752,15 +762,39 @@ def handler(endpoint):
             return obj
 
         def do_GET(self):
+            path, _, query = self.path.partition("?")
+            if path == "/receivers":
+                refresh = "refresh=1" in query.split("&")
+                items = []
+                for rx_id, (kind, target) in receivers.items():
+                    if kind == "native":
+                        items.append(dict(
+                            id=rx_id,
+                            kind="native",
+                            label="PX-S1UD",
+                            available=True,
+                            freq_min_hz=wire.FREQ_MIN,
+                            freq_max_hz=wire.FREQ_MAX,
+                        ))
+                    else:
+                        items.append(target.describe(refresh=refresh))
+                payload = wire.line(dict(default=default_receiver, receivers=items))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
             files = {
                 "/": ("index.html", "text/html"),
                 "/analyzer.js": ("analyzer.js", "text/javascript"),
                 "/analyzer.css": ("analyzer.css", "text/css"),
             }
-            if self.path not in files:
+            if path not in files:
                 self.send_error(404)
                 return
-            filename, kind = files[self.path]
+            filename, kind = files[path]
             data = (root / filename).read_bytes()
             if filename == "index.html":
                 data = data.replace(b"<!-- native options -->", "".join(native_options).encode())
@@ -780,16 +814,17 @@ def handler(endpoint):
                     sid = body.get("session")
                     if not isinstance(sid, str) or not sid:
                         raise ValueError("missing session")
-                    cfg = demod.DemodConfig.parse(body)
+                    with _SESSIONS_LOCK:
+                        entry = _SESSIONS.get(sid)
+                    freq_range = entry[1] if entry is not None else (wire.FREQ_MIN, wire.FREQ_MAX)
+                    cfg = demod.DemodConfig.parse(body, freq_range=freq_range)
                 except ValueError:
                     self.send_error(400)
                     return
-                with _SESSIONS_LOCK:
-                    ctrl = _SESSIONS.get(sid)
-                if ctrl is None:
+                if entry is None:
                     self.send_error(404)
                     return
-                ctrl.update(cfg)
+                entry[0].update(cfg)
                 payload = wire.line(dict(ok=True, mode=cfg.mode, freq_hz=cfg.freq_hz, enabled=cfg.enabled))
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -806,6 +841,11 @@ def handler(endpoint):
             except ValueError:
                 self.send_error(400)
                 return
+            rx_id = options.get("receiver") or default_receiver
+            if not isinstance(rx_id, str) or rx_id not in receivers:
+                self.send_error(400)
+                return
+            rx_kind, rx_target = receivers[rx_id]
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
             self.send_header("Cache-Control", "no-store")
@@ -813,7 +853,17 @@ def handler(endpoint):
             # A browser that stops reading must eventually release its receiver.
             self.connection.settimeout(10)
             try:
-                with closing(measure(endpoint, options)) as messages:
+                stream = (
+                    measure(rx_target, options)
+                    if rx_kind == "native"
+                    else rx_target.measure(
+                        options,
+                        sessions=_SESSIONS,
+                        sessions_lock=_SESSIONS_LOCK,
+                        demod_session_cls=_DemodSession,
+                    )
+                )
+                with closing(stream) as messages:
                     for msg in messages:
                         self.wfile.write(wire.line(msg))
             except (BrokenPipeError, ConnectionResetError):
@@ -831,10 +881,17 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--host", action="append", help="bind address (repeatable; default 127.0.0.1)")
     p.add_argument("--port", type=int, default=8074)
-    p.add_argument("--receiver", default="127.0.0.1:1235")
+    p.add_argument("--receiver", default=None, help="native PX-S1UD I/Q endpoint (default 127.0.0.1:1235 when --soapy is omitted)")
+    p.add_argument("--soapy", action="append", default=[], help="SoapySDR receiver args (repeatable, e.g. 'driver=soapyMiri,label=LDT-1S310U,transfer=BULK' or 'auto')")
     a = p.parse_args()
+    receiver = a.receiver
+    if receiver is None and not a.soapy:
+        receiver = "127.0.0.1:1235"
+    soapy_receivers = soapy_rx.build_soapy_receivers(a.soapy, skip_pxs1ud_in_auto=bool(receiver))
+    if not receiver and not soapy_receivers:
+        p.error("no receivers configured or discovered")
     hosts = list(dict.fromkeys(a.host or ["127.0.0.1"]))
-    app = handler(a.receiver)
+    app = handler(receiver, soapy_receivers=soapy_receivers)
     with ExitStack() as stack:
         servers = []
         for host in hosts:

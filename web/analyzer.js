@@ -12,6 +12,17 @@ let appMode = 'live',
   low = [],
   marks = [],
   nextMark = 0;
+let receivers = [],
+  activeReceiver = {
+    id: 'native',
+    kind: 'native',
+    label: 'PX-S1UD',
+    available: true,
+    freq_min_hz: Math.round(Number(el('hz').min) * 1e6),
+    freq_max_hz: Math.round(Number(el('hz').max) * 1e6),
+  };
+const soapyStateById = new Map();
+const isSoapy = () => Boolean(activeReceiver && activeReceiver.kind === 'soapy');
 // Auto-fit applies to the current trace. Keep the user's scale for the next acquisition.
 const dbScale = { ref: num('ref'), range: num('range') },
   sigmaScale = { ref: 50, range: 50 };
@@ -32,8 +43,7 @@ let view = null,
   suppressClickUntil = 0,
   prevWideLpf = 0;
 
-const presets = [
-  ['Full', Number(el('hz').min), Number(el('hz').max)],
+const basePresets = [
   ['FM', 76, 108],
   ['Air', 118, 137],
   ['VHF', 136, 222],
@@ -41,12 +51,47 @@ const presets = [
   ['TV', 470, 710],
   ['LTE', 850, 960],
 ];
+let presets = [];
+
+function formatRate(hz) {
+  return hz >= 1e6
+    ? (hz / 1e6).toFixed(3).replace(/\.?0+$/, '') + ' Msps'
+    : (hz / 1e3).toFixed(1).replace(/\.0$/, '') + ' ksps';
+}
+
+function formatBw(hz) {
+  return hz >= 1e6
+    ? (hz / 1e6).toFixed(3).replace(/\.?0+$/, '') + ' MHz'
+    : (hz / 1e3).toFixed(1).replace(/\.0$/, '') + ' kHz';
+}
+
+function rebuildPresets() {
+  const minMhz = Number(el('hz').min),
+    maxMhz = Number(el('hz').max);
+  presets = [['Full', minMhz, maxMhz]];
+  for (const [label, lo, hi] of basePresets) {
+    if (hi > minMhz && lo < maxMhz) {
+      presets.push([label, Math.max(minMhz, lo), Math.min(maxMhz, hi)]);
+    }
+  }
+  const sel = el('presets');
+  sel.length = 1;
+  for (const [index, [label, lo, hi]] of presets.entries()) {
+    const loStr = Number(lo.toFixed(2));
+    const hiStr = Number(hi.toFixed(2));
+    sel.add(new Option(label + ' · ' + loStr + '–' + hiStr + ' MHz', index));
+  }
+}
 
 function clampFreqMhz(mhz) {
   return Math.min(Number(el('hz').max), Math.max(Number(el('hz').min), mhz));
 }
 
 function activeSpanMhz() {
+  if (isSoapy()) {
+    const r = num('soapyRate');
+    return (r > 0 ? r : activeReceiver.default_rate || 2048000) / 1e6;
+  }
   const prof = el('profile').value;
   const sub = Number(prof);
   if (sub > 0) return sub / 1e6;
@@ -90,7 +135,7 @@ function inSel8HarmonicCollision(mhz) {
 }
 
 function isNarrowLpf() {
-  return num('lpf') >= 8;
+  return !isSoapy() && num('lpf') >= 8;
 }
 
 function defaultNarrowLpf(dmode = el('demodMode').value) {
@@ -109,6 +154,13 @@ function syncNarrowLpfForMode(dmode) {
 }
 
 function offsetCenterMhz(targetMhz, preferredLoMhz = null) {
+  if (isSoapy()) {
+    const span = activeSpanMhz();
+    const off = Math.min(1.0, Math.min(0.4 * span, Math.max(0.25, 0.25 * span)));
+    let lo = clampFreqMhz(targetMhz + off);
+    if (Math.abs(lo - targetMhz) < Math.min(0.1, 0.15 * span)) lo = clampFreqMhz(targetMhz - off);
+    return lo;
+  }
   // In ultra-narrow analog LPF mode (280..490 kHz), place the station at +80/+100 kHz IF.
   if (isNarrowLpf()) {
     const off = narrowIfOffsetMhz();
@@ -220,7 +272,7 @@ function setCenter(mhz) {
 function centerOnStation(preferredLo = null) {
   el('loTarget').value = 'demodHz';
   el('hz').value = offsetCenterMhz(num('demodHz'), preferredLo).toFixed(6);
-  pendingAutoLo = !isNarrowLpf();
+  pendingAutoLo = !isSoapy() && !isNarrowLpf();
   retune();
 }
 
@@ -286,9 +338,7 @@ el('narrowRx').onclick = () => {
   }
   centerOnStation();
 };
-for (const [index, [label, lo, hi]] of presets.entries()) {
-  el('presets').add(new Option(label + ' · ' + lo + '–' + hi + ' MHz', index));
-}
+rebuildPresets();
 el('presets').onchange = () => {
   if (!el('presets').value) return;
   const [, lo, hi] = presets[Number(el('presets').value)];
@@ -414,17 +464,18 @@ function updateWaterfall() {
 function updateSweepUi() {
   const ent = isEntropy();
   const cleanSweep = appMode === 'sweep' && el('clean').checked;
+  const soapy = isSoapy();
   el('stepWrap').hidden = ent || cleanSweep;
-  el('banksWrap').hidden = ent || cleanSweep;
+  el('banksWrap').hidden = soapy || ent || cleanSweep;
   el('repeatWrap').hidden = ent;
   el('dwellWrap').hidden = !ent;
   el('zThreshWrap').hidden = !ent;
   el('singleLoWrap').hidden = !ent;
   el('cleanWrap').hidden = ent;
   updateWaterfall();
-  el('corrWrap').hidden = ent || el('clean').checked;
+  el('corrWrap').hidden = soapy || ent || el('clean').checked;
   el('iqBalanceWrap').hidden = isBandMode();
-  el('spurFilterWrap').hidden = isBandMode();
+  el('spurFilterWrap').hidden = soapy || isBandMode();
   el('avgWrap').hidden = isBandMode();
   el('ref').nextElementSibling.textContent = ent ? 'σ' : 'dBFS/Hz';
   el('range').nextElementSibling.textContent = ent ? 'σ' : 'dB';
@@ -576,7 +627,12 @@ function jumpToListen(mhz, bwHz) {
 function updateAdvMeta() {
   const fields = ['FFT ' + el('fft').value];
   if (!isBandMode()) fields.push('平均 ' + el('avg').value);
-  if (num('lpf')) fields.push('LPF ' + el('lpf').selectedOptions[0].textContent);
+  if (isSoapy()) {
+    if (num('soapyBw')) fields.push('BW ' + el('soapyBw').selectedOptions[0].textContent);
+    if (num('soapyPpm')) fields.push(num('soapyPpm') + ' ppm');
+  } else if (num('lpf')) {
+    fields.push('LPF ' + el('lpf').selectedOptions[0].textContent);
+  }
   el('advMeta').textContent = fields.join(' · ');
   el('scaleMin').textContent = num('ref') - num('range');
   el('scaleMax').textContent = num('ref');
@@ -735,6 +791,7 @@ async function start(autoLo = pendingAutoLo) {
     controller = new AbortController();
   running = controller;
   setState('接続中');
+  const soapy = isSoapy();
   const profile = el('profile').value;
   const clean = el('clean').checked;
   const ent = isEntropy();
@@ -743,7 +800,6 @@ async function start(autoLo = pendingAutoLo) {
   if (ent) {
     cmd = {
       op: 'entropy',
-      profile: scanProfile(),
       fft: num('fft'),
       start_hz: Math.round(num('lo') * 1e6),
       stop_hz: Math.round(num('hi') * 1e6),
@@ -751,39 +807,49 @@ async function start(autoLo = pendingAutoLo) {
       z_threshold: num('zThresh'),
       include_single_lo: el('singleLo').checked,
     };
+    if (!soapy) cmd.profile = scanProfile();
   } else {
     cmd = {
       op: swp ? 'sweep' : 'stream',
-      profile: swp && clean ? scanProfile() : profile,
       fft: num('fft'),
       average: num('avg'),
-      if_correction: clean || el('corr').checked,
       clean,
     };
+    if (!soapy) {
+      cmd.profile = swp && clean ? scanProfile() : profile;
+      cmd.if_correction = clean || el('corr').checked;
+    }
     if (!swp) {
       sessionId = 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
       cmd.session = sessionId;
       cmd.iq_balance = el('iqBalance').checked;
-      cmd.spur_filter = el('spurFilter').checked;
       cmd.demod = demodPayload();
-      if (autoLo && !isNarrowLpf()) cmd.auto_lo = true;
-      if (num('profile')) cmd.subspan = num('profile');
+      if (!soapy) {
+        cmd.spur_filter = el('spurFilter').checked;
+        if (autoLo && !isNarrowLpf()) cmd.auto_lo = true;
+        if (num('profile')) cmd.subspan = num('profile');
+      }
     }
     if (swp) {
       Object.assign(cmd, {
         start_hz: Math.round(num('lo') * 1e6),
         stop_hz: Math.round(num('hi') * 1e6),
         step_hz: Math.round(num('step') * 1e6),
-        banks: num('banks'),
       });
+      if (!soapy) cmd.banks = num('banks');
     } else {
       cmd.hz = Math.round(num('hz') * 1e6);
     }
   }
-  cmd.pga = num('pga');
-  cmd.lna = num('lna');
-  cmd.mixer = num('mixer');
-  cmd.lpf = num('lpf');
+  cmd.receiver = activeReceiver.id;
+  if (soapy) {
+    Object.assign(cmd, collectSoapyConfig());
+  } else {
+    cmd.pga = num('pga');
+    cmd.lna = num('lna');
+    cmd.mixer = num('mixer');
+    cmd.lpf = num('lpf');
+  }
   let failed = false;
   try {
     for (;;) {
@@ -1471,6 +1537,238 @@ el('lpf').onchange = () => {
   }
   retune();
 };
+function collectSoapyConfig() {
+  const gains = {};
+  let overallGain = null;
+  for (const input of el('soapyGains').querySelectorAll('input[data-gain]')) {
+    const name = input.dataset.gain;
+    const val = Number(input.value);
+    if (name === '__overall__') overallGain = val;
+    else gains[name] = val;
+  }
+  const settings = {};
+  for (const input of el('soapySettings').querySelectorAll('[data-setting]')) {
+    const key = input.dataset.setting;
+    settings[key] = input.type === 'checkbox' ? String(input.checked) : input.value;
+  }
+  const cfg = {
+    sample_rate: num('soapyRate'),
+    bandwidth: num('soapyBw'),
+    ppm: num('soapyPpm') || 0,
+    gains,
+    settings,
+  };
+  if (overallGain !== null) cfg.gain = overallGain;
+  if (activeReceiver.has_gain_mode) cfg.gain_mode = el('soapyAgc').checked;
+  return cfg;
+}
+
+function saveSoapyState() {
+  if (isSoapy()) soapyStateById.set(activeReceiver.id, collectSoapyConfig());
+}
+
+function syncSoapyAgcDisabled() {
+  const auto = activeReceiver.has_gain_mode && el('soapyAgc').checked;
+  for (const input of el('soapyGains').querySelectorAll('input')) input.disabled = auto;
+}
+
+function renderSoapyControls(rx) {
+  const saved = soapyStateById.get(rx.id) || {};
+  const rateSel = el('soapyRate');
+  rateSel.textContent = '';
+  const ratesList = rx.sample_rates && rx.sample_rates.length ? rx.sample_rates : [rx.default_rate || 2048000];
+  for (const r of ratesList) {
+    rateSel.add(new Option(formatRate(r), String(r)));
+  }
+  const targetRate = saved.sample_rate ?? rx.default_rate ?? ratesList[0];
+  rateSel.value = String(targetRate);
+  if (!rateSel.value && rateSel.options.length) rateSel.selectedIndex = 0;
+
+  const bwSel = el('soapyBw');
+  bwSel.length = 1;
+  for (const b of rx.bandwidths || []) {
+    bwSel.add(new Option(formatBw(b), String(b)));
+  }
+  const targetBw = saved.bandwidth ?? rx.default_bandwidth ?? 0;
+  bwSel.value = String(targetBw);
+  if (!bwSel.value) bwSel.value = '0';
+  el('soapyBwWrap').hidden = !(rx.bandwidths && rx.bandwidths.length);
+
+  el('soapyPpm').value = String(saved.ppm ?? rx.default_ppm ?? 0);
+
+  el('soapyAgcWrap').hidden = !rx.has_gain_mode;
+  el('soapyAgc').checked = Boolean(saved.gain_mode ?? rx.gain_mode ?? false);
+
+  const gainsBox = el('soapyGains');
+  gainsBox.textContent = '';
+  const gainItems =
+    rx.gains && rx.gains.length
+      ? rx.gains
+      : rx.gain_range && rx.gain_range[1] > rx.gain_range[0]
+        ? [{ name: '__overall__', label: 'Gain', min: rx.gain_range[0], max: rx.gain_range[1], step: rx.gain_range[2] || 1, value: rx.gain_range[0] }]
+        : [];
+  for (const g of gainItems) {
+    const row = document.createElement('label');
+    row.className = 'gain-slider';
+    const title = document.createElement('span');
+    title.textContent = g.label || g.name;
+    const slider = document.createElement('input');
+    slider.type = 'range';
+    slider.dataset.gain = g.name;
+    slider.min = String(g.min);
+    slider.max = String(g.max);
+    slider.step = String(g.step > 0 ? g.step : 1);
+    const val =
+      g.name === '__overall__'
+        ? (saved.gain ?? g.value ?? g.min)
+        : (saved.gains && g.name in saved.gains ? saved.gains[g.name] : (g.value ?? g.min));
+    slider.value = String(val);
+    const out = document.createElement('output');
+    out.textContent = slider.value + ' dB';
+    slider.oninput = () => {
+      out.textContent = slider.value + ' dB';
+    };
+    slider.onchange = () => {
+      saveSoapyState();
+      retune();
+    };
+    row.append(title, slider, out);
+    gainsBox.append(row);
+  }
+  syncSoapyAgcDisabled();
+
+  const settingsBox = el('soapySettings');
+  settingsBox.textContent = '';
+  const sList = rx.settings || [];
+  settingsBox.hidden = !sList.length;
+  for (const s of sList) {
+    const curVal = saved.settings && s.key in saved.settings ? saved.settings[s.key] : s.value;
+    if (s.type === 'bool') {
+      const wrap = document.createElement('label');
+      wrap.className = 'toggle';
+      wrap.title = s.description || '';
+      wrap.textContent = s.name || s.key;
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.dataset.setting = s.key;
+      cb.checked = curVal === 'true';
+      cb.onchange = () => {
+        saveSoapyState();
+        retune();
+      };
+      wrap.append(cb);
+      settingsBox.append(wrap);
+    } else if (s.options && s.options.length) {
+      const wrap = document.createElement('label');
+      wrap.title = s.description || '';
+      wrap.textContent = s.name || s.key;
+      const sel = document.createElement('select');
+      sel.dataset.setting = s.key;
+      s.options.forEach((opt, i) => {
+        const name = (s.option_names && s.option_names[i]) || opt;
+        sel.add(new Option(name, opt));
+      });
+      if (curVal) sel.value = curVal;
+      sel.onchange = () => {
+        saveSoapyState();
+        retune();
+      };
+      wrap.append(sel);
+      settingsBox.append(wrap);
+    } else {
+      const wrap = document.createElement('label');
+      wrap.title = s.description || '';
+      wrap.textContent = s.name || s.key;
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.dataset.setting = s.key;
+      inp.value = curVal || '';
+      inp.onchange = () => {
+        saveSoapyState();
+        retune();
+      };
+      wrap.append(inp);
+      settingsBox.append(wrap);
+    }
+  }
+}
+
+function applyReceiver(rx) {
+  saveSoapyState();
+  stop();
+  activeReceiver = rx;
+  const soapy = isSoapy();
+  el('brandTitle').textContent = rx.label || 'PX-S1UD';
+  document.title = (rx.label || 'PX-S1UD') + ' · スペクトラムアナライザ';
+  const minMhz = rx.freq_min_hz / 1e6;
+  const maxMhz = rx.freq_max_hz / 1e6;
+  for (const id of ['hz', 'demodHz', 'lo', 'hi']) {
+    el(id).min = String(minMhz);
+    el(id).max = String(maxMhz);
+  }
+  el('hz').value = clampFreqMhz(num('hz')).toFixed(6);
+  el('demodHz').value = clampFreqMhz(num('demodHz')).toFixed(6);
+  el('lo').value = String(Number(clampFreqMhz(num('lo')).toFixed(3)));
+  el('hi').value = String(Number(clampFreqMhz(num('hi')).toFixed(3)));
+  if (num('lo') >= num('hi')) {
+    el('lo').value = String(Number(minMhz.toFixed(3)));
+    el('hi').value = String(Number(Math.min(maxMhz, minMhz + 32).toFixed(3)));
+  }
+  rebuildPresets();
+  el('loControls').hidden = soapy;
+  el('profileWrap').hidden = soapy;
+  el('soapyRateWrap').hidden = !soapy;
+  el('nativeGainFields').hidden = soapy;
+  el('soapyGainFields').hidden = !soapy;
+  if (soapy) renderSoapyControls(rx);
+  updateSweepUi();
+  updateLoTarget();
+  pendingAutoLo = false;
+  reset();
+  if (!rx.available && rx.error) {
+    el('status').textContent = rx.label + ' 未接続: ' + rx.error;
+    setState('未接続', true);
+  } else {
+    setState('待機中');
+  }
+}
+
+async function loadReceivers() {
+  try {
+    const res = await fetch('/receivers');
+    if (!res.ok) return;
+    const data = await res.json();
+    receivers = data.receivers || [];
+    const sel = el('receiver');
+    sel.textContent = '';
+    for (const rx of receivers) {
+      const label = rx.label + (rx.available ? '' : ' (未接続)');
+      sel.add(new Option(label, rx.id));
+    }
+    sel.hidden = receivers.length <= 1;
+    const defRx = receivers.find((r) => r.id === data.default) || receivers[0];
+    if (defRx) {
+      sel.value = defRx.id;
+      applyReceiver(defRx);
+    }
+  } catch {}
+}
+
+el('receiver').onchange = () => {
+  const rx = receivers.find((r) => r.id === el('receiver').value);
+  if (rx) applyReceiver(rx);
+};
+el('soapyAgc').onchange = () => {
+  syncSoapyAgcDisabled();
+  saveSoapyState();
+  retune();
+};
+for (const id of ['soapyRate', 'soapyBw', 'soapyPpm']) {
+  el(id).onchange = () => {
+    saveSoapyState();
+    retune();
+  };
+}
 for (const id of ['profile', 'pga', 'lna', 'mixer', 'fft', 'avg', 'corr', 'iqBalance', 'spurFilter', 'lo', 'hi', 'step', 'banks', 'dwell', 'zThresh', 'singleLo'])
   el(id).onchange = () => {
     if (id === 'profile') preferredProfile = el('profile').value;
@@ -1483,3 +1781,4 @@ observer.observe(el('spectrum'));
 observer.observe(el('waterfall'));
 updateSweepUi();
 retune();
+loadReceivers();

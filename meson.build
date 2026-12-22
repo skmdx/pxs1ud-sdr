@@ -162,6 +162,8 @@ if specan_enabled
     'pxs1ud_sdr/demod.py',
     'pxs1ud_sdr/rf.py',
     'pxs1ud_sdr/receiver.py',
+    'pxs1ud_sdr/soapy.py',
+    'pxs1ud_sdr/soapy_rx.py',
     'pxs1ud_sdr/spectrum.py',
     'pxs1ud_sdr/specan.py',
   ]
@@ -211,6 +213,16 @@ devenv = environment()
 soapy_opt = get_option('soapysdr')
 soapy_dep = dependency('SoapySDR', version: '>=0.8', method: 'pkg-config', required: soapy_opt)
 if soapy_dep.found() and add_languages('cpp', native: false, required: soapy_opt)
+  soapy_client_lib = shared_library(
+    'pxs1ud_soapy',
+    ['src/soapy/client.cpp'],
+    dependencies: [soapy_dep],
+    override_options: ['cpp_std=c++17'],
+    gnu_symbol_visibility: 'hidden',
+    install: true,
+    install_dir: pkglibdir,
+  )
+  build_deps += [soapy_client_lib]
   subdir('src/soapy')
 endif
 devenv.prepend('PYTHONPATH', meson.project_source_root())

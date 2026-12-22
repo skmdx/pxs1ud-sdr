@@ -26,11 +26,11 @@ def hw_band(hz):
     return len(HW_BAND_EDGES)
 
 
-def _receiver_range(start_hz, stop_hz):
+def _receiver_range(start_hz, stop_hz, freq_range=(wire.FREQ_MIN, wire.FREQ_MAX)):
     if start_hz > stop_hz:
         raise ValueError("start frequency must not exceed stop frequency")
-    lo = max(start_hz, wire.FREQ_MIN)
-    hi = min(stop_hz, wire.FREQ_MAX)
+    lo = max(start_hz, freq_range[0])
+    hi = min(stop_hz, freq_range[1])
     if lo > hi:
         raise ValueError("frequency range outside receiver limits")
     return lo, hi
@@ -71,8 +71,8 @@ def grid_quantum(fs, nfft):
     return df.numerator, df.denominator
 
 
-def _lo_allowed(hz, profile=None):
-    if not wire.FREQ_MIN <= hz <= wire.FREQ_MAX:
+def _lo_allowed(hz, profile=None, freq_range=(wire.FREQ_MIN, wire.FREQ_MAX)):
+    if not freq_range[0] <= hz <= freq_range[1]:
         return False
     if profile is not None and iq.PROFILES[profile].uses_tuned_clock and in_sel8_shift(hz):
         return False
@@ -88,7 +88,8 @@ def _prev_prime(n):
     return 2
 
 
-def plan_centers(start_hz, stop_hz, fs, nfft, passband_hz, dc_mask_hz=DC_MASK_HZ, profile=None):
+def plan_centers(start_hz, stop_hz, fs, nfft, passband_hz, dc_mask_hz=DC_MASK_HZ, profile=None,
+                 freq_range=(wire.FREQ_MIN, wire.FREQ_MAX)):
     """Plan LO centers snapped to exact FFT-grid quanta so every target frequency gets >=2 LOs."""
     quantum_hz, _ = grid_quantum(fs, nfft)
     max_step = passband_hz - dc_mask_hz - quantum_hz
@@ -100,8 +101,8 @@ def plan_centers(start_hz, stop_hz, fs, nfft, passband_hz, dc_mask_hz=DC_MASK_HZ
     half_q = _prev_prime(max(2, step_q // 2))
     half_hz = half_q * quantum_hz
 
-    start_hz, stop_hz = _receiver_range(start_hz, stop_hz)
-    seg_lo, seg_hi = wire.FREQ_MIN, wire.FREQ_MAX
+    start_hz, stop_hz = _receiver_range(start_hz, stop_hz, freq_range)
+    seg_lo, seg_hi = freq_range
     if profile is not None and iq.PROFILES[profile].uses_tuned_clock:
         for g_lo, g_hi in SEL8_SHIFT_RANGES:
             if stop_hz < g_lo:
@@ -111,8 +112,8 @@ def plan_centers(start_hz, stop_hz, fs, nfft, passband_hz, dc_mask_hz=DC_MASK_HZ
 
     first = math.ceil(max(seg_lo, start_hz - step_hz) / quantum_hz) * quantum_hz
     last = math.floor(min(seg_hi, stop_hz + step_hz) / quantum_hz) * quantum_hz
-    centers = {hz for hz in range(first, last + 1, step_hz) if _lo_allowed(hz, profile)}
-    if first <= last and _lo_allowed(last, profile):
+    centers = {hz for hz in range(first, last + 1, step_hz) if _lo_allowed(hz, profile, freq_range)}
+    if first <= last and _lo_allowed(last, profile, freq_range):
         centers.add(last)
 
     # Guarantee >=2 DC-free LO observations at every sample point including tight edges.
@@ -126,7 +127,7 @@ def plan_centers(start_hz, stop_hz, fs, nfft, passband_hz, dc_mask_hz=DC_MASK_HZ
             cand = round((f + delta) / quantum_hz) * quantum_hz
             if (
                 seg_lo <= cand <= seg_hi
-                and _lo_allowed(cand, profile)
+                and _lo_allowed(cand, profile, freq_range)
                 and dc_mask_hz <= abs(f - cand) <= passband_hz
                 and all(abs(cand - lo) >= 250_000 for lo in cov)
             ):

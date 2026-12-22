@@ -37,7 +37,7 @@ class DemodConfig:
     dc_remove: bool = True
 
     @classmethod
-    def parse(cls, obj):
+    def parse(cls, obj, *, freq_range=(wire.FREQ_MIN, wire.FREQ_MAX)):
         if not isinstance(obj, dict):
             raise ValueError("expected demod object")
         enabled = bool(obj.get("enabled", False))
@@ -48,7 +48,8 @@ class DemodConfig:
         if not isinstance(freq, (int, float)) or isinstance(freq, bool):
             raise ValueError("invalid demod freq_hz")
         freq_hz = round(float(freq))
-        if not wire.FREQ_MIN <= freq_hz <= wire.FREQ_MAX:
+        lo_f, hi_f = freq_range
+        if not lo_f <= freq_hz <= hi_f:
             raise ValueError("demod freq_hz outside receiver range")
         lo_bw, hi_bw = BW_LIMITS_HZ[mode]
         raw_bw = obj.get("bw_hz")

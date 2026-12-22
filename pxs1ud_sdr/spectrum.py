@@ -61,11 +61,11 @@ def dbfs(power):
     return 10 * np.log10(np.maximum(power, 1e-24))
 
 
-def if_scale(nfft, fs, profile, lpf=0, *, correct=True):
+def if_scale(nfft, fs, profile=None, lpf=0, *, correct=True):
     freq = np.fft.fftshift(np.fft.fftfreq(nfft, 1.0 / fs))
     win = np.hanning(nfft).astype(np.float32)
     base = 1.0 / (fs * float(np.sum(win.astype(np.float64) ** 2)))
-    scale = base * 10.0 ** (-if_gain_db(profile, freq, lpf) / 10.0) if correct else base
+    scale = base * 10.0 ** (-if_gain_db(profile, freq, lpf) / 10.0) if (correct and profile is not None) else base
     return freq, win, scale
 
 
@@ -73,7 +73,7 @@ def sweep_fft_grid(nfft, profile, nominal_fs, actual_fs, nominal_scale, lpf=0):
     """Select the closest measured FFT bin at each planned sweep offset."""
     if actual_fs == nominal_fs:
         return nominal_scale, slice(None)
-    _, _, scale = if_scale(nfft, actual_fs, profile, lpf)
+    _, _, scale = if_scale(nfft, actual_fs, profile, lpf, correct=profile is not None)
     mid = nfft // 2
     bins = mid + np.rint((np.arange(nfft) - mid) * nominal_fs / actual_fs).astype(int)
     return scale, np.clip(bins, 0, nfft - 1)
@@ -90,7 +90,7 @@ def welch_stats(z, nfft, win, scale):
     frames = np.lib.stride_tricks.as_strided(z, shape=(n_frames, nfft), strides=(step * item, item))
     centered = (frames - frames.mean(axis=1, keepdims=True)) * win[None, :]
     pwr = np.abs(np.fft.fft(centered, axis=1)) ** 2
-    pwr = np.fft.fftshift(pwr, axes=1) * scale[None, :]
+    pwr = np.fft.fftshift(pwr, axes=1) * scale
     mean = pwr.mean(axis=0)
     if n_frames > 1:
         cv = pwr.std(axis=0) / np.maximum(mean, 1e-30)
