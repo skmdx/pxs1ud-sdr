@@ -417,7 +417,7 @@ async function syncDemod({ checkTuning = true } = {}) {
     const narrow = isNarrowLpf();
     const outOfPassband = narrow
       ? Math.abs(f - loHz) > 140_000 || Math.abs(f - loHz) < 40_000
-      : f < trace.lo + 0.15 * span || f > trace.lo + 0.85 * span;
+      : f < trace.lo + 0.02 * span || f > trace.lo + 0.98 * span;
     if (outOfPassband) {
       centerOnStation();
       return;
@@ -1430,7 +1430,7 @@ el('spectrum').onclick = (e) => {
   if (!isBandMode() && audioEnabled) {
     el('demodHz').value = clampFreqMhz(f / 1e6).toFixed(6);
     editFrequency('demodHz');
-    syncDemod();
+    syncDemod({ checkTuning: false });
     return;
   }
   mark(i);

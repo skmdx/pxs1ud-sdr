@@ -1682,6 +1682,17 @@ def verify_scanner():
     assert cleaned_live[n_live // 2] < -78.0 and cleaned_live[spur_k] < -78.0
     assert float(cleaned_live[m_mod].max()) > -62.0
 
+    # Steep analog filter skirts + narrow CW spur must not flatten the passband into a straight line.
+    p_skirt = np.full(n_live, 1e-11, dtype=np.float64)
+    p_skirt[:250] = 1e-14  # -30 dB analog filter skirt on both edges
+    p_skirt[-250:] = 1e-14
+    p_skirt[spur_k] = 1e-8  # +30 dB CW spur inside passband
+    p_skirt[m_mod] = 1e-9  # +20 dB modulated signal inside passband
+    cleaned_skirt = sweep.clean_live_psd(p_skirt, cv_live, f_live)
+    assert cleaned_skirt[spur_k] < -105.0, cleaned_skirt[spur_k]
+    assert float(cleaned_skirt[m_mod].max()) > -92.0, float(cleaned_skirt[m_mod].max())
+    assert float(np.median(cleaned_skirt[400:-400])) > -115.0
+
     # Entropy scan mode: detects weak repeating bursts & 1-LO bursts while rejecting AGC jumps,
     # constant CW spurs, drifting SSC clocks, fixed-IF artifacts, and IQ images.
     rng = np.random.default_rng(7)

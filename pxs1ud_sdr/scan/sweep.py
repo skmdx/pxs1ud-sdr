@@ -32,9 +32,18 @@ def clean_live_psd(psd, t_cv, freqs, *, threshold_db=6.0):
         db[mid - 2 : mid + 3] = np.linspace(lo_v, hi_v, 5)
 
     df = float(freqs[1] - freqs[0]) if n > 1 else 1.0
-    q02 = float(np.percentile(db, 2))
-    quiet = db[db <= q02 + 3.5]
-    floor = float(np.median(quiet)) if len(quiet) >= 32 else q02 + 1.4
+    # Track local filter shape with a piecewise 20th-percentile baseline so analog
+    # filter skirts do not pull a global floor down and merge the whole passband into one run.
+    block = max(32, min(128, n // 32))
+    if n >= 2 * block:
+        edges = np.linspace(0, n, n // block + 1, dtype=int)
+        centers = 0.5 * (edges[:-1] + edges[1:] - 1)
+        vals = np.array([float(np.percentile(db[a:b], 20)) for a, b in zip(edges[:-1], edges[1:])], dtype=np.float64)
+        floor = np.interp(np.arange(n, dtype=np.float64), centers, vals)
+    else:
+        q02 = float(np.percentile(db, 2))
+        quiet = db[db <= q02 + 3.5]
+        floor = float(np.median(quiet)) if len(quiet) >= 32 else q02 + 1.4
     snr = db - floor
     half_20k = max(4, int(round(20_000.0 / max(df, 1.0))))
     # All candidate windows use the same unmodified excess power.
@@ -43,10 +52,12 @@ def clean_live_psd(psd, t_cv, freqs, *, threshold_db=6.0):
         seg = snr[i0 : i1 + 1]
         pk = i0 if i0 == i1 else i0 + int(seg.argmax())
         pk_snr = float(snr[pk])
+        sp0, sp1 = i0, i1
         if len(seg) > 3:
             hi10 = np.flatnonzero(seg >= max(threshold_db, pk_snr - 10.0))
             if hi10[-1] - hi10[0] >= 3:
                 continue
+            sp0, sp1 = i0 + int(hi10[0]), i0 + int(hi10[-1])
         w0, w1 = max(0, pk - half_20k), min(n, pk + half_20k + 1)
         near = excess[max(0, pk-1):pk+2].sum()
         if near / max(float(excess[w0:w1].sum()), 1e-12) < .70:
@@ -57,8 +68,8 @@ def clean_live_psd(psd, t_cv, freqs, *, threshold_db=6.0):
         on_grid = _is_clock_grid(float(freqs[pk]))
         is_spur = cv_pk <= (max(0.55, 1.85 * cv_cw) if on_grid else max(0.35, 1.45 * cv_cw))
         if is_spur:
-            s0, s1 = max(0, i0 - 1), min(n, i1 + 2)
-            # Bridge cleanly across the suppressed spur using immediate neighbors.
+            s0, s1 = max(0, sp0 - 1), min(n, sp1 + 2)
+            # Bridge cleanly across only the narrow suppressed spur using immediate neighbors.
             left_v = float(db[max(0, s0 - 1)])
             right_v = float(db[min(n - 1, s1)])
             db[s0:s1] = np.linspace(left_v, right_v, s1 - s0)
