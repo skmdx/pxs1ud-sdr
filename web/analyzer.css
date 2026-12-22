@@ -12,9 +12,9 @@
   --blue: #82bcff;
   --amber: #ffbf72;
   --mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
-  --rail: clamp(276px, 22vw, 330px);
-  --gap: 16px;
-  --pad: 18px;
+  --rail: clamp(272px, 21.5vw, 316px);
+  --gap: 14px;
+  --pad: 16px;
 }
 * { box-sizing: border-box; min-width: 0 }
 [hidden] { display: none !important }
@@ -24,8 +24,8 @@ button, input, select {
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 6px;
-  padding: 0 10px;
-  min-height: 36px;
+  padding: 0 9px;
+  min-height: 34px;
   background: var(--field);
   touch-action: manipulation;
 }
@@ -50,20 +50,23 @@ button:focus-visible, select:focus-visible, input:focus-visible, .unit:focus-wit
 button[aria-pressed=true] { color: var(--mint); background: #16352f; border-color: #388f79 }
 svg { flex: none; width: 17px; height: 17px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
 h1, h2, p { margin: 0 }
-h1 { font-size: 19px; letter-spacing: -.025em; white-space: nowrap; gap: 9px }
-h1 svg { color: var(--mint); width: 32px; height: 32px; stroke-width: 2.2 }
+h1 { font-size: 18px; letter-spacing: -.025em; white-space: nowrap; gap: 8px }
+h1 svg { color: var(--mint); width: 28px; height: 28px; stroke-width: 2.2 }
 h1 small { font: 12px var(--mono); color: var(--muted); letter-spacing: .08em }
-h2 { font-size: 14px; font-weight: 620; letter-spacing: .025em; min-height: 24px }
-h2 svg { color: var(--mint); width: 18px; height: 18px }
+h2 { font-size: 13.5px; font-weight: 620; letter-spacing: .02em; min-height: 24px }
+h2 svg { color: var(--mint); width: 17px; height: 17px }
 h2 button, h2 .toggle { margin-left: auto }
-label { display: grid; gap: 6px; font-size: 12px; color: var(--muted) }
-p, .hint, .readouts, .audio-level, .scale { color: var(--muted); font-size: 12px }
-.unit { padding-right: 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--field); gap: 2px }
-.unit input { border: none; outline: none; background: transparent; padding-right: 0; min-height: 34px }
+h2 #audioMeter { margin-left: auto; margin-right: 4px }
+h2 #audioMeter + button { margin-left: 0 }
+label { display: grid; gap: 5px; font-size: 11.5px; color: var(--muted) }
+p, .hint, .readouts, .scale { color: var(--muted); font-size: 12px }
+.unit { padding-right: 9px; border-radius: 6px; border: 1px solid var(--border); background: var(--field); gap: 2px }
+.unit input { border: none; outline: none; background: transparent; padding-right: 0; min-height: 32px }
 .unit span { flex: none; font: 12px var(--mono) }
-.pair, .gains { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px }
+.pair, .gains, .toggle-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px }
 .gains { grid-template-columns: repeat(3,minmax(0,1fr)) }
-.pair:not(:has(> :not([hidden]))) { display: none }
+.toggle-grid { gap: 8px 16px }
+.pair:not(:has(> :not([hidden]))), .toggle-grid:not(:has(> :not([hidden]))) { display: none }
 .toggle { cursor: pointer; justify-content: space-between; font-weight: 400 }
 .toggle input {
   appearance: none;
@@ -82,10 +85,11 @@ p, .hint, .readouts, .audio-level, .scale { color: var(--muted); font-size: 12px
 /* Mode selection and receiver state */
 .topbar { background: #101822; border-bottom: 1px solid var(--line) }
 .bar, main { max-width: 1840px; padding-inline: clamp(14px, 1.8vw, 32px); margin: 0 auto }
-.bar { gap: var(--gap); height: 66px }
-.bar h1 { flex: 0 0 auto }
-#receiver { width: auto; max-width: 220px; min-height: 34px; font: 13px system-ui, sans-serif; color: var(--mint); border-color: #35514f; padding-inline: 8px }
-nav { height: 100%; gap: 14px }
+.bar { gap: var(--gap); height: 56px }
+.bar h1 { flex: 0 0 var(--rail) }
+#receiver { width: auto; max-width: 220px; min-height: 32px; font: 600 15px system-ui, sans-serif; color: var(--text); background: transparent; border-color: var(--line); padding: 0 8px }
+#receiver:hover { border-color: var(--mint) }
+nav { height: 100%; gap: 12px }
 nav button, nav button[aria-pressed=true] {
   border: 0;
   border-bottom: 2px solid transparent;
@@ -113,70 +117,76 @@ nav button:hover:enabled { color: white }
 main {
   display: grid;
   grid-template-columns: var(--rail) minmax(0,1fr);
-  height: clamp(726px, calc(100dvh - 67px), 1182px);
+  height: clamp(680px, calc(100dvh - 57px), 1182px);
   grid-template-rows: auto minmax(0,1fr);
   grid-template-areas: "tune graph" "audio graph";
   gap: var(--gap);
   padding-block: var(--gap) calc(var(--gap) + env(safe-area-inset-bottom,0px));
 }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden }
-.tune, .audio, #liveFields, #sweepFields, fieldset, .stack { display: grid; gap: 12px; align-content: start }
+.tune, .audio, #liveFields, #sweepFields, fieldset, .stack { display: grid; gap: 10px; align-content: start }
 .tune, .audio, #detectionsBox { padding: var(--pad) }
 .tune { grid-area: tune; align-self: start }
-#liveFields, #sweepFields { gap: 10px }
-.frequency .unit { background: #0a131c; border-color: #35514f; padding-right: 13px }
-.frequency input { color: var(--mint); font: 600 clamp(24px,1.95vw,31px) var(--mono); min-height: 52px; letter-spacing: -.04em }
-.frequency span span { color: var(--mint); font-size: 14px }
-.stepper { display: grid; grid-template-columns: 40px 1fr 40px; gap: 8px }
+#liveFields, #sweepFields { gap: 9px }
+.frequency .unit { background: #0a131c; border-color: #35514f; padding-right: 12px }
+.frequency input { color: var(--mint); font: 600 clamp(22px,1.85vw,28px) var(--mono); min-height: 46px; letter-spacing: -.04em }
+.frequency span span { color: var(--mint); font-size: 13px }
+.stepper { display: grid; grid-template-columns: 36px 1fr 36px; gap: 6px }
 .stepper label { display: flex; align-items: center; gap: 6px; white-space: nowrap }
 .stepper .unit { flex: 1 }
 .stepper input { text-align: center; padding-left: 4px }
 #stations, #presets, #lpf { font: 13px system-ui,sans-serif }
-.lo-controls { display: grid; gap: 6px }
-.lo-controls label { display: flex; align-items: center; white-space: nowrap; gap: 10px }
-#loTarget { color: var(--mint); font-size: 13px; padding-inline: 6px }
+.lo-controls { display: grid; grid-template-columns: minmax(0,1.25fr) auto auto; gap: 6px; align-items: center }
+.lo-controls select, .lo-controls button { min-height: 30px; font-size: 12px; padding-inline: 7px }
+#loTarget { color: var(--muted) }
 #autoLo:enabled { color: var(--mint); border-color: #388f79 }
-.audio { grid-area: audio; align-content: space-between; max-height: 380px; min-height: min-content }
+.audio { grid-area: audio; align-content: start; gap: 10px; max-height: 340px; min-height: min-content }
 .audio h2 svg, #audioMeter { color: var(--blue) }
-#audioToggle { min-height: 26px; padding-inline: 12px; font: bold 12px var(--mono); color: var(--muted) }
+#audioToggle { min-height: 26px; padding-inline: 11px; font: bold 12px var(--mono); color: var(--muted) }
 #audioToggle[aria-pressed=true] { color: var(--blue); background: #1b354e; border-color: #4774a4 }
-.audio-level { justify-content: space-between; border-top: 1px solid var(--line); padding-top: 10px }
-.slider { display: grid; grid-template-columns: 4.4em 1fr 4.7em; gap: 4px; align-items: center }
-input[type=range] { padding: 0; margin: 0; min-height: 22px; accent-color: var(--blue) }
+.slider { display: grid; grid-template-columns: 4.2em 1fr 4.4em; gap: 6px; align-items: center }
+input[type=range] { padding: 0; margin: 0; min-height: 20px; accent-color: var(--blue) }
 .slider output, #audioMeter { text-align: right; font: 12px var(--mono) }
 .slider output { color: var(--text) }
-.gain-slider { display: grid; grid-template-columns: 6.2em 1fr 4.4em; gap: 8px; align-items: center; font-size: 12px; color: var(--muted) }
+.gain-slider { display: grid; grid-template-columns: 6em 1fr 4.2em; gap: 8px; align-items: center; font-size: 12px; color: var(--muted) }
 .gain-slider output { text-align: right; font: 12px var(--mono); color: var(--text) }
 #soapyBw, #soapySettings select { font: 13px system-ui, sans-serif }
+.adv-sub { border-top: 1px solid var(--line); padding-top: 8px }
+.adv-sub summary { cursor: pointer; font-size: 12px; color: var(--muted); user-select: none }
+.adv-sub summary:hover { color: var(--text) }
+.adv-sub[open] summary { margin-bottom: 10px; color: var(--text) }
+#soapySettings { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px 12px }
 
 /* Spectrum, waterfall and markers */
 .graph {
   grid-area: graph;
   display: grid;
-  grid-template-rows: auto auto minmax(205px, 2fr) auto minmax(90px, 1fr) auto auto;
+  grid-template-rows: auto auto minmax(220px, 2.15fr) auto minmax(96px, 1fr) auto auto;
 }
+.graph.no-markers { grid-template-rows: auto auto minmax(220px, 2.15fr) auto minmax(96px, 1fr) auto }
 .graph.spectrum-only { grid-template-rows: auto auto minmax(340px, 1fr) auto auto }
+.graph.spectrum-only.no-markers { grid-template-rows: auto auto minmax(340px, 1fr) auto }
 .graph-head, #waterfallHead, .markers, .hint, .readouts { padding-inline: var(--pad) }
-.graph-head { border-bottom: 1px solid var(--line); min-height: 56px; gap: 18px; flex-wrap: wrap; padding-block: 10px }
-.legend { gap: 13px; font: 12px var(--mono) }
-.legend label { display: flex; align-items: center; cursor: pointer; gap: 5px; font-size: 13px }
+.graph-head { border-bottom: 1px solid var(--line); min-height: 48px; gap: 14px; flex-wrap: wrap; padding-block: 7px }
+.legend { gap: 10px; font: 12px var(--mono) }
+.legend label { display: flex; align-items: center; cursor: pointer; gap: 5px; font-size: 12.5px }
 .legend > :first-child { --tone: var(--mint) }
 .legend > :nth-child(2), .legend > :nth-child(4) { --tone: var(--amber) }
 .legend > :nth-child(3) { --tone: var(--blue) }
 .legend span, .legend label:has(:checked) { color: var(--tone) }
-.legend input { cursor: pointer; width: 14px; min-height: 14px; padding: 0; margin: 0; accent-color: var(--tone) }
+.legend input { cursor: pointer; width: 13px; min-height: 13px; padding: 0; margin: 0; accent-color: var(--tone) }
 .graph-actions { margin-left: auto; flex-wrap: wrap; gap: 6px }
-.graph-actions button, #clear, #clearMarks, #closeSettings { min-height: 32px; font-size: 12px; padding: 0 8px; gap: 5px }
-.graph-actions svg, #clear svg { width: 15px; height: 15px }
+.graph-actions button, #clear, #clearMarks, #closeSettings { min-height: 30px; font-size: 12px; padding: 0 8px; gap: 5px }
+.graph-actions svg, #clear svg { width: 14px; height: 14px }
 #clear, #clearMarks, #closeSettings { border: 0; background: transparent; padding: 0 4px }
 #clear:hover:enabled, #clearMarks:hover:enabled, #closeSettings:hover { color: var(--mint) }
-.zoom { gap: 0; margin-left: 6px }
+.zoom { gap: 0; margin-left: 4px }
 .zoom button { border-radius: 0; border-left-width: 0; font-family: var(--mono) }
 .zoom button:first-child { border-radius: 6px 0 0 6px; border-left-width: 1px }
 .zoom button:last-child { border-radius: 0 6px 6px 0 }
-#zoomReset { min-width: 49px }
+#zoomReset { min-width: 46px }
 #zoomReset[data-zoomed=true] { color: var(--mint) }
-.readouts { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding-block: 11px 4px; background: var(--field) }
+.readouts { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding-block: 8px 3px; background: var(--field) }
 #status { text-wrap: balance; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; color: #c3d2e3 }
 #status.error { color: #ff9797 }
 #advMeta { text-align: right; font-family: var(--mono) }
@@ -186,19 +196,19 @@ canvas { width: 100%; height: 100%; display: block; position: absolute; inset: 0
 .graph[data-dragging=true] canvas { cursor: grabbing }
 #empty { position: absolute; background: radial-gradient(ellipse 155px 78px at center, var(--field) 18%, transparent 100%); inset: 0; pointer-events: none; display: grid; place-content: center; justify-items: center; gap: 6px; color: var(--muted); font-size: 12px }
 #empty strong { color: var(--text); font-size: 15px; font-weight: 550 }
-#empty svg { width: 54px; height: 46px; color: var(--mint); stroke-width: 1.2 }
-#waterfallHead { justify-content: space-between; min-height: 42px; border-block: 1px solid var(--line) }
+#empty svg { width: 48px; height: 42px; color: var(--mint); stroke-width: 1.2 }
+#waterfallHead { justify-content: space-between; min-height: 34px; border-block: 1px solid var(--line) }
 #waterfallHead svg { color: var(--blue) }
 .scale { font: 11px var(--mono); gap: 6px }
 .scale i { width: clamp(70px,9vw,156px); height: 6px; border-radius: 2px }
 #waterfallPlot { background: #0a1422 }
-.markers { display: grid; grid-template-columns: 1fr 1fr 1fr auto; align-items: center; min-height: 68px; border-top: 1px solid var(--line); gap: 14px }
-.markers > div + div { border-left: 1px solid var(--line); padding-left: 16px }
-.markers b { display: grid; place-items: center; flex: 0 0 24px; height: 24px; font: bold 14px var(--mono); background: #453627; color: var(--amber); border-radius: 5px }
+.markers { display: grid; grid-template-columns: 1fr 1fr 1fr auto; align-items: center; min-height: 44px; padding-block: 6px; border-top: 1px solid var(--line); gap: 12px }
+.markers > div + div { border-left: 1px solid var(--line); padding-left: 12px }
+.markers b { display: grid; place-items: center; flex: 0 0 22px; height: 22px; font: bold 13px var(--mono); background: #453627; color: var(--amber); border-radius: 5px }
 .markers > :nth-child(2) b { background: #213852; color: var(--blue) }
 .markers > :nth-child(3) b { background: #253244; color: #c7d4e5 }
-.markers output { font: 12px/1.6 var(--mono); white-space: pre-line; overflow-wrap: anywhere }
-.hint { display: flex; justify-content: space-between; border-top: 1px solid var(--line); min-height: 38px; font-size: 11px }
+.markers output { font: 12px/1.35 var(--mono); white-space: pre-line; overflow-wrap: anywhere }
+.hint { display: flex; justify-content: space-between; border-top: 1px solid var(--line); min-height: 32px; font-size: 11px }
 #pickMode { display: flex; align-items: center; white-space: nowrap }
 #action { min-height: 28px; font: 12px system-ui,sans-serif; padding: 0 4px; width: auto }
 #detectionsBox { grid-area: audio; align-self: start; display: flex; flex-direction: column; max-height: 100%; overflow: auto }
@@ -214,28 +224,26 @@ canvas { width: 100%; height: 100%; display: block; position: absolute; inset: 0
 .det-burst { color: var(--amber) }
 
 /* Advanced settings */
-dialog.panel { color: var(--text); padding: 20px; width: min(436px, 94vw); max-height: 90dvh; overflow: auto }
+dialog.panel { color: var(--text); padding: 18px 20px; width: min(460px, 94vw); max-height: 90dvh; overflow: auto }
 dialog::backdrop { background: #0009 }
-dialog h2 { font-size: 16px }
-fieldset { border: 0; border-top: 1px solid var(--line); padding: 12px 0; margin: 16px 0 0 }
-legend { color: var(--text); padding: 0 12px 0 0; font-size: 13px }
-dialog p { margin-top: 10px }
+dialog h2 { font-size: 15px }
+fieldset { border: 0; border-top: 1px solid var(--line); padding: 10px 0 4px; margin: 12px 0 0 }
+legend { color: var(--text); padding: 0 10px 0 0; font-size: 12.5px; font-weight: 600 }
 
 @media (max-width: 1080px), (max-height: 790px) {
-  :root { --pad: 13px; --gap: 12px }
-  .bar { height: 58px }
-  .graph-head { column-gap: 12px; row-gap: 6px }
-  main { height: clamp(652px, calc(100dvh - 59px), 1174px) }
-  .tune, .audio { gap: 9px }
-  #liveFields, #sweepFields { gap: 8px }
-  .audio-level { padding-top: 6px }
+  :root { --pad: 12px; --gap: 11px }
+  .bar { height: 50px }
+  .graph-head { column-gap: 10px; row-gap: 5px }
+  main { height: clamp(640px, calc(100dvh - 51px), 1174px) }
+  .tune, .audio { gap: 8px }
+  #liveFields, #sweepFields { gap: 7px }
   .audio .pair, .audio label { gap: 4px }
-  .markers { min-height: 60px }
-  .legend { gap: 9px }
+  .markers { min-height: 40px }
+  .legend { gap: 8px }
   nav { gap: 4px }
   .actions { gap: 8px }
-  .bar h1 { flex-basis: auto; margin-right: 4px }
-  #receiver { max-width: 170px }
+  .bar h1 { flex-basis: auto; margin-right: auto }
+  #receiver { max-width: 170px; font-size: 14px }
   #settings span { display: none }
 }
 @media (max-width: 980px) {
@@ -270,8 +278,8 @@ dialog p { margin-top: 10px }
   .stepper .unit input { min-height: 26px }
   .frequency input { min-height: 42px }
   #stations { grid-area: 3/1 }
-  .lo-controls { grid-area: 3/2/5/3; align-self: stretch; align-content: end }
-  .tune:has(#liveFields:not([hidden])) .profile:not([hidden]) { grid-area: 4/1 }
+  .lo-controls { grid-area: 3/2; align-self: center }
+  .tune:has(#liveFields:not([hidden])) .profile:not([hidden]) { grid-area: 4/1/auto/-1 }
   .profile select { font-size: 13px; padding-inline: 6px }
   .profile { grid-column: 1/-1; display: flex; align-items: center; white-space: nowrap; gap: 12px }
   .profile select { flex: 1 }
@@ -280,36 +288,35 @@ dialog p { margin-top: 10px }
   #presets { grid-column: 1/-1 }
   #detectionsBox { grid-area: detections; max-height: 350px }
   .graph { height: auto; grid-template-rows: auto auto clamp(218px,32dvh,360px) auto clamp(94px,15dvh,170px) auto auto }
+  .graph.no-markers { grid-template-rows: auto auto clamp(218px,32dvh,360px) auto clamp(94px,15dvh,170px) auto }
   .graph.spectrum-only { grid-template-rows: auto auto clamp(260px,40dvh,420px) auto auto }
-  .graph-head { padding-block: 7px }
+  .graph.spectrum-only.no-markers { grid-template-rows: auto auto clamp(260px,40dvh,420px) auto }
+  .graph-head { padding-block: 6px }
   .scale i { width: 58px }
   .audio { grid-template-columns: 1fr 1fr; align-items: end; max-height: none }
-  .audio h2, .audio-level { grid-column: 1/-1 }
+  .audio h2 { grid-column: 1/-1 }
   input, select { font-size: 16px }
 }
 @media (max-width: 540px) {
   :root { --gap: 7px; --pad: 10px }
   h1 { font-size: 16px; gap: 6px }
   h1 small, nav button svg, #waterfallHead svg { display: none }
-  h1 svg { width: 25px }
+  h1 svg { width: 24px; height: 24px }
+  #receiver { max-width: 145px; font-size: 14px; min-height: 30px; padding: 0 6px }
   #state { margin-right: 0; font-size: 12px; gap: 5px }
-  .actions { gap: 7px }
+  .actions { gap: 6px }
   #settings { padding-inline: 7px }
-  #start, #stop { min-width: 64px; font-size: 13px; gap: 4px }
+  #start, #stop { min-width: 62px; font-size: 13px; gap: 4px }
   .frequency { grid-column: 1/-1; display: flex; align-items: center; gap: 8px; white-space: nowrap }
   .frequency .unit { flex: 1; padding-right: 7px }
-  .frequency input { font-size: clamp(19px,5.7vw,25px); text-align: right; padding-right: 6px }
+  .frequency input { font-size: clamp(19px,5.7vw,24px); text-align: right; padding-right: 6px }
   .stepper { grid-area: 3/1/auto/-1; height: auto }
   .stepper label { display: flex; justify-content: center; font-size: 12px; gap: 10px }
   .stepper .unit { max-width: 112px }
-  .stepper .unit input { min-height: 34px }
+  .stepper .unit input { min-height: 32px }
   #stations { grid-area: 4/1/auto/-1 }
-  .lo-controls { grid-area: 5/1/auto/-1; grid-template-columns: 1fr 1fr; align-items: end }
-  .lo-controls label { display: grid; gap: 3px }
-  #loTarget { padding: 0 3px; font-size: 12px }
+  .lo-controls { grid-area: 5/1/auto/-1 }
   .tune:has(#liveFields:not([hidden])) .profile:not([hidden]) { grid-area: 6/1/auto/-1 }
-  #liveFields .pair { gap: 4px }
-  #liveFields .pair button { font-size: 12px; padding: 0 3px }
   .profile { display: grid; grid-template-columns: auto 1fr; gap: 8px }
   .profile select, #stations { font-size: 13px; padding: 0 4px }
   .graph-head h2, #waterfallHead h2 { font-size: 12px; gap: 5px }
@@ -318,21 +325,20 @@ dialog p { margin-top: 10px }
   .legend label { font-size: 12px; gap: 4px }
   .graph-actions button { padding: 0 6px }
   #zoomReset { min-width: 43px }
-  #waterfallHead { min-height: 35px }
+  #waterfallHead { min-height: 32px }
   .scale { gap: 4px; font-size: 10px }
   .scale i { width: 42px }
-  .readouts { padding-top: 7px; font-size: 11px; flex-direction: row }
-  .markers { gap: 3px; padding-block: 8px; align-items: start }
+  .readouts { padding-top: 6px; font-size: 11px; flex-direction: row }
+  .markers { gap: 3px; padding-block: 6px; align-items: start }
   .markers > div { flex-direction: column; align-items: start; gap: 4px }
   .markers b { flex-basis: 18px; width: 18px; font-size: 12px }
-  .markers output { font-size: 10px; line-height: 1.45 }
-  .audio { grid-template-columns: 1fr; gap: 10px }
+  .markers output { font-size: 10px; line-height: 1.4 }
+  .audio { grid-template-columns: 1fr; gap: 8px }
+  #soapySettings, .toggle-grid { grid-template-columns: 1fr }
 }
 @media (max-width: 374px) {
   .frequency input { font-size: 18px; padding-left: 3px }
   .profile { grid-template-columns: 1fr; gap: 4px }
-  .lo-controls { grid-template-columns: 1fr }
-  .lo-controls label { display: flex; gap: 8px }
   .graph-actions button svg { display: none }
   .zoom button svg { display: block }
   .graph-head h2 svg { display: none }

@@ -474,6 +474,7 @@ function updateSweepUi() {
   el('cleanWrap').hidden = ent;
   updateWaterfall();
   el('corrWrap').hidden = soapy || ent || el('clean').checked;
+  el('dcRemoveWrap').hidden = isBandMode();
   el('iqBalanceWrap').hidden = isBandMode();
   el('spurFilterWrap').hidden = soapy || isBandMode();
   el('avgWrap').hidden = isBandMode();
@@ -650,6 +651,8 @@ function resetMarks() {
   nextMark = 0;
   for (const id of ['markA', 'markB', 'markDelta']) el(id).textContent = '—';
   el('clearMarks').disabled = true;
+  el('markers').hidden = true;
+  el('graphCard').classList.add('no-markers');
 }
 
 function reset() {
@@ -1345,6 +1348,8 @@ function mark(i) {
     el('markDelta').textContent = ((marks[1].f - marks[0].f) / 1e6).toFixed(6) + ' MHz\n' + level(marks[1].v - marks[0].v, true);
   }
   el('clearMarks').disabled = false;
+  el('markers').hidden = false;
+  el('graphCard').classList.remove('no-markers');
   draw();
 }
 
@@ -1540,9 +1545,11 @@ el('lpf').onchange = () => {
 function collectSoapyConfig() {
   const gains = {};
   let overallGain = null;
-  for (const input of el('soapyGains').querySelectorAll('input[data-gain]')) {
+  for (const input of el('soapyGainFields').querySelectorAll('input[data-gain]')) {
     const name = input.dataset.gain;
-    const val = Number(input.value);
+    const val = input.type === 'checkbox'
+      ? Number(input.checked ? input.dataset.on : input.dataset.off)
+      : Number(input.value);
     if (name === '__overall__') overallGain = val;
     else gains[name] = val;
   }
@@ -1569,7 +1576,7 @@ function saveSoapyState() {
 
 function syncSoapyAgcDisabled() {
   const auto = activeReceiver.has_gain_mode && el('soapyAgc').checked;
-  for (const input of el('soapyGains').querySelectorAll('input')) input.disabled = auto;
+  for (const input of el('soapyGainFields').querySelectorAll('input[data-gain]')) input.disabled = auto;
 }
 
 function renderSoapyControls(rx) {
@@ -1599,7 +1606,9 @@ function renderSoapyControls(rx) {
   el('soapyAgcWrap').hidden = !rx.has_gain_mode;
   el('soapyAgc').checked = Boolean(saved.gain_mode ?? rx.gain_mode ?? false);
 
+  const toggleBox = el('soapyGainToggles');
   const gainsBox = el('soapyGains');
+  toggleBox.textContent = '';
   gainsBox.textContent = '';
   const gainItems =
     rx.gains && rx.gains.length
@@ -1608,6 +1617,30 @@ function renderSoapyControls(rx) {
         ? [{ name: '__overall__', label: 'Gain', min: rx.gain_range[0], max: rx.gain_range[1], step: rx.gain_range[2] || 1, value: rx.gain_range[0] }]
         : [];
   for (const g of gainItems) {
+    const val =
+      g.name === '__overall__'
+        ? (saved.gain ?? g.value ?? g.min)
+        : (saved.gains && g.name in saved.gains ? saved.gains[g.name] : (g.value ?? g.min));
+    const step = g.step > 0 ? g.step : 1;
+    const isBinary = g.max > g.min && Math.abs((g.max - g.min) - step) < 1e-6;
+    if (isBinary) {
+      const wrap = document.createElement('label');
+      wrap.className = 'toggle';
+      wrap.textContent = (g.label || g.name) + ' (+' + g.max + ' dB)';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.dataset.gain = g.name;
+      cb.dataset.off = String(g.min);
+      cb.dataset.on = String(g.max);
+      cb.checked = Number(val) >= (g.min + g.max) / 2;
+      cb.onchange = () => {
+        saveSoapyState();
+        retune();
+      };
+      wrap.append(cb);
+      toggleBox.append(wrap);
+      continue;
+    }
     const row = document.createElement('label');
     row.className = 'gain-slider';
     const title = document.createElement('span');
@@ -1617,11 +1650,7 @@ function renderSoapyControls(rx) {
     slider.dataset.gain = g.name;
     slider.min = String(g.min);
     slider.max = String(g.max);
-    slider.step = String(g.step > 0 ? g.step : 1);
-    const val =
-      g.name === '__overall__'
-        ? (saved.gain ?? g.value ?? g.min)
-        : (saved.gains && g.name in saved.gains ? saved.gains[g.name] : (g.value ?? g.min));
+    slider.step = String(step);
     slider.value = String(val);
     const out = document.createElement('output');
     out.textContent = slider.value + ' dB';
@@ -1635,12 +1664,15 @@ function renderSoapyControls(rx) {
     row.append(title, slider, out);
     gainsBox.append(row);
   }
+  toggleBox.hidden = !toggleBox.childElementCount;
+  gainsBox.hidden = !gainsBox.childElementCount;
   syncSoapyAgcDisabled();
 
   const settingsBox = el('soapySettings');
   settingsBox.textContent = '';
   const sList = rx.settings || [];
-  settingsBox.hidden = !sList.length;
+  el('soapySettingsWrap').hidden = !sList.length;
+  el('soapySettingsWrap').open = false;
   for (const s of sList) {
     const curVal = saved.settings && s.key in saved.settings ? saved.settings[s.key] : s.value;
     if (s.type === 'bool') {
@@ -1745,7 +1777,9 @@ async function loadReceivers() {
       const label = rx.label + (rx.available ? '' : ' (未接続)');
       sel.add(new Option(label, rx.id));
     }
-    sel.hidden = receivers.length <= 1;
+    const multi = receivers.length > 1;
+    sel.hidden = !multi;
+    el('brandText').hidden = multi;
     const defRx = receivers.find((r) => r.id === data.default) || receivers[0];
     if (defRx) {
       sel.value = defRx.id;

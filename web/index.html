@@ -12,8 +12,7 @@
 <body>
 <header class="topbar">
   <div class="bar">
-    <h1><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h3l2-6 3 13 4-16 3 14 2-5h3"/></svg><span id="brandTitle">PX-S1UD</span> <small>SDR</small></h1>
-    <select id="receiver" aria-label="受信機" hidden></select>
+    <h1><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h3l2-6 3 13 4-16 3 14 2-5h3"/></svg><span id="brandText"><span id="brandTitle">PX-S1UD</span> <small>SDR</small></span><select id="receiver" aria-label="受信機" hidden></select></h1>
     <nav aria-label="測定モード">
       <button type="button" id="liveMode" aria-pressed="true"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h4l3-8 5 16 4-8h4"/></svg>ライブ</button>
       <button type="button" id="sweepMode" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4v16h16M8 16l4-6 3 3 5-8"/></svg>スイープ</button>
@@ -46,14 +45,12 @@
         <optgroup id="hamStations" label="アマチュア無線"></optgroup>
       </select>
       <div id="loControls" class="lo-controls">
-        <label>選局対象<select id="loTarget">
+        <select id="loTarget" aria-label="選局対象">
           <option value="hz">中心</option>
           <option value="demodHz" selected>復調</option>
-        </select></label>
-        <div class="pair">
-          <button type="button" id="autoLo" title="選局対象を復調周波数に設定し、妨害の少ない中心周波数を探して受信">最適 LO</button>
-          <button type="button" id="narrowRx" aria-pressed="false" title="選局対象に合わせて単局用の LPF と IF オフセットを設定">単局狭帯域</button>
-        </div>
+        </select>
+        <button type="button" id="autoLo" title="選局対象を復調周波数に設定し、妨害の少ない中心周波数を探して受信">最適 LO</button>
+        <button type="button" id="narrowRx" aria-pressed="false" title="選局対象に合わせて単局用の LPF と IF オフセットを設定">狭帯域</button>
       </div>
     </div>
     <div id="sweepFields" hidden>
@@ -77,7 +74,7 @@
   </section>
 
   <section id="audioBar" class="panel audio" aria-labelledby="audioTitle">
-    <h2 id="audioTitle"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3zM16 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/></svg>音声復調 <button type="button" id="audioToggle" aria-label="音声復調" aria-pressed="false">OFF</button></h2>
+    <h2 id="audioTitle"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3zM16 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/></svg>音声復調 <output id="audioMeter" aria-label="音声レベル">待機</output><button type="button" id="audioToggle" aria-label="音声復調" aria-pressed="false">OFF</button></h2>
     <div class="pair">
       <label>復調方式<select id="demodMode" aria-label="復調モード"><option value="wfm">WFM</option><option value="nfm">NFM</option><option value="am">AM</option><option value="usb">USB</option><option value="lsb">LSB</option></select></label>
       <label>帯域幅<span class="unit"><input id="demodBw" type="number" inputmode="decimal" min="0.8" max="240" step="any" value="180" title="復調帯域幅 (kHz)"><span>kHz</span></span></label>
@@ -85,7 +82,6 @@
     <label>復調周波数<span class="unit"><input id="demodHz" type="number" inputmode="decimal" aria-label="復調周波数 (MHz)" min="32.05" max="1255.5" step="any" value="80.2"><span>MHz</span></span></label>
     <div class="slider"><label for="volume">音量</label><input id="volume" type="range" min="0" max="100" step="1" value="70"><output id="volumeVal" for="volume">70%</output></div>
     <div class="slider"><label for="squelch" title="音声を開く信号レベル">スケルチ</label><input id="squelch" type="range" min="-120" max="-20" step="1" value="-120"><output id="squelchVal" for="squelch">OFF</output></div>
-    <div class="audio-level"><label class="toggle" title="周波数シフト前に補正します。AM 搬送波が受信中心に重なる場合はオフセット選局してください。"><input id="dcRemove" type="checkbox" checked>DC 除去</label><output id="audioMeter" aria-label="音声レベル">待機</output></div>
   </section>
 
   <section id="graphCard" class="panel graph" aria-label="測定結果">
@@ -125,7 +121,7 @@
     <div id="waterfallPlot" class="plot">
       <canvas role="img" id="waterfall" aria-label="ウォーターフォール"></canvas>
     </div>
-    <div class="markers" id="markers">
+    <div class="markers" id="markers" hidden>
       <div><b>A</b><output id="markA">—</output></div>
       <div><b>B</b><output id="markB">—</output></div>
       <div><b>Δ</b><output id="markDelta">—</output></div>
@@ -162,23 +158,30 @@
     </div>
     <div id="soapyGainFields" class="stack" hidden>
       <label id="soapyAgcWrap" class="toggle" hidden>自動ゲイン (AGC)<input type="checkbox" id="soapyAgc"></label>
+      <div id="soapyGainToggles" class="toggle-grid" hidden></div>
       <div id="soapyGains" class="stack"></div>
       <div class="pair">
         <label id="soapyBwWrap">アナログ帯域幅<select id="soapyBw"><option value="0">自動</option></select></label>
         <label id="soapyPpmWrap">周波数補正<span class="unit"><input id="soapyPpm" type="number" inputmode="decimal" min="-1000" max="1000" step="0.1" value="0"><span>ppm</span></span></label>
       </div>
-      <div id="soapySettings" class="stack" hidden></div>
+      <details id="soapySettingsWrap" class="adv-sub" hidden>
+        <summary>ドライバ詳細設定</summary>
+        <div id="soapySettings" class="stack"></div>
+      </details>
     </div>
   </fieldset>
   <fieldset>
-    <legend>解析</legend>
+    <legend>解析・補正</legend>
     <div class="pair">
       <label>FFT サイズ<select id="fft"><option>1024</option><option>2048</option><option selected>4096</option><option>8192</option><option>16384</option></select></label>
       <label id="avgWrap">平均回数<input id="avg" type="number" inputmode="numeric" value="4" min="1" max="64"></label>
     </div>
-    <label class="toggle" id="corrWrap">IF 帯域補正<input type="checkbox" id="corr" checked></label>
-    <label class="toggle" id="iqBalanceWrap" title="ライブ表示と音声の鏡像を自動補正します。受信中心に強い AM 信号がある場合はオフにしてください。">I/Q 不平衡補正<input type="checkbox" id="iqBalance"></label>
-    <label class="toggle" id="spurFilterWrap" title="ライブ表示と音声で内部クロックや USB 転送に由来する周期成分を抑えます。">スプリアス除去<input type="checkbox" id="spurFilter"></label>
+    <div class="toggle-grid">
+      <label class="toggle" id="corrWrap">IF 帯域補正<input type="checkbox" id="corr" checked></label>
+      <label class="toggle" id="dcRemoveWrap" title="音声復調の周波数シフト前に DC 成分を除去します。AM 搬送波が受信中心に重なる場合はオフセット選局してください。">DC 除去<input id="dcRemove" type="checkbox" checked></label>
+      <label class="toggle" id="iqBalanceWrap" title="ライブ表示と音声の鏡像を自動補正します。受信中心に強い AM 信号がある場合はオフにしてください。">I/Q 不平衡補正<input type="checkbox" id="iqBalance"></label>
+      <label class="toggle" id="spurFilterWrap" title="ライブ表示と音声で内部クロックや USB 転送に由来する周期成分を抑えます。">スプリアス除去<input type="checkbox" id="spurFilter"></label>
+    </div>
   </fieldset>
   <fieldset>
     <legend>縦軸</legend>
@@ -187,7 +190,6 @@
       <label>レンジ<span class="unit"><input id="range" type="number" inputmode="numeric" min="1" value="80"><span>dB</span></span></label>
     </div>
   </fieldset>
-  <p>変更はすぐに反映されます。</p>
 </dialog>
 </body>
 </html>
